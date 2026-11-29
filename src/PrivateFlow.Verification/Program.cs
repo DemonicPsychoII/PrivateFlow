@@ -21,7 +21,8 @@ internal static class Program
     [STAThread]
     private static int Main(string[] arguments)
     {
-        if (Identity(typeof(Program).Assembly) is var built && Identity(typeof(App).Assembly) is var loaded && built != loaded)
+        // App would load WPF, which it derives from; the speech worker below runs without it.
+        if (Identity(typeof(Program).Assembly) is var built && Identity(typeof(SpeechWorker).Assembly) is var loaded && built != loaded)
         {
             Console.Error.WriteLine($"This verification host was built with Private Flow {built} but loaded PrivateFlow.dll {loaded}; nothing runs (exit code {OtherAppBuild}). Build both again with scripts/build.ps1 -Portable.");
             return OtherAppBuild;
@@ -30,6 +31,20 @@ internal static class Program
         System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
         // The workspace verification's stand-in llama-server, which the app starts with llama-server's arguments.
         if (WorkspaceVerification.IsPolishServerStandIn(arguments)) return Settings.IsolatedRoot ? WorkspaceVerification.RunPolishServerStandIn(arguments) : 2;
+        // The speech engine starts this program again as its worker, as the app starts itself, and without WPF as in the app, so the
+        // evaluations measure the worker the app runs.
+        if (arguments is ["--speech-worker", var pipe, var engine, var model, var memory])
+        {
+            SpeechWorker.RunChildAsync(pipe, engine, model, memory, WorkerFaults.TryActAsync).GetAwaiter().GetResult();
+            return 0;
+        }
+        return RunHost(arguments);
+    }
+
+    // A method of its own, never inlined: compiling a method loads the assemblies its code names, so Main would load WPF for the worker too.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int RunHost(string[] arguments)
+    {
         var host = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         host.Resources = new ResourceDictionary { Source = new Uri("/PrivateFlow;component/Theme.xaml", UriKind.Relative) };
         host.Startup += (_, _) => { if (!Start(host, arguments)) host.Shutdown(2); };
@@ -39,8 +54,6 @@ internal static class Program
 
     private static bool Start(Application host, string[] arguments)
     {
-        // The speech engine starts this program again as its worker, as the app starts itself.
-        if (arguments is ["--speech-worker", var pipe, var engine, var model, var memory]) { _ = SpeechWorker.RunChildAsync(pipe, engine, model, memory, WorkerFaults.TryActAsync); return true; }
         if (!Settings.IsolatedRoot) return false;
         // The modes that send simulated keys or write the system clipboard, the paste check and its fixture, run only in the disposable
         // test VM; elsewhere they end with exit code 2 and say why.
@@ -73,8 +86,8 @@ internal static class Program
             // The API style sends the meeting's transcript text, so it runs only when asked for by name.
             case ["--write-notes", var meeting, var notesOutput, .. var notesOptions] when notesOptions is [] or ["--api"]:
                 App.DiagnosticMode = true; _ = WriteNotesAsync(host, meeting, notesOutput, notesOptions.Length == 1); return true;
-            case ["--verify-worker-faults", var faultsReport]:
-                App.DiagnosticMode = true; _ = WorkerFaults.RunAsync(faultsReport); return true;
+            case ["--verify-worker-faults", var faultsReport, var appForWorker]:
+                App.DiagnosticMode = true; _ = WorkerFaults.RunAsync(faultsReport, appForWorker); return true;
             case ["--check-package", var package, var checkReport]:
                 _ = PackageCheck.RunAsync(host, package, checkReport); return true;
             default:

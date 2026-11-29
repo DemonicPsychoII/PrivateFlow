@@ -62,10 +62,10 @@ public static partial class SpokenCorrections
         if (string.Equals(m.Groups["old"].Value, m.Groups["new"].Value, StringComparison.OrdinalIgnoreCase)) return m.Value;
         if (m.Groups["day"].Success && Weekdays.Contains(m.Groups["old"].Value) != Weekdays.Contains(m.Groups["new"].Value)) return m.Value;
         // "actually" is also an ordinary adverb; accept it only when the new value ends the clause.
-        // The full stop of "4:30 p.m." also ends the clause or sentence, unless the sentence goes on
-        // in lowercase ("Actually, 4 p.m. works better").
+        // The full stop of "4:30 p.m." also ends the clause or sentence where the line ends; before more
+        // text it may be the abbreviation's alone ("Actually, at 4 p.m. I have a call").
         var end = m.Index + m.Length;
-        var valueEnd = m.Value.EndsWith('.') && !LowercaseAfter().IsMatch(text, end) ? end - 1 : end;
+        var valueEnd = m.Value.EndsWith('.') && LineEnd().IsMatch(text, end) ? end - 1 : end;
         if (m.Groups["cue"].Value.Equals("actually", StringComparison.OrdinalIgnoreCase) && !ClauseEnd().IsMatch(text, valueEnd)) return m.Value;
         // Whisper often ends the sentence before the cue ("Tuesday. Sorry, I meant Wednesday.").
         // Across a full stop the repair must end its sentence: only then is it a bare replacement.
@@ -117,10 +117,10 @@ public static partial class SpokenCorrections
 
     // "at 3 pm, no wait, 4 pm", "um 15 Uhr, nein, um 16 Uhr": the unit must repeat, and a new
     // value without one must not be followed by a word that could be a unit, except after a time
-    // with minutes after a colon ("at 3, no wait, 4:30 pm", which matched before the number became atomic);
-    // "bei 20, nein, 50 am Tag" and "2.50 am Tag" stay as spoken.
+    // with minutes after a colon, as before the number became atomic ("at 3, no wait, 4:30 pm",
+    // "4:30 tomorrow"); "bei 20, nein, 50 am Tag" and "2.50 am Tag" stay as spoken.
     [GeneratedRegex(Start + "(?<old>" + Number + @")(?:(?>\s*)(?<unit>[ap]\.m\.|\p{L}{1,16}))?" + Cue +
-        @"(?:\k<w>\s+)?(?<repair>(?<new>" + Number + @")(?(unit)(?>\s*)\k<unit>|(?:(?!\s*\p{L})|(?<=:\d{2})(?>\s*)(?:[ap]\.m\.|[ap]m|Uhr)(?![\p{L}\p{N}_/\\\-\u2010\u2011\u2013]|\.[\p{L}\p{N}]))))" + NumberEnd, RegexOptions.IgnoreCase, TimeoutMs)]
+        @"(?:\k<w>\s+)?(?<repair>(?<new>" + Number + @")(?(unit)(?>\s*)\k<unit>|(?:(?!\s*\p{L})|(?<=:\d{2})(?:(?>\s*)(?:[ap]\.m\.|[ap]m|Uhr)(?![\p{L}\p{N}_/\\\-\u2010\u2011\u2013]|\.[\p{L}\p{N}])|(?!\s*(?:[ap]\.m\.|[ap]m|Uhr))))))" + NumberEnd, RegexOptions.IgnoreCase, TimeoutMs)]
     private static partial Regex Quantity();
 
     [GeneratedRegex(Start + "(?<day>)(?<old>" + CalendarName + ")" + Cue + @"(?:\k<w>\s+)?(?<repair>(?<new>" + CalendarName + "))" + CalendarEnd, RegexOptions.IgnoreCase, TimeoutMs)]
@@ -147,8 +147,8 @@ public static partial class SpokenCorrections
     [GeneratedRegex(@"\G[ \t]*(?:[,.;:!?]|\r?\n|$)")]
     private static partial Regex ClauseEnd();
 
-    [GeneratedRegex(@"\G\s+\p{Ll}")]
-    private static partial Regex LowercaseAfter();
+    [GeneratedRegex(@"\G[ \t]*(?:\r?\n|$)")]
+    private static partial Regex LineEnd();
 
     // A "Scratch that." sentence removes itself and the one sentence before it on the same line;
     // "Scratch that, the meeting is on Friday." keeps what follows the comma. "Scratch that itch"

@@ -13,6 +13,9 @@ param(
     [string]$Publisher = '',
     # More private identifiers for the privacy scan to refuse everywhere, such as a name or an internal host.
     [string[]]$DenyText = @(),
+    # Publish the notes of every version after this one, newest first, such as 0.5.5, the previous stable public release, for
+    # v0.5.29; without it, only the tagged version's notes. Each section keeps its heading, one level down.
+    [string]$NotesSince = '',
     # The public identity, which the owner chooses: the author and committer of the public commit and the tagger of its tag, never
     # taken from this PC's Git settings or GIT_AUTHOR_* and GIT_COMMITTER_* variables, and the GitHub account that must be signed in to
     # the GitHub CLI, which pushes the snapshot and publishes the release. No defaults: each publication names them.
@@ -33,6 +36,7 @@ param(
 #    rules, which the public repository cannot know. Only then is the draft published, with the snapshot's notes.
 # A rerun after a partial step finishes it; a rerun after success changes nothing. A published release is never changed.
 $ErrorActionPreference = 'Stop'
+if ($NotesSince -and $NotesSince -notmatch '\A\d+\.\d+\.\d+\z') { throw "-NotesSince takes a version such as 0.5.5, not $NotesSince." }
 if (-not $AuthorName.Trim() -or $AuthorEmail -notmatch '\A[^@\s<>]+@[^@\s<>]+\z' -or $UploadAccount -notmatch '\A[A-Za-z0-9-]+\z') { throw 'Give the public identity: -AuthorName, -AuthorEmail and -UploadAccount (a GitHub login).' }
 if ($Tag -cnotmatch '\Av(\d+\.\d+\.\d+)(-[0-9A-Za-z][0-9A-Za-z.]*)?\z') { throw "Tag $Tag is not vX.Y.Z or vX.Y.Z-<label>." }
 if ($AssetFolder -and -not $Finish) { throw '-AssetFolder belongs to -Finish.' }
@@ -57,6 +61,19 @@ function Get-ReleaseNotesSection([string]$Text, [string]$Version) {
     $body = if ($end -gt $start + 1) { ($lines[($start + 1)..($end - 1)] -join "`n").Trim() } else { '' }
     if (-not $body) { throw "The release notes of $Version are empty." }
     $body + "`n"
+}
+# Every section from the heading of Version down to the heading of Since, which is left out, each heading one level down.
+function Get-ReleaseNotesSince([string]$Text, [string]$Version, [string]$Since) {
+    $lines = $Text -split "`r?`n"
+    $start = -1; $stop = -1
+    for ($index = 0; $index -lt $lines.Count; $index++) {
+        if ($start -lt 0 -and $lines[$index] -cmatch ('\A# Private Flow v?' + [regex]::Escape($Version) + '(?![\d.])')) { $start = $index }
+        if ($stop -lt 0 -and $lines[$index] -cmatch ('\A# Private Flow v?' + [regex]::Escape($Since) + '(?![\d.])')) { $stop = $index }
+    }
+    if ($start -lt 0) { throw "docs/RELEASE_NOTES.md of $Tag has no ""# Private Flow $Version"" heading." }
+    if ($stop -le $start) { throw "docs/RELEASE_NOTES.md of $Tag has no ""# Private Flow $Since"" heading below the one of $Version." }
+    $sections = @($lines[$start..($stop - 1)] | ForEach-Object { if ($_.StartsWith('# ')) { '#' + $_ } else { $_ } })
+    "Changes since $Since, newest first.`n`n" + ($sections -join "`n").Trim() + "`n"
 }
 # What is wrong with the bytes of a ZIP beyond its entries, or nothing: the publication scan reads the entries' names and contents only,
 # so the archive must hold nothing else. From its first byte to its last, it is the local entries one after another (header, name,
@@ -124,9 +141,11 @@ try {
     if ($taggedProject -cnotmatch ('<Version>' + [regex]::Escape($version) + '</Version>')) { throw "The project version of $Tag is not $version." }
     $notesFolder = Join-Path $work 'notes'
     New-Item -ItemType Directory -Path $notesFolder | Out-Null
-    # The release body is the tagged commit's section of the version, never the editable release text, and is scanned with the snapshot.
+    # The release body is the tagged commit's section of the version, or with -NotesSince its sections since that version, never the
+    # editable release text, and is scanned with the snapshot.
     $notes = Join-Path $notesFolder 'release-notes.md'
-    [IO.File]::WriteAllText($notes, (Get-ReleaseNotesSection ($taggedNotes -join "`n") $version))
+    $notesText = if ($NotesSince) { Get-ReleaseNotesSince ($taggedNotes -join "`n") $version $NotesSince } else { Get-ReleaseNotesSection ($taggedNotes -join "`n") $version }
+    [IO.File]::WriteAllText($notes, $notesText)
     $snapshot = Join-Path $work 'snapshot'
 
     if (-not $Finish) {

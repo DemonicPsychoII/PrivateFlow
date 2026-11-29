@@ -73,7 +73,7 @@ internal sealed partial class WorkspacePages : IDisposable
     internal Func<string, IEnumerable<string>, CancellationToken, IProgress<string>?, Task<string?>> RunSetup { get; set; } = SpeechSetup.RunAsync;
     // setupInstalled hears that a setup installed something and its paths are stored. openSettings opens a
     // section of the settings popup by its title.
-    public WorkspacePages(Window owner, Settings settings, System.Windows.Controls.ComboBox microphones, System.Windows.Controls.ComboBox playbackDevices, Action setupInstalled, Func<DictationResult> editor,
+    public WorkspacePages(Window owner, Settings settings, MicrophoneDevices devices, System.Windows.Controls.ComboBox microphones, System.Windows.Controls.ComboBox playbackDevices, Action setupInstalled, Func<DictationResult> editor,
         Action<string> report, NoticeBoard board, Action<string, bool>? notify = null, Action? openMeetings = null, Action? openShortcutSettings = null, Action<string>? openSettings = null)
     {
         board.Add(librariesNotices.Notices, "Vocabulary"); board.Add(profilesNotices.Notices, MainWindow.ProfilesTitle); board.Add(speechNotices.Notices, MainWindow.SpeechRecognitionTitle);
@@ -88,8 +88,9 @@ internal sealed partial class WorkspacePages : IDisposable
         var notesModel = ModelList.Find(ModelCatalogue.NotesModel);
         var notesInstall = new NotesModelInstall(Offer(notesModel, MeetingsPanel.NotesInstallLabel, false), Offer(notesModel, MeetingsPanel.NotesInstallLabel, false),
             () => installingKey == ModelCatalogue.NotesModel, () => notesInstallFailure);
-        meetings = new(settings, microphones, playbackDevices, report, notesInstall, notify, openMeetings, openShortcutSettings, () => this.openSettings(MainWindow.ModelsTitle), board: board);
+        meetings = new(settings, devices, microphones, playbackDevices, report, notesInstall, notify, openMeetings, openShortcutSettings, () => this.openSettings(MainWindow.ModelsTitle), board: board);
         meetings.Ended += () => OperationEnded?.Invoke();
+        meetings.OtherOperation = () => busy || removing;
         meetings.RecordingChanged += RefreshModels;
         Meetings = Track(new WorkspacePage(meetings, null));
         History = Track(new WorkspacePage(meetings.History, meetings.HistorySearch));
@@ -98,6 +99,7 @@ internal sealed partial class WorkspacePages : IDisposable
         Models = BuildModels();
         preferenceControls.AddRange(meetings.PreferenceControls); preferencesStored.Add(meetings.PreferencesStored);
         meetings.PreferenceChanged += Changed;
+        meetings.PreferenceChanged += FollowNotesModelOffers;
     }
     private void Changed() => PreferenceChanged?.Invoke();
     public IReadOnlyList<PreferenceControl> PreferenceControls => preferenceControls;
@@ -113,12 +115,19 @@ internal sealed partial class WorkspacePages : IDisposable
     public WorkspacePage SpeechEngine { get; }
     public bool MeetingActive => meetings.IsRecording;
     public bool MeetingCapturing => meetings.IsCapturing;
+    public bool HasUnsavedTranscriptEdits => meetings.HasUnsavedEdits();
+    public Task<bool> SettleUnsavedTranscriptEditsAsync(Action showRefusal) => meetings.SettleUnsavedEditsAsync(showRefusal);
     // A model being removed is an operation as a setup is: dictation, the meeting shortcut, an update and Quit wait for it.
     public bool OperationActive => meetings.IsRecording || busy || removing;
     public event Action<bool> MeetingCaptureChanged { add => meetings.CaptureChanged += value; remove => meetings.CaptureChanged -= value; }
     public MeetingShortcutDecision PressMeetingShortcut(bool dictationActive) => meetings.PressShortcut(dictationActive, busy || removing);
     public Func<bool> Updating { set => meetings.Updating = value; }
+    public Func<bool> DictationActive { set => meetings.DictationActive = value; }
+    // Stores names and terms offered on the History page with the vocabulary the window shows; the window sets it.
+    public Func<IReadOnlyList<string>, string> AddToVocabulary { set => meetings.AddToVocabulary = value; }
     public void ShowMeetingShortcut(IReadOnlyList<string>? keys) => meetings.ShowShortcut(keys);
+    public MarkDecision PressMarkShortcut() => meetings.PressMarkShortcut();
+    public void ShowMarkShortcut(IReadOnlyList<string>? keys) => meetings.ShowMarkShortcut(keys);
     // Dictation disables these pages; a running setup or check disables them as well.
     public bool Enabled { set { enabled = value; ApplyEnabled(); } }
     public async Task StopOperationsAsync()
@@ -383,11 +392,24 @@ internal sealed partial class WorkspacePages : IDisposable
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidOperationException) { LibraryProblem(NoticeKind.Error, "Import failed", ex.Message); }
     }
+    // Appends the pack's corrections the list lacks for review, as Import appends a file's, and returns them with the pack's terms the
+    // given list lacks. Null, with the reason on a card and nothing appended, when a correction collides with a current entry.
+    internal TermPackAddition? AddTermPack(TermPack pack, IEnumerable<string> listedTerms)
+    {
+        try
+        {
+            var addition = TermPacks.Additions(pack, listedTerms, corrections, snippets);
+            foreach (var rule in addition.Corrections) corrections.Add(rule);
+            librariesNotices.Clear(LibraryProblemKey);
+            return addition;
+        }
+        catch (InvalidOperationException ex) { LibraryProblem(NoticeKind.Warning, "Term pack not added", ex.Message); return null; }
+    }
     private void ExportLibraries()
     {
         var picker = new Microsoft.Win32.SaveFileDialog { Filter = "Private Flow corrections and snippets|*.json", FileName = "corrections-and-snippets.json" };
         if (picker.ShowDialog(owner) != true) return;
-        try { File.WriteAllText(picker.FileName, TextLibraryFile.Export(corrections, snippets)); librariesNotices.Clear(LibraryProblemKey); Report("Corrections and snippets exported. The file contains your text; keep it private."); }
+        try { MeetingArchive.WriteExport(picker.FileName, TextLibraryFile.Export(corrections, snippets)); librariesNotices.Clear(LibraryProblemKey); Report("Corrections and snippets exported. The file contains your text; keep it private."); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { LibraryProblem(NoticeKind.Error, "Export failed", ex.Message); }
     }
     internal const string ProfileShortcutKey = "profile-shortcut", ProfileAltGrKey = "profile-shortcut-altgr";
@@ -425,7 +447,7 @@ internal sealed partial class WorkspacePages : IDisposable
             Row("Shortcut", "Click the field and press a shortcut. Backspace removes it. Save preferences registers the keys.", shortcut),
             Row("Paste into the selected field", "Matching by application keeps an explicit opt-out.", ProfileToggle("Profile pastes automatically", "AutoInsert")),
             Row("Spoken formatting", null, ProfileToggle("Profile spoken formatting", "Formatting")),
-            Row("Protect technical text", null, ProfileToggle("Profile protects technical text", "Technical")),
+            Row("Protect technical text", "Also turns on the code commands, such as camel case and open paren.", ProfileToggle("Profile protects technical text", "Technical")),
             Row("Literal mode", null, ProfileToggle("Profile literal mode", "Literal")));
         details.IsEnabled = false;
         grid.SelectionChanged += (_, _) =>
@@ -496,6 +518,9 @@ internal sealed partial class WorkspacePages : IDisposable
         backend.SelectionChanged += (_, _) => ShowInUse(); model.SelectionChanged += (_, _) => ShowInUse();
         var vad = Toggle("Use local speech detection (Silero)", settings.SpeechDetection);
         var warm = Toggle("Keep speech model warm", settings.KeepModelWarm);
+        var polishWarm = Choice("Keep Local polish warm", settings.KeepPolishWarm.ToString(),
+            (nameof(KeepPolishWarm.FiveMinutes), "For 5 minutes"), (nameof(KeepPolishWarm.ThirtyMinutes), "For 30 minutes"), (nameof(KeepPolishWarm.UntilQuit), "Until Quit"));
+        KeepPolishWarm ShownPolishWarm() => Enum.Parse<KeepPolishWarm>((string)((ComboBoxItem)polishWarm.SelectedItem).Tag);
         var keepClips = Toggle("Keep dictations as test clips", settings.KeepDictationClips);
         // Each of the engine and model paths is read as typed by hand on its own; one after the other they give what UsePathsEnteredByHand
         // gives for both, so a setup that changed one of them refreshes only that field.
@@ -503,6 +528,8 @@ internal sealed partial class WorkspacePages : IDisposable
         [
             new([nameof(Settings.SpeechDetection)], source => vad.IsChecked = source.SpeechDetection, target => target.SpeechDetection = vad.IsChecked == true),
             new([nameof(Settings.KeepModelWarm)], source => warm.IsChecked = source.KeepModelWarm, target => target.KeepModelWarm = warm.IsChecked == true),
+            new([nameof(Settings.KeepPolishWarm)], source => polishWarm.SelectedItem = polishWarm.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == source.KeepPolishWarm.ToString()),
+                target => target.KeepPolishWarm = ShownPolishWarm()),
             new([nameof(Settings.KeepDictationClips)], source => keepClips.IsChecked = source.KeepDictationClips, target => target.KeepDictationClips = keepClips.IsChecked == true),
             new([nameof(Settings.EnginePath)], source => enginePath.Text = source.EnginePath, target => target.UsePathsEnteredByHand(enginePath.Text.Trim(), target.ModelPath)),
             new([nameof(Settings.ModelPath)], source => modelPath.Text = source.ModelPath, target => target.UsePathsEnteredByHand(target.EnginePath, modelPath.Text.Trim())),
@@ -520,11 +547,12 @@ internal sealed partial class WorkspacePages : IDisposable
         }
         foreach (var field in new[] { enginePath, modelPath, rewriteEngine, rewriteModel, vadModel }) field.TextChanged += (_, _) => Changed();
         foreach (var toggle in new[] { vad, warm, keepClips }) { toggle.Checked += (_, _) => Changed(); toggle.Unchecked += (_, _) => Changed(); }
+        polishWarm.SelectionChanged += (_, _) => Changed();
         var diagnostics = Button("Export", () =>
         {
             var picker = new Microsoft.Win32.SaveFileDialog { Filter = "Metadata diagnostics|*.json", FileName = "private-flow-diagnostics.json" };
             if (picker.ShowDialog(owner) != true) return;
-            try { File.WriteAllText(picker.FileName, JsonSerializer.Serialize(HealthChecks.Metadata(settings), new JsonSerializerOptions { WriteIndented = true })); speechNotices.Clear("speech-export-failed"); Report("Exported metadata only: versions, sizes, backend and configuration flags; no private paths or text."); }
+            try { MeetingArchive.WriteExport(picker.FileName, JsonSerializer.Serialize(HealthChecks.Metadata(settings), new JsonSerializerOptions { WriteIndented = true })); speechNotices.Clear("speech-export-failed"); Report("Exported metadata only: versions, sizes, backend and configuration flags; no private paths or text."); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { speechNotices.Report(new("speech-export-failed", NoticeKind.Error, "Export failed", ex.Message)); }
         });
         preferenceControls.AddRange(speechControls);
@@ -554,6 +582,8 @@ internal sealed partial class WorkspacePages : IDisposable
             Card(
                 Row("Speech detection", "Uses the local Silero detector to skip silence before recognition.", vad),
                 Row("Keep speech model warm", "Starts dictation faster. Unloads after five idle minutes.", warm),
+                Row("Keep Local polish warm", "How long the Local polish model stays loaded after its last use, so the next polish starts at once. Its memory stays in use meanwhile: " +
+                    "about 3.7 GB (estimated) for the Local polish model on the processor, about 3.1 GB of GPU memory (measured) for the meeting notes model. Meeting notes unload it, and so does a meeting's final pass when it is on the GPU.", polishWarm),
                 Row("Keep dictations as test clips", "Off unless you turn it on. The last dictation's audio then stays in memory until the next one, and Keep as test clip on Dictate saves it with the text as you corrected it, on this PC only, for the automated tests.", keepClips)),
             Section("Model paths"),
             SectionDescription("Apply fills these in. Change them only to use another local engine or model; updates then leave them alone."),
@@ -603,7 +633,7 @@ internal sealed partial class WorkspacePages : IDisposable
             {
                 // A warm llama-server holds the runtime files the rewrite setup extracts over: the local models stay stopped until the script
                 // says the runtime is in place, and while one still writes, the setup is refused.
-                var localModels = script == "setup-rewrite.ps1" ? await LocalRewriter.ReserveForSetupAsync() : null;
+                var localModels = script == "setup-rewrite.ps1" ? await LocalRewriter.ReserveAsync(LocalRewriter.SetupTask) : null;
                 using (localModels)
                 {
                     var lines = new ProgressCallback<string>(line =>
@@ -628,9 +658,10 @@ internal sealed partial class WorkspacePages : IDisposable
                 Report("Ready"); failure.Stack.Report(new(failure.Key, NoticeKind.Error, failure.Title, NoticeText.Short(SpeechRuntime.VisualCppRuntimeMissing), NoticeText.Detail(SpeechRuntime.VisualCppRuntimeMissing)));
                 return SpeechRuntime.VisualCppRuntimeMissing;
             }
+            if (background) OfferNotesModel();
             Report(apply ? "Speech recognition is set up; the model paths below are refreshed."
                 : modelKey == ModelCatalogue.PolishModel ? "Local polish is set up. Choose it under Text style to use it."
-                : background ? "The meeting notes model is installed. Write notes with it on the Notes tab of a meeting."
+                : background ? "The meeting notes model is installed." + (settings.MeetingNotesStyle == MeetingNotesStyle.LocalModel ? " Write notes with it on the Notes tab of a meeting." : "") + NotesModelOffered("it")
                 : $"{ModelCatalogue.Model(modelKey!).Name} is installed." + (ModelList.Find(modelKey!).Use == ModelUse.Speech ? " Choose it under Speech recognition and press Apply to use it." : ""));
             return null;
         }

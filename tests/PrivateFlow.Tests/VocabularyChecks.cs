@@ -66,4 +66,190 @@ static class VocabularyChecks
             && Refusal(() => TextLibraryFile.LearnCorrection("Code X", "Codecs", "en", libraryCorrections, librarySnippets)) == "A spoken phrase collides across corrections/snippets: code x",
             "Learn correction refuses an unchanged or overlong phrase, a blank one, and one that collides with a current entry");
     }
+
+    public static void VerifyTermPacks()
+    {
+        string? Refusal(Action action) { try { action(); return null; } catch (InvalidOperationException exception) { return exception.Message; } }
+        TermPack Pack(string name) => TermPacks.All.Single(pack => pack.Name == name);
+        static bool Has(TermPack pack, params string[] terms) => terms.All(pack.Terms.Contains);
+        Check(TermPacks.All.Select(pack => pack.Name).SequenceEqual(["Embedded systems", "Medical devices (English)", "Medical devices (German)", "Medical devices (Spanish)", "Software development"]),
+            $"the app ships the embedded, medical-device and software packs, medical devices in English, German and Spanish ({string.Join(", ", TermPacks.All.Select(pack => pack.Name))})");
+        Check(Has(Pack("Embedded systems"), "UART", "SPI", "I2C", "DMA", "CAN bus", "GPIO", "RTOS", "Zephyr", "FreeRTOS", "CMSIS", "JTAG", "SWD", "firmware", "bootloader")
+            && TermPacks.All.Where(pack => pack.Name.StartsWith("Medical devices")).All(pack => Has(pack, "IEC 62304", "IEC 60601", "ISO 13485", "ISO 14971", "MDR", "FDA", "SOUP"))
+            && Has(Pack("Medical devices (English)"), "hazardous situation") && Has(Pack("Medical devices (German)"), "Gefährdungssituation") && Has(Pack("Medical devices (Spanish)"), "situación peligrosa")
+            && Has(Pack("Software development"), "pull request", "merge request", "CI", "repository", "commit"),
+            "each pack holds the terms of its field, the risk-management terms in each pack's language");
+        // Whisper keeps only the last 223 tokens of its prompt; the packs measured 29 to 78 tokens with whisper.cpp 1.9.2's tokenizer.
+        foreach (var pack in TermPacks.All)
+        {
+            var prompt = VocabularyTerms.Join(pack.Terms);
+            Check(pack.Terms.Count <= 20 && prompt.Length <= 220 && MeetingVocabulary.Prompt("", MeetingVocabulary.DefaultTitle, prompt, []) == prompt && Refusal(() => TextLibraryValidation.Validate(pack.Corrections, [])) is null,
+                $"{pack.Name} parses, is small ({pack.Terms.Count} terms, {prompt.Length} characters), reaches a meeting prompt term for term and has no colliding corrections");
+        }
+
+        // A correction applies to every dictation in its language, so a pack's must leave ordinary text alone.
+        var software = Pack("Software development");
+        var everyCorrection = TermPacks.All.SelectMany(pack => pack.Corrections).ToList();
+        string Corrected(string text) => new PreparedDictation(text, everyCorrection, [], "en", false, false).Text;
+        Check(software.Terms.Contains("pull request") && Corrected("The poll requests your ZIP code.") == "The poll requests your ZIP code."
+            && Corrected("The poll request went to the elections office.") == "The poll request went to the elections office.",
+            "the software pack has \"pull request\" as a term, and no pack's correction rewrites \"poll request\" or \"poll requests\" in ordinary English");
+
+        // Adding a pack, then adding it again: the second time adds nothing. No pack shipped corrects, so a test pack has two corrections.
+        var embedded = Pack("Embedded systems");
+        var corrective = software with { Name = "Test", Corrections = [new() { Original = "git hub", Replacement = "GitHub", Language = "en" }, new() { Original = "git lab", Replacement = "GitLab", Language = "en" }] };
+        var first = TermPacks.Additions(corrective, ["Okafor", "GITHUB"], [], []);
+        var listed = new List<string> { "Okafor", "GITHUB" }; listed.InsertRange(0, first.Terms);
+        var corrections = first.Corrections.ToList();
+        var second = TermPacks.Additions(corrective, listed, corrections, []);
+        Check(first.Terms.SequenceEqual(software.Terms.Where(term => term != "GitHub")) && first.PresentTerms.SequenceEqual(["GitHub"]) && first.Corrections.Count == 2
+            && second.Terms.Count == 0 && second.Corrections.Count == 0 && second.PresentTerms.SequenceEqual(software.Terms),
+            "a pack adds its terms the list lacks, names a listed one in any case, adds its corrections, and adding it twice changes nothing");
+        Check(!ReferenceEquals(first.Corrections[0], corrective.Corrections[0]) && TermPacks.Additions(embedded, ["zephyr"], [], []) is { Corrections.Count: 0, PresentTerms: ["Zephyr"] } added && added.Terms.Count == embedded.Terms.Count - 1,
+            "a pack's corrections are copies, so an edit in the list leaves the pack alone; a pack without corrections adds only terms");
+        var sameInEveryLanguage = new PhraseRule { Original = "Git Hub ", Replacement = "GitHub", Language = "auto" };
+        Check(TermPacks.Additions(corrective, [], [sameInEveryLanguage], []).Corrections.Select(rule => rule.Original).SequenceEqual(["git lab"]),
+            "a correction of the user's that already makes the pack's, here in every language, is skipped instead of reported");
+
+        // A pack with a user's colliding correction or snippet is refused with the collision named, as Import refuses a file.
+        const string Collision = "A spoken phrase collides across corrections/snippets: ";
+        Check(Refusal(() => TermPacks.Additions(corrective, [], [new() { Original = "git hub", Replacement = "get hub", Language = "en" }], [])) == Collision + "git hub"
+            && Refusal(() => TermPacks.Additions(corrective, [], [new() { Original = "Git hub", Replacement = "GH", Language = "auto" }], [])) == Collision + "Git hub"
+            && Refusal(() => TermPacks.Additions(corrective, [], [], [new() { Original = "git hub", Replacement = "snippet", Language = "auto" }])) == Collision + "git hub"
+            && Refusal(() => TermPacks.Additions(corrective, [], [new() { Original = "git hub", Replacement = "GitHub", Language = "de" }], [])) is null,
+            "a pack whose correction collides with the user's correction or snippet is refused and the phrase named; the same phrase in another language does not collide");
+
+        // Pack files: a damaged file, a blank, padded, separated or repeated term and colliding corrections are refused.
+        static string PackFile(string terms, string corrections = "[]") => $"{{\"Name\":\"Test\",\"Terms\":[{terms}],\"Corrections\":{corrections}}}";
+        bool Damaged(string json) { try { TermPacks.Parse(json); return false; } catch (System.Text.Json.JsonException) { return true; } }
+        Check(TermPacks.Parse(PackFile("\"UART\", \"I2C\"")) is { Terms: ["UART", "I2C"], Corrections: [] } && TermPacks.Parse("{\"Name\":\"Test\",\"Terms\":[\"UART\"]}").Corrections.Count == 0
+            && Damaged("{\"Name\":\"Test\",\"Terms\":[") && Refusal(() => TermPacks.Parse("null")) == "Not a term pack." && Refusal(() => TermPacks.Parse(PackFile(""))) == "A term pack needs a name and terms."
+            && Refusal(() => TermPacks.Parse(PackFile("\"UART\", \" \""))) == "Test: a term is blank, padded or holds a separator." && Refusal(() => TermPacks.Parse(PackFile("\" UART\""))) == "Test: a term is blank, padded or holds a separator."
+            && Refusal(() => TermPacks.Parse(PackFile("\"SPI, I2C\""))) == "Test: a term is blank, padded or holds a separator." && Refusal(() => TermPacks.Parse(PackFile("\"UART\", \"uart\""))) == "Test: “UART” is listed twice."
+            && Refusal(() => TermPacks.Parse(PackFile("\"UART\"", "[{\"Original\":\"you art\",\"Replacement\":\"UART\"},{\"Original\":\"You Art\",\"Replacement\":\"U-ART\",\"Language\":\"en\"}]"))) == "A spoken phrase collides across corrections/snippets: you art",
+            "a pack file is read with missing corrections as none, and refused when damaged, empty, with a blank, padded, separated or repeated term or with colliding corrections");
+    }
+
+    public static void VerifyTranscriptTerms()
+    {
+        // Rows of a meeting as last saved and as saved now; the offers read as "Term; Term".
+        static string Shown(IEnumerable<string> terms) => string.Join("; ", terms);
+        static string Offered(string vocabulary, params (string Before, string After)[] rows) => Shown(TranscriptTerms.Find(rows, vocabulary));
+        static string Edit(string before, string after) => Offered("Private Flow, Qwen", (before, after));
+
+        Same(Edit("Thanks, Mariano, for the update.", "Thanks, Mariana, for the update."), "Mariana", "a misspelled name is offered");
+        Same(Edit("That is Lindquist's report.", "That is Lindqvist's report."), "Lindqvist", "a possessive offers the name it belongs to");
+        Same(Edit("Ask oak a four about it.", "Ask Okafor about it."), "Okafor", "a name misheard as several words is offered");
+        Same(Edit("The decoder is codecs.", "The decoder is Codex."), "Codex", "a name misheard as an ordinary word of near spelling is offered");
+        Same(Offered("Private Flow, mariana", ("Thanks, Mariano.", "Thanks, Mariana.")), "", "a term already in the vocabulary, in any case, is not offered");
+        Same(Edit("Ask Mariano— now.", "Ask Mariana— now.") + " / " + Offered("Mariana", ("Ask Mariano– now.", "Ask Mariana– now.")), "Mariana / ",
+            "a name before an em dash is offered without the dash, and one before an en dash is found in the vocabulary");
+
+        Same(Edit("Flash the s t m thirty two board.", "Flash the STM32 board."), "STM32", "a technical term with digits is offered");
+        Same(Edit("Train it with pie torch.", "Train it with PyTorch."), "PyTorch", "a technical term misheard as two words is offered");
+        Same(Edit("We certify against the standard.", "We certify against IEC 62304."), "IEC 62304", "a number continues a technical term");
+        Same(Edit("Compile it for x eighty six.", "Compile it for x86-64."), "x86-64", "a hyphenated term with digits is offered");
+        Same(Edit("The code is on github.", "The code is on GitHub."), "GitHub", "a technical term written in its capitals is offered");
+        Same(Edit("Write it in c sharp.", "Write it in C#."), "C#", "a language's sign makes a term");
+        Same(Edit("Write it in C.", "Write it in C#."), "C#", "a language's sign added to a letter makes a term");
+
+        Same(Edit("Herr Muller kommt morgen.", "Herr Müller kommt morgen."), "Müller", "a German name with an umlaut is offered");
+        Same(Edit("Hablé con Joaquin ayer.", "Hablé con Joaquín ayer."), "Joaquín", "a Spanish name with an accent is offered");
+        Same(Edit("¿Hablaste con mariano?", "¿Hablaste con Mariana?"), "Mariana", "a Spanish name the recognizer wrote in lower case is offered");
+        Same(Edit("Frau Gonzales übernimmt das.", "Frau González übernimmt das."), "González", "two accents in a name are still a near spelling");
+
+        foreach (var (before, after, what) in new[]
+        {
+            ("Can we do the demo before lunch?", "Could we do the demo after lunch?", "English rewording"),
+            ("We meet on Thursday.", "We meet on Friday.", "another weekday"),
+            ("We meet next week.", "We meet next Friday.", "a weekday in place of an ordinary word"),
+            ("Then we go.", "When we go.", "a function word at the start of a sentence"),
+            ("We met him today.", "We met Mark today.", "a name in place of a pronoun"),
+            ("Der Termin ist morgen.", "Das Treffen ist morgen.", "German rewording with capitalized nouns"),
+            ("Wir sehen uns morgen.", "Wir sehen uns am Mittag.", "a German noun in place of a lowercase word"),
+            ("Das ist gut.", "Das ist Mist.", "a German noun in place of an adjective"),
+            ("Die Besprechung war gut.", "Die Besprechungen waren gut.", "a German noun with an ending added"),
+            ("Nos vemos el lunes.", "Nos vemos el martes.", "Spanish rewording"),
+            ("I talked to anna.", "I talked to Anna.", "a name only capitalized"),
+            ("That is ok.", "That is OK.", "a short word only capitalized"),
+            ("It takes fifteen minutes.", "It takes 15 minutes.", "a number written in digits"),
+            ("Meet at five pm.", "Meet at 5pm.", "a time written in digits"),
+            ("so yeah we will probably see each other again soon", "Mariana will send the final report to Lindqvist tomorrow", "a sentence written anew"),
+            ("Tim and Tom are here.", "Tim and Tim are here.", "a short name changed to another"),
+        })
+            Same(Edit(before, after), "", $"{what} is not offered");
+        foreach (var (before, after, what) in new[]
+        {
+            ("Thanks Mariana", "Thanks, Mariana.", "commas and a full stop"),
+            ("Compile it for x86 64.", "Compile it for x86-64.", "a hyphen in place of a space"),
+            ("The I.E.C. norm applies.", "The IEC norm applies.", "dots dropped from an abbreviation"),
+            ("We certify against IEC 6 2 3 0 4.", "We certify against IEC 62304.", "spaces dropped from a number"),
+            ("Send an e-mail.", "Send an email.", "a hyphen dropped"),
+        })
+            Same(Edit(before, after), "", $"an edit of punctuation or spacing only ({what}) is not offered");
+        foreach (var (before, after, what) in new[]
+        {
+            ("Wir prüfen die Daten.", "Wir prüfen die Taten.", "a German noun after an article"),
+            ("Der Vertrag ist fertig.", "Der Vortrag ist fertig.", "a German noun after an article at a sentence start"),
+            ("Wir zeigen das Projekt morgen.", "Wir zeigen das Produkt morgen.", "a German noun two letters from another after an article"),
+            ("Report the numbers today.", "Export the numbers today.", "an English word at the start of a sentence"),
+            ("Review the draft first.", "Revise the draft first.", "an English verb at the start of a sentence"),
+            ("Change the battery now.", "Charge the battery now.", "an English verb one letter from another at the start of a sentence"),
+            ("Lindquist sends the test report.", "Lindqvist sends the test report.", "a name at the start of a sentence, where a capital says nothing"),
+        })
+            Same(Edit(before, after), "", $"{what} is not offered");
+        Same(Offered("", ("Wir brauchen mehr Daten.", "Wir brauchen mehr Taten."), ("Die Daten fehlen noch.", "Die Daten fehlen noch.")), "",
+            "a German noun without an article is not offered when the meeting writes the replaced word after one elsewhere");
+        Same(Offered("", ("Wir brauchen mehr Daten.", "Wir brauchen mehr Taten."), ("Die Taten zählen.", "Die Taten zählen.")), "",
+            "a German noun without an article is not offered when the meeting writes the new word after one elsewhere");
+        Same(Offered("", ("Thanks, Mariano.", "Thanks, Mariana."), ("Ask Mariano too.", "Ask Mariano too.")), "Mariana",
+            "a name is still offered when the meeting writes the misheard spelling elsewhere as a name");
+        Same(Offered("", ("Thanks, Mariano.", "Thanks, Mariana."), ("Flash the s t m thirty two board.", "Flash the STM32 board."), ("Hablé con Joaquin ayer.", "Hablé con Joaquín ayer."),
+                ("Mariano agreed.", "Mariano agreed."), ("We asked Lindquist.", "We asked Lindqvist."), ("Ask Lindkvist.", "Ask Lindqvist."), ("Ask mariano too.", "Ask Mariana too.")),
+            "Mariana; STM32; Joaquín; Lindqvist", "several names in one save are offered once each in the order they appear");
+
+        // A term is offered only as long as a meeting's prompt takes it: four words and 40 characters.
+        var longestTerm = "STM32" + new string('A', 35);
+        var limited = Offered("", ("Ask about the new board.", "Ask about the STM32 Nucleo Dev Kit."), ("Flash the board.", $"Flash the {longestTerm}."));
+        var prompt = MeetingVocabulary.Prompt("", MeetingVocabulary.DefaultTitle, TranscriptTerms.Learn(TranscriptTerms.Find([("Ask about the new board.", "Ask about the STM32 Nucleo Dev Kit."), ("Flash the board.", $"Flash the {longestTerm}.")], ""), "").Vocabulary, []);
+        Check(limited == $"STM32 Nucleo Dev Kit; {longestTerm}" && prompt == $"STM32 Nucleo Dev Kit, {longestTerm}"
+            && Edit("Ask about the new board.", "Ask about the STM32 Nucleo Dev Kit Board.") == "" && Edit("Flash the board.", $"Flash the {longestTerm}A.") == "",
+            $"a term of four words or 40 characters is offered and reaches a meeting's prompt, one of five words or 41 characters is not ({limited}; prompt {prompt})");
+
+        var (vocabulary, added) = TranscriptTerms.Learn(["Mariana", "STM32", "Joaquín"], "Private Flow,Qwen ; Lumen");
+        Check(vocabulary == "Private Flow, Qwen, Lumen, Mariana, STM32, Joaquín" && added.SequenceEqual(["Mariana", "STM32", "Joaquín"]),
+            "adding appends the terms to the vocabulary as a pasted list is appended");
+        var nothingNew = TranscriptTerms.Learn(["qwen"], "Private Flow,Qwen ; Lumen");
+        Check(nothingNew.Vocabulary == "Private Flow,Qwen ; Lumen" && nothingNew.Added.Count == 0, "a term the vocabulary has by now keeps its text byte for byte");
+
+        // Saves of a meeting's row one after another, each read as the offer its card shows; an empty offer closes the card.
+        var tracked = new TranscriptOffers();
+        string Saved(string meetingId, string before, string after) =>
+            Shown(tracked.Saved(meetingId, new Dictionary<string, string> { ["row"] = before }, [new MeetingSegment { Id = "row", Text = after }], ""));
+        Same(Saved("revert", "Thanks, Mariano.", "Thanks, Mariana.") + " / " + Saved("revert", "Thanks, Mariana.", "Thanks, Mariano."), "Mariana / ",
+            "a name saved back to the recognizer's spelling offers nothing, in neither direction");
+        Same(Saved("typo", "Thanks, Mariano.", "Thanks, Mariena.") + " / " + Saved("typo", "Thanks, Mariena.", "Thanks, Mariana."), "Mariena / Mariana",
+            "a typo corrected in a later save offers only the final spelling");
+        Same(Saved("term", "Flash the s t m thirty two board.", "Flash the STM32 board.") + " / " + Saved("term", "Flash the STM32 board.", "Flash the s t m thirty two board."), "STM32 / ",
+            "a technical term saved back offers nothing");
+        var beforeForget = Saved("again", "I asked Lindquist.", "I asked Lindqvist.");
+        tracked.Forget("again");
+        Same(beforeForget + " / " + Saved("again", "I asked Lindqvist.", "I asked Lindqvist today."), "Lindqvist / ",
+            "after the meeting is transcribed again, a save compares with the new transcript");
+
+        // A misheard name is offered as a term alone: the card names no correction, and adding stores the vocabulary and nothing else.
+        var pressed = 0;
+        var one = TranscriptTerms.Offer(TranscriptTerms.Find([("Thanks, Mariano.", "Thanks, Mariana.")], ""), () => pressed++);
+        var several = TranscriptTerms.Offer(["Mariana", "STM32", "Joaquín"], () => pressed++);
+        one.Action!.Invoke(); several.Action!.Invoke();
+        Check(one is { Key: TranscriptTerms.OfferKey, Kind: NoticeKind.Note, Dismissable: true, Title: "Mariana is not in the vocabulary",
+                Text: "In the vocabulary, it helps later meetings and dictations spell it as your edit does. With the Concise style, the vocabulary goes to your API with each dictation and transcribed file." }
+            && one.Action.Label == "Add Mariana to the vocabulary"
+            && several is { Title: "3 names and terms are not in the vocabulary",
+                Text: "Your edits wrote Mariana, STM32 and Joaquín. In the vocabulary, they help later meetings and dictations spell them the same way. With the Concise style, the vocabulary goes to your API with each dictation and transcribed file." }
+            && several.Action!.Label == "Add them to the vocabulary" && pressed == 2,
+            $"one card lists the terms of a save, names no correction, and adds them only when pressed ({one.Text} {several.Text})");
+        Same(TranscriptTerms.Added(added) + " " + TranscriptTerms.Added(nothingNew.Added), "Mariana, STM32 and Joaquín added to the vocabulary. The vocabulary already has these names and terms.",
+            "the status line names what was added, or that the vocabulary had it");
+    }
 }

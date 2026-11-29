@@ -41,7 +41,7 @@ internal abstract class PillWindow : Window
         };
         // No fade-in: it would run on the interface thread, which opening the microphone holds right after the pill shows.
         Loaded += (_, _) => wave.Start();
-        Closed += (_, _) => wave.Stop();
+        Closed += (_, _) => { wave.Stop(); flash?.Stop(); };
         AutomationProperties.SetName(this, name);
     }
     // While the devices open the press is registered, but nothing records yet: a grey outline and faint bars, unlike a silent recording,
@@ -52,11 +52,24 @@ internal abstract class PillWindow : Window
         get => starting;
         set
         {
-            starting = value;
-            outline.BorderBrush = value ? StartingOutline : System.Windows.Media.Brushes.White; wave.Opacity = value ? .3 : 1;
+            starting = value; flash?.Stop();
+            outline.BorderBrush = value ? StartingOutline : System.Windows.Media.Brushes.White; outline.BorderThickness = new Thickness(1.5); wave.Opacity = value ? .3 : 1;
             AutomationProperties.SetName(this, value ? "Private Flow starting" : name);
         }
     }
+    private System.Windows.Threading.DispatcherTimer? flash;
+    // A brief thicker outline in another colour that confirms a press, such as a marked moment; the pill keeps its place and never takes
+    // the focus.
+    protected void Flash(System.Windows.Media.Brush brush, string flashName)
+    {
+        flash?.Stop();
+        outline.BorderBrush = brush; outline.BorderThickness = new Thickness(3);
+        AutomationProperties.SetName(this, flashName);
+        flash = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
+        flash.Tick += (_, _) => Starting = starting;
+        flash.Start();
+    }
+    internal bool Flashing => flash?.IsEnabled == true;
     // Shown once off every screen and closed after its first frame, so a press does not wait for WPF to prepare the first pill.
     internal static void WarmUp(PillWindow pill)
     {

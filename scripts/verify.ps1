@@ -104,11 +104,42 @@ function Get-JobEngine($job) {
     $meeting = "$($written.MeetingModelPath)"
     [pscustomobject]@{ Label = "$($job.Data.Label)"; EnginePath = $written.EnginePath; ModelPath = $written.ModelPath; MeetingModelPath = $meeting; VadModelPath = $written.VadModelPath }
 }
+# The names of the scenarios meeting-eval.ps1 declares, read from its syntax tree without running it (running it would download its assets):
+# each Add-Scenario call's name, a literal or a double-quoted string of the variables of the foreach loops around it over constant lists,
+# once per value. Any other form of name ends the run, so that no scenario is left out unnoticed.
+function Get-MeetingScenarioNames([string]$Script) {
+    $tokens = $null; $errors = $null
+    $tree = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errors)
+    if ($errors) { throw "$Script does not parse: $($errors[0].Message)" }
+    foreach ($call in $tree.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-Scenario' }, $true)) {
+        $name = $call.CommandElements[1]
+        if ($name -is [Management.Automation.Language.StringConstantExpressionAst]) { $name.Value; continue }
+        $unreadable = "verify.ps1 cannot list the scenario $($name.Extent.Text) on line $($call.Extent.StartLineNumber) of ${Script}: its name is neither a literal nor built from the variables of the foreach loops around it."
+        if ($name -isnot [Management.Automation.Language.ExpandableStringExpressionAst] -or $name.StringConstantType -ne 'DoubleQuoted') { throw $unreadable }
+        $loops = @{}
+        for ($parent = $call.Parent; $parent; $parent = $parent.Parent) {
+            if ($parent -is [Management.Automation.Language.ForEachStatementAst] -and -not $loops.ContainsKey($parent.Variable.VariablePath.UserPath)) { $loops[$parent.Variable.VariablePath.UserPath] = $parent.Condition }
+        }
+        $combinations = @(@{})
+        foreach ($variable in @($name.NestedExpressions | ForEach-Object { if ($_ -is [Management.Automation.Language.VariableExpressionAst]) { $_.VariablePath.UserPath } else { '' } } | Select-Object -Unique)) {
+            if (-not $loops.ContainsKey($variable)) { throw $unreadable }
+            try { $values = @($loops[$variable].SafeGetValue()) } catch { throw $unreadable }
+            $combinations = @(foreach ($combination in $combinations) { foreach ($value in $values) { $next = $combination.Clone(); $next[$variable] = $value; $next } })
+        }
+        $template = [scriptblock]::Create($name.Extent.Text)
+        foreach ($combination in $combinations) {
+            $variables = New-Object 'Collections.Generic.List[psvariable]'
+            foreach ($entry in $combination.GetEnumerator()) { $variables.Add((New-Object psvariable $entry.Key, $entry.Value)) }
+            $template.InvokeWithContext($null, $variables)
+        }
+    }
+}
 function Get-EngineArguments($engine) {
     @('-App', $App, '-EnginePath', $engine.EnginePath, '-ModelPath', $engine.ModelPath, '-VadModelPath', $engine.VadModelPath, '-EngineLabel', $engine.Label) +
         $(if ($engine.MeetingModelPath) { @('-MeetingModelPath', $engine.MeetingModelPath) } else { @() })
 }
 function Get-EngineJobs {
+    . (Join-Path $PSScriptRoot 'eval-common.ps1')
     $jobs = @()
     $jobs += New-Job 'engine/prepare-clips' {
         param($job, $folder)
@@ -125,16 +156,14 @@ function Get-EngineJobs {
         . (Join-Path $PSScriptRoot 'eval-common.ps1')
         $data = Join-Path $folder 'data'; $result = Join-Path $folder 'workspace'
         Write-EvalSettings $data (Get-InstalledEngine) 'auto' $true
-        $env:PRIVATE_FLOW_DATA_DIR = $data
         # The verification host built beside the package runs the workspace verification; the package does not have it.
-        $process = Start-Process -FilePath (Get-VerificationHost $App) -ArgumentList @('--verify-workspace', "`"$result`"") -WindowStyle Hidden -PassThru
-        if (-not $process.WaitForExit(600000)) { $process.Kill(); throw 'Workspace verification timed out.' }
-        $report = Get-Content -LiteralPath (Join-Path $result 'result.json') -Raw | ConvertFrom-Json
+        $report = Invoke-WorkspaceVerification (Get-VerificationHost $App) $data $result
         Copy-Item -LiteralPath (Join-Path $result 'result.json') -Destination (Join-Path $folder 'result.json')
         if (-not $report.Passed) { throw "Workspace verification failed after $(@($report.Checks).Count) checks: $($report.Error)" }
-    # It times the interface thread (never busy over 0.25 s), so it runs alone: it takes every core.
-    } -Cores $Parallel -TimeoutMinutes 15
-    $meetingScenarios = @([regex]::Matches((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'meeting-eval.ps1') -Raw), "Add-Scenario '([a-z0-9-]+)'") | ForEach-Object { $_.Groups[1].Value })
+    # It times the interface thread (never busy over 0.25 s), so it runs alone: it takes every core. The job's limit is above the host's,
+    # so a host that runs too long is reported as such.
+    } -Cores $Parallel -TimeoutMinutes ($EvalWorkspaceMinutes + 5)
+    $meetingScenarios = @(Get-MeetingScenarioNames (Join-Path $PSScriptRoot 'meeting-eval.ps1'))
     foreach ($setup in Get-EngineSetups) {
         $setupRoot = ''
         $dependencies = @('engine/prepare-clips')
@@ -142,12 +171,13 @@ function Get-EngineJobs {
             $setupRoot = Join-Path $Output "engines\$($setup.Label)"
             $jobs += New-Job "engine/setup/$($setup.Label)" {
                 param($job, $folder)
-                # Files the installed copy already verified are copied, not downloaded again; setup-engine.ps1 checks their hashes.
+                # Files the installed copy already verified are copied, not downloaded again: its unpacked engine build with the marker
+                # setup-engine.ps1 checks it by, or the archive an earlier version kept, and the models, whose hashes it checks.
                 $owner = Join-Path $env:LOCALAPPDATA 'PrivateFlow'
                 $archive = $(if ($job.Data.Backend -eq 'cuda12') { 'whisper-cublas-12.4.0-bin-x64.zip' } else { 'whisper-bin-x64.zip' })
-                foreach ($seed in @(@('downloads', $archive), @('models', "ggml-$($job.Data.Model).bin"), @('models', 'ggml-large-v3.bin'), @('models', 'ggml-silero-v6.2.0.bin'))) {
+                foreach ($seed in @(@('runtime', $job.Data.Backend), @('downloads', $archive), @('models', "ggml-$($job.Data.Model).bin"), @('models', 'ggml-large-v3.bin'), @('models', 'ggml-silero-v6.2.0.bin'))) {
                     $from = Join-Path $owner "$($seed[0])\$($seed[1])"; $to = Join-Path $job.Data.SetupRoot "$($seed[0])\$($seed[1])"
-                    if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null; Copy-Item -LiteralPath $from -Destination $to }
+                    if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Recurse }
                 }
                 Invoke-RepositoryScript 'setup-engine.ps1' @('-Backend', $job.Data.Backend, '-Model', $job.Data.Model, '-DataRoot', $job.Data.SetupRoot)
             } -Data @{ Backend = $setup.Setup.Backend; Model = $setup.Setup.Model; SetupRoot = $setupRoot } -TimeoutMinutes 120

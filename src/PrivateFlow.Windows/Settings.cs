@@ -66,6 +66,9 @@ public sealed class Settings
     public int PolishWaitSeconds { get; set; } = DefaultPolishWaitSeconds;
     public bool SpeechDetection { get; set; } = true;
     public bool KeepModelWarm { get; set; } = true;
+    // How long the idle Local polish server stays loaded; files from before this setting mean five minutes, as before.
+    [JsonConverter(typeof(NamedChoice<KeepPolishWarm>))]
+    public KeepPolishWarm KeepPolishWarm { get; set; } = KeepPolishWarm.FiveMinutes;
     // Opt-in: the last dictation's audio stays in memory so "Keep as test clip" can save it for the test suite (DictationClips).
     public bool KeepDictationClips { get; set; }
     public bool SpokenFormatting { get; set; }
@@ -76,11 +79,16 @@ public sealed class Settings
     public List<PhraseRule> Corrections { get; set; } = [];
     public List<PhraseRule> Snippets { get; set; } = [];
     public bool RetainMeetingAudio { get; set; }
+    // Each mark also saves a picture of the window in front into the meeting's folder (the owner, 2026-11-23: off by default).
+    public bool MarkScreenshots { get; set; }
     // The last meeting's choices, offered again for the next one.
     public string MeetingLanguages { get; set; } = SpeechLanguages.Offered;
     // Read only from older settings: Load moves its terms into Vocabulary, which meetings now share with dictation.
     public string MeetingVocabulary { get; set; } = "";
     public int MeetingRetentionDays { get; set; } = 30;
+    // Off by default: each meeting's notes also go to this folder as Markdown whenever they change (PrivateFlow.Core.NotesFolder).
+    public bool WriteNotesToFolder { get; set; }
+    public string NotesFolder { get; set; } = "";
     // Model-written notes use the separate meeting notes model (Qwen3.5-4B) on this PC or the API of Concise; files from before this setting mean Extractive.
     [JsonConverter(typeof(NamedChoice<MeetingNotesStyle>))]
     public MeetingNotesStyle MeetingNotesStyle { get; set; } = MeetingNotesStyle.Extractive;
@@ -91,6 +99,12 @@ public sealed class Settings
     // Starts and stops a meeting; key 0 leaves it unset, which is the default.
     public uint MeetingShortcutModifiers { get; set; }
     public uint MeetingShortcutKey { get; set; }
+    // Marks a moment of the meeting that records; key 0 leaves it unset, which is the default.
+    public uint MarkShortcutModifiers { get; set; }
+    public uint MarkShortcutKey { get; set; }
+    // Starts and ends a voice memo, a dictation that is saved and never pasted; key 0 leaves it unset, which is the default.
+    public uint MemoShortcutModifiers { get; set; }
+    public uint MemoShortcutKey { get; set; }
     // The system-audio half of the meeting wave, one of SystemAudioColors.Presets.
     public string SystemAudioColor { get; set; } = SystemAudioColors.Default;
     [JsonConverter(typeof(NamedChoice<ShortcutBehavior>))]
@@ -146,7 +160,7 @@ public sealed class Settings
             settings.Snippets ??= [];
             settings.MeetingLanguages = string.Join(",", SpeechLanguages.Parse(settings.MeetingLanguages)) is { Length: > 0 } meeting ? meeting : SpeechLanguages.Offered;
             settings.Vocabulary = PrivateFlow.Core.MeetingVocabulary.MergeIntoShared(settings.Vocabulary, settings.MeetingVocabulary);
-            settings.MeetingVocabulary = ""; settings.MeetingModelPath ??= "";
+            settings.MeetingVocabulary = ""; settings.MeetingModelPath ??= ""; settings.NotesFolder ??= "";
             settings.MeetingRetentionDays = Math.Clamp(settings.MeetingRetentionDays, 1, 3650);
             settings.MeetingNotesEnginePath ??= ""; settings.MeetingNotesModelPath ??= "";
             settings.MeetingNotesGpuLayers = Math.Max(-1, settings.MeetingNotesGpuLayers);
@@ -156,6 +170,7 @@ public sealed class Settings
             if (!Enum.IsDefined(settings.ShortcutBehavior)) settings.ShortcutBehavior = ShortcutBehavior.Toggle;
             if (!Enum.IsDefined(settings.MeetingNotesStyle)) settings.MeetingNotesStyle = MeetingNotesStyle.Extractive;
             if (!Enum.IsDefined(settings.LocalPolishModel)) settings.LocalPolishModel = LocalPolishModel.PolishModel;
+            if (!Enum.IsDefined(settings.KeepPolishWarm)) settings.KeepPolishWarm = KeepPolishWarm.FiveMinutes;
             // A shortcut a stricter rule of this version refuses is cleared and named once, so it neither registers nor blocks saving.
             var dictationShortcut = new ActivationShortcut(settings.ShortcutModifiers, settings.ShortcutKey);
             if (!dictationShortcut.IsValid)
@@ -167,6 +182,18 @@ public sealed class Settings
             if (meetingShortcut.Key != 0 && !meetingShortcut.IsValid) settings.DroppedShortcuts.Add(("the meeting shortcut", meetingShortcut));
             if (!meetingShortcut.IsValid || meetingShortcut == new ActivationShortcut(settings.ShortcutModifiers, settings.ShortcutKey))
             { settings.MeetingShortcutModifiers = 0; settings.MeetingShortcutKey = 0; }
+            var markShortcut = new ActivationShortcut(settings.MarkShortcutModifiers, settings.MarkShortcutKey);
+            if (markShortcut.Key != 0 && !markShortcut.IsValid) settings.DroppedShortcuts.Add(("the mark shortcut", markShortcut));
+            if (!markShortcut.IsValid || markShortcut == new ActivationShortcut(settings.ShortcutModifiers, settings.ShortcutKey)
+                || markShortcut == new ActivationShortcut(settings.MeetingShortcutModifiers, settings.MeetingShortcutKey))
+            { settings.MarkShortcutModifiers = 0; settings.MarkShortcutKey = 0; }
+            var memoShortcut = new ActivationShortcut(settings.MemoShortcutModifiers, settings.MemoShortcutKey);
+            if (memoShortcut.Key != 0 && !memoShortcut.IsValid) settings.DroppedShortcuts.Add(("the memo shortcut", memoShortcut));
+            // The mark shortcut came first, so a memo shortcut equal to it gives way.
+            if (!memoShortcut.IsValid || memoShortcut == new ActivationShortcut(settings.ShortcutModifiers, settings.ShortcutKey)
+                || memoShortcut == new ActivationShortcut(settings.MeetingShortcutModifiers, settings.MeetingShortcutKey)
+                || memoShortcut == new ActivationShortcut(settings.MarkShortcutModifiers, settings.MarkShortcutKey))
+            { settings.MemoShortcutModifiers = 0; settings.MemoShortcutKey = 0; }
             foreach (var profile in settings.Profiles.Where(profile => profile.ShortcutKey != 0 && !new ActivationShortcut(profile.ShortcutModifiers, profile.ShortcutKey).IsValid))
             {
                 settings.DroppedShortcuts.Add(($"the profile “{profile.Name}”", new(profile.ShortcutModifiers, profile.ShortcutKey)));

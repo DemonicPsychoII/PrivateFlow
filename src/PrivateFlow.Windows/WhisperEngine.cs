@@ -1,11 +1,10 @@
 using System.IO;
 using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
 using PrivateFlow.Core;
 
 namespace PrivateFlow.Windows;
 
-public static class WhisperEngine
+public static partial class WhisperEngine
 {
     private static readonly SpeechWorker Worker = new();
     public static bool IsWarm => Worker.IsWarm;
@@ -49,7 +48,7 @@ public static class WhisperEngine
             var ((segments, runs), model) = await MeetingTranscriber.WithFinalModelAsync(settings, (session, reporter) => MeetingTranscriber.TranscribeAsync(audio, session, languages, reporter, token),
                 token, progress is null ? null : new ProgressCallback<MeetingProgress>(step => progress.Report(step.Share)));
             var language = runs.GroupBy(run => run.Language).OrderByDescending(group => group.Sum(run => run.End - run.Start)).Select(group => group.Key).FirstOrDefault() ?? languages[0];
-            return (new(segments, seconds, language), model);
+            return (new(segments, seconds, language, MeetingTranscriber.FewestBeams(runs)), model);
         }
         finally { File.Delete(file); }
     }
@@ -69,11 +68,6 @@ public static class WhisperEngine
         }
         return new(segments, all.Length / (double)SpeechSegmentation.SampleRate, detected.OrderByDescending(pair => pair.Value).Select(pair => pair.Key).FirstOrDefault() ?? settings.Language);
     }
-    internal static ISampleProvider Mono16Khz(ISampleProvider source)
-    {
-        if (source.WaveFormat.Channels != 1) source = new DownmixProvider(source);
-        return source.WaveFormat.SampleRate == 16000 ? source : new WdlResamplingSampleProvider(source, 16000);
-    }
     public static void ClearStaleTemporaryFiles()
     {
         var dir = Path.Combine(Settings.Root, "temp");
@@ -81,24 +75,5 @@ public static class WhisperEngine
         foreach (var file in Directory.EnumerateFiles(dir))
             if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out _) && Path.GetExtension(file) is ".wav" or ".txt")
                 try { File.Delete(file); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-    }
-}
-
-internal sealed class DownmixProvider(ISampleProvider source) : ISampleProvider
-{
-    private float[] buffer = [];
-    public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 1);
-    public int Read(float[] output, int offset, int count)
-    {
-        var channels = source.WaveFormat.Channels;
-        if (buffer.Length < count * channels) buffer = new float[count * channels];
-        var read = source.Read(buffer, 0, count * channels) / channels;
-        for (var i = 0; i < read; i++)
-        {
-            float sum = 0;
-            for (var channel = 0; channel < channels; channel++) sum += buffer[i * channels + channel];
-            output[offset + i] = sum / channels;
-        }
-        return read;
     }
 }

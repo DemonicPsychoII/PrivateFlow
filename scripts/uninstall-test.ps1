@@ -33,7 +33,9 @@ public static class StandIn {
             File.WriteAllText(lines[2], "EXIT " + child.ExitCode + "\n" + output + errors.Result); return;
         }
         if (arguments.Length == 2 && arguments[0] == "--spawn") {
-            Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 180") { UseShellExecute = false, CreateNoWindow = true });
+            var powerShell = new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 180") { UseShellExecute = false, CreateNoWindow = true };
+            powerShell.EnvironmentVariables.Remove("PSModulePath");
+            Process.Start(powerShell);
             Process.Start(new ProcessStartInfo(arguments[1]) { UseShellExecute = false, CreateNoWindow = true });
         }
         Thread.Sleep(180000);
@@ -67,6 +69,8 @@ function New-Fixture([string]$Name) {
         "$($fake.Temp)\unrelated.txt", "$($fake.Local)\Programs\SomeOtherApp\keep.txt", "$($fake.Outside)\target\keep.txt",
         "$($fake.Clips)\own-20261119-100000-000\manifest.json", "$($fake.Clips)\own-20261119-100000-000\audio.wav", "$($fake.Clips)\own-20261119-100500-000\manifest.json",
         "$($fake.Clips)\own-20261119-100500-000\audio.wav", "$($fake.Evaluation)\recordings\keep.txt") { Set-Content -LiteralPath $file -Value 'x' }
+    # Two stand-in memos, as VoiceMemos writes them.
+    Set-Content -LiteralPath "$($fake.Data)\memos.json" -Value '[{"Id":"1","Created":"2026-11-23T09:01:00+01:00","Text":"stand-in one"},{"Id":"2","Created":"2026-11-23T09:00:00+01:00","Text":"stand-in two"}]'
     Copy-Item -LiteralPath $uninstaller -Destination "$($fake.Install)\scripts\uninstall.ps1"
     New-Item -ItemType Junction -Path "$($fake.Data)\models\linked" -Target "$($fake.Outside)\target" | Out-Null
     Set-Shortcut $fake.Shortcut "$($fake.Install)\PrivateFlow.exe"
@@ -142,8 +146,8 @@ try {
     $fake = New-Fixture 'listing'
     $before = Get-Snapshot $fake
     $run = Invoke-Uninstaller $fake @('-WhatIf')
-    $listed = $fake.Install, "$($fake.Install).old-0123abcd", $fake.Data, "PrivateFlow-install-$('c' * 32)", "PrivateFlow-update-$('d' * 32)", 'Saved meetings: 2', 'Model: ggml-base.bin', 'also files you put there yourself', 'Start menu shortcut', 'Autostart value PrivateFlow', $fake.Clips, 'Kept test clips: 2'
-    Check ($run.ExitCode -eq 0 -and @($listed | Where-Object { $run.Output -notmatch [regex]::Escape($_) }).Count -eq 0 -and $run.Output -match 'What if: Performing the operation "Remove"' -and $run.Output -notmatch 'Set Alias') '-WhatIf lists every location, the meetings and models' $run.Output
+    $listed = $fake.Install, "$($fake.Install).old-0123abcd", $fake.Data, "PrivateFlow-install-$('c' * 32)", "PrivateFlow-update-$('d' * 32)", 'Saved meetings: 2', 'Voice memos: 2, their text in memos.json', 'Model: ggml-base.bin', 'also files you put there yourself', 'Start menu shortcut', 'Autostart value PrivateFlow', $fake.Clips, 'Kept test clips: 2'
+    Check ($run.ExitCode -eq 0 -and @($listed | Where-Object { $run.Output -notmatch [regex]::Escape($_) }).Count -eq 0 -and $run.Output -match 'What if: Performing the operation "Remove"' -and $run.Output -notmatch 'Set Alias') '-WhatIf lists every location, the meetings, the voice memos and models' $run.Output
     Check (Test-NothingRemoved $before $fake) '-WhatIf deletes nothing'
     foreach ($answer in '', 'y', 'yes', 'UNINSTAL') {
         $run = Invoke-Uninstaller $fake -Answer $answer

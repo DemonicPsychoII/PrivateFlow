@@ -99,7 +99,7 @@ internal static class TechnicalSpans
         return length == 0 ? token : token[..length];
     }
 
-    private static bool IsTechnical(string token)
+    internal static bool IsTechnical(string token)
     {
         if (CaseSensitiveUnits.Contains(token)) return true;
         if (token.Length > 1 && token[0] == '-' && (char.IsLetter(token[1]) || token[1] == '-')) return true;

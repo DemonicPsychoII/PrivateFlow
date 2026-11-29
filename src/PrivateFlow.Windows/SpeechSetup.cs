@@ -24,7 +24,7 @@ internal static class SpeechSetup
         if (!await Gate.WaitAsync(0, cancellation)) return "Speech setup is already running. Try again when it finishes.";
         try
         {
-            var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+            var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true }.WithoutInheritedModulePath();
             foreach (var argument in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "-DataRoot", Settings.Root }.Concat(arguments)) start.ArgumentList.Add(argument);
             using var process = Process.Start(start)!;
             // PowerShell and the curl downloads it starts end with Private Flow, also when it quits or crashes during a download.

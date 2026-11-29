@@ -122,6 +122,8 @@ public enum DictationInsertion
     // Automatic insertion is refused in this instance: the test build outside the disposable test VM, or a diagnostic instance. It stays
     // on the Dictate page with the not-pasted notice; nothing is pasted or copied.
     PasteRefused,
+    // A voice memo: saved to the memo list, never pasted and never put on the clipboard.
+    SaveMemo,
 }
 
 // Every change of a dictation's state and what it does. The controller carries out the actions and holds the resources.
@@ -210,9 +212,11 @@ public static class DictationTable
     // does not change, so an idle or hidden window wakes the interface thread every 2 s instead of 20 times a second.
     public static TimeSpan TimerInterval(DictationState state) => IsRecording(state) || IsBusy(state) ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromSeconds(2);
 
-    // pasteAllowed: this instance may paste into other apps (PasteAllowed below).
-    public static DictationInsertion Insertion(bool polishSkipped, string text, bool autoInsert, bool waited, bool pasteAllowed = true) =>
-        polishSkipped ? DictationInsertion.KeepClean
+    // pasteAllowed: this instance may paste into other apps (PasteAllowed below). A memo is saved whatever the insertion settings say;
+    // a skipped polish saves its Clean text.
+    public static DictationInsertion Insertion(bool polishSkipped, string text, bool autoInsert, bool waited, bool pasteAllowed = true, bool memo = false) =>
+        memo ? (string.IsNullOrWhiteSpace(text) ? DictationInsertion.NothingRecognized : DictationInsertion.SaveMemo)
+        : polishSkipped ? DictationInsertion.KeepClean
         : string.IsNullOrWhiteSpace(text) ? DictationInsertion.NothingRecognized
         : !autoInsert ? DictationInsertion.Review
         : !pasteAllowed ? DictationInsertion.PasteRefused

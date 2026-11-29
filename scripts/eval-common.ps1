@@ -29,16 +29,35 @@ $EvalFleurs = [ordered]@{
     es = @{ Name = 'es_419'; Archive = '94f0f3d9fd89c0496385bf0991f2565410cc489a73dd18cafa0ee0177dc5c815'; Transcripts = '352b2a5f03f02fe752254fab737f76519963650f4630d2fb63957177aeec927f' }
     de = @{ Name = 'de_de'; Archive = '72cac13bbddbddf674d8102a9e7b90a3b1db5d777ed92e88eccc5ae69cb8fc9d'; Transcripts = '055b6ddecc9ad493d9ead86babe3ebe225148dd3c174fa6f95cb83a4f9586e18' }
 }
+# Final-pass models to try before the app offers them, from the revision of the whisper models in scripts\models.json; size and SHA-256
+# are Hugging Face's LFS record of that revision.
+$EvalWhisperRevision = '5359861c739e955e79d9a303bcbc70fb988958b1'
+$EvalTrialModels = [ordered]@{
+    'large-v3-q5_0' = @{ File = 'ggml-large-v3-q5_0.bin'; Bytes = 1081140203; Hash = 'd75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1' }
+}
 
-function Get-PinnedFile([string]$Url, [string]$File, [string]$Hash) {
-    if ((Test-Path -LiteralPath $File) -and ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -eq $Hash)) { return $File }
+# Bytes, when given, is checked too; a file of another size is downloaded again without hashing it first.
+function Get-PinnedFile([string]$Url, [string]$File, [string]$Hash, [long]$Bytes = -1) {
+    function Test-Size([string]$Path) { $Bytes -lt 0 -or (Get-Item -LiteralPath $Path).Length -eq $Bytes }
+    if ((Test-Path -LiteralPath $File) -and (Test-Size $File) -and ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -eq $Hash)) { return $File }
     New-Item -ItemType Directory -Force -Path (Split-Path $File -Parent) | Out-Null
     Write-Host "Downloading $([IO.Path]::GetFileName($File))..."
     & (Join-Path $env:SystemRoot 'System32\curl.exe') --fail --location --silent --show-error --retry 3 --output "$File.partial" $Url
     if ($LASTEXITCODE -ne 0) { throw "Download of $Url failed." }
-    if ((Get-FileHash -LiteralPath "$File.partial" -Algorithm SHA256).Hash -ne $Hash) { Remove-Item -LiteralPath "$File.partial"; throw "Checksum mismatch for $File; nothing was kept." }
+    if (-not (Test-Size "$File.partial") -or (Get-FileHash -LiteralPath "$File.partial" -Algorithm SHA256).Hash -ne $Hash) { Remove-Item -LiteralPath "$File.partial"; throw "Size or checksum mismatch for $File; nothing was kept." }
     Move-Item -LiteralPath "$File.partial" -Destination $File -Force
     $File
+}
+# A trial model, downloaded once into the test assets and verified on every run; returns its path.
+function Get-TrialModel([string]$Name) {
+    $model = $EvalTrialModels[$Name]
+    if (-not $model) { throw "Unknown trial model $Name." }
+    Get-PinnedFile "https://huggingface.co/ggerganov/whisper.cpp/resolve/$EvalWhisperRevision/$($model.File)" (Join-Path $EvalAssets "models\$($model.File)") $model.Hash $model.Bytes
+}
+# The engine with a trial model for the final pass; the label names it in place of the meeting model.
+function Use-TrialFinalPassModel($Engine, [string]$Name) {
+    [pscustomobject]@{ Label = ($Engine.Label -replace '\+.*$', '') + "+$Name"; EnginePath = $Engine.EnginePath; ModelPath = $Engine.ModelPath; MeetingModelPath = (Get-TrialModel $Name)
+        VadModelPath = $Engine.VadModelPath }
 }
 
 # Piper and its voices, downloaded once and verified on every run; returns the piper.exe path.
@@ -228,6 +247,19 @@ function Invoke-EvalMode([string]$App, [string]$Mode, [string]$InputPath, [strin
     if (-not $result.Passed) { throw "$Mode failed: $($result.Error)" }
     $result
 }
+# The workspace verification (--verify-workspace) of a verification host with an isolated data folder, for verify.ps1, verify-workspace.ps1
+# and full-eval.ps1 alike: its result.json once the host has ended. On a loaded PC or in the test VM it takes well over 10 minutes.
+$EvalWorkspaceMinutes = 40
+function Invoke-WorkspaceVerification([string]$App, [string]$Data, [string]$Output) {
+    $previous = $env:PRIVATE_FLOW_DATA_DIR
+    try { $env:PRIVATE_FLOW_DATA_DIR = $Data; $process = Start-Process -FilePath $App -ArgumentList @('--verify-workspace', "`"$Output`"") -WindowStyle Hidden -PassThru } finally { $env:PRIVATE_FLOW_DATA_DIR = $previous }
+    if (-not $process.WaitForExit($EvalWorkspaceMinutes * 60000)) { $process.Kill(); throw "Workspace verification timed out after $EvalWorkspaceMinutes minutes." }
+    $result = Get-Content -LiteralPath (Join-Path $Output 'result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    # A timing check that held only through its second try, each in the log of every run, so a rescue that repeats shows.
+    foreach ($rescue in $result.RescuedTimings) { Write-Host "Timing rescued by its second try: $rescue" }
+    foreach ($skipped in $result.NotChecked) { Write-Host "Not checked: $skipped" }
+    $result
+}
 # Your own recordings: counts only, never text. Without reference.txt the words are agreement with a pinned earlier transcript, not accuracy.
 function Get-RecordingLines($result) {
     foreach ($recording in @($result.Recordings)) {
@@ -240,6 +272,13 @@ function Get-RecordingLines($result) {
     }
 }
 function Format-Percent($Value) { if ($null -eq $Value) { '-' } else { '{0:0.0} %' -f (100 * $Value) } }
+# The peak GPU memory per phase, model and mode of a report.
+function Get-GpuMemoryLines($result) {
+    $memory = $result.GpuMemory
+    if (-not $memory) { return 'GPU memory: not sampled (nvidia-smi not found)' }
+    "GPU memory of $($memory.Device), the whole GPU every $($memory.IntervalMilliseconds) ms, so other GPU work such as parallel evaluation jobs counts too; $($memory.IdleMiB) MiB in use before the first model loaded:"
+    foreach ($peak in @($memory.Peaks)) { '  {0}, {1}, {2}: peak {3} MiB, {4} MiB above idle, {5} MiB above the phase''s start' -f $peak.Phase, $peak.Model, $peak.Mode, $peak.PeakMiB, $peak.AboveIdleMiB, $peak.AboveStartMiB }
+}
 
 # Meeting goals (docs\VALIDATION.md). Sets: synthetic (generated speech, mixed-channel included), mixed-channel (a show
 # discussion in each layout) and real (FLEURS, each distinct recording once: the "-show" variant repeats the same speech).

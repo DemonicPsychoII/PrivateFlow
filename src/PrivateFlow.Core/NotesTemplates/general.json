@@ -1,0 +1,34 @@
+{
+  "Id": "general",
+  "Name": "General",
+  "Description": "Summary, decisions, action items, open questions and times, for any meeting.",
+  "RuleCaveat": "Built by rules on this PC, without a model. Listed action items and times are usually right, but some are missing; decisions and open questions are only candidates and most are missing; the summary quotes only a few rows. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date is only words of the task's own rows.",
+  "RuleNotice": "Built by rules on this PC without a model. It misses most decisions and open questions.",
+  "Sections": [
+    {
+      "Key": "summary", "Kind": "summary", "Rules": "summary",
+      "Heading": "Summary", "RuleHeading": "Summary — quoted rows",
+      "Instruction": "3 to 6 sentences on what the meeting was about and what came out of it."
+    },
+    {
+      "Key": "decisions", "Kind": "points", "Rules": "decisions", "Point": "decision", "Points": "decisions",
+      "Heading": "Decisions", "RuleHeading": "Decision candidates — verify against the cited rows",
+      "Instruction": "what the participants decided or agreed on, not proposals that were left open."
+    },
+    {
+      "Key": "actionItems", "Kind": "actions", "Rules": "actions", "Point": "action item", "Points": "action items",
+      "Heading": "Action items — check owner and due date against the cited rows", "RuleHeading": "Action items — owner is the speaker or the person addressed, due date only as spoken",
+      "Instruction": "tasks someone takes on. Give owner and due only when the transcript says who does it and by when; otherwise null. Never guess them."
+    },
+    {
+      "Key": "openQuestions", "Kind": "points", "Rules": "openQuestions", "Point": "open question", "Points": "open questions",
+      "Heading": "Open questions", "RuleHeading": "Open question candidates — verify against the cited rows",
+      "Instruction": "questions raised and not answered in the meeting."
+    },
+    {
+      "Key": "timesMentioned", "Kind": "times", "Rules": "times", "Point": "time", "Points": "times",
+      "Heading": "Times mentioned", "RuleHeading": "Times mentioned",
+      "Instruction": "only clock times and calendar dates or weekdays that were spoken. time is the clock time in digits (\"10:30\", \"4 pm\") or the date or weekday (\"Friday\", \"March 12\"), with day and clock time together where both were said (\"Thursday 9:30\"); text says what it is for. List each time once. Never list version numbers, durations, amounts or vague spans such as \"this week\", \"next month\" or \"a week before release\"."
+    }
+  ]
+}

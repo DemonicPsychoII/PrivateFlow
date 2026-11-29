@@ -119,6 +119,35 @@
         <Expander Header="Original transcription"><TextBox x:Name="Original" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="140" VerticalContentAlignment="Top" AutomationProperties.Name="Original transcription"/></Expander>
        </StackPanel>
       </Border>
+
+      <DockPanel Margin="2,28,2,8">
+       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <Button x:Name="DeleteAllMemosButton" Style="{StaticResource Danger}" Content="Delete all" Click="DeleteAllMemosClick" Margin="0,0,8,0" AutomationProperties.Name="Delete all memos"/>
+        <Button x:Name="MemoButton" Content="New memo" Click="NewMemoClick" ToolTip="Dictate a memo that is saved here and never pasted" AutomationProperties.Name="New memo"/>
+       </StackPanel>
+       <StackPanel VerticalAlignment="Center">
+        <TextBlock Style="{StaticResource SectionHeading}" Text="Voice memos" Margin="0"/>
+        <TextBlock x:Name="MemoCount" Style="{StaticResource RowDescription}"/>
+       </StackPanel>
+      </DockPanel>
+      <ItemsControl x:Name="MemoList" AutomationProperties.Name="Voice memos">
+       <ItemsControl.ItemTemplate>
+        <DataTemplate>
+         <Border Style="{StaticResource Card}" Padding="14,10" Margin="0,0,0,8">
+          <DockPanel>
+           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="12,0,0,0">
+            <Button Style="{StaticResource IconButton}" Click="CopyMemoClick" ToolTip="Copy text" AutomationProperties.Name="{Binding CopyName}"><Path Style="{StaticResource Icon}" Data="{StaticResource IconCopy}"/></Button>
+            <Button Style="{StaticResource IconButton}" Click="DeleteMemoClick" ToolTip="Delete" AutomationProperties.Name="{Binding DeleteName}"><Path Style="{StaticResource Icon}" Data="{StaticResource IconTrash}"/></Button>
+           </StackPanel>
+           <StackPanel>
+            <TextBlock Text="{Binding When}" Foreground="{StaticResource Muted}" FontSize="12.5"/>
+            <TextBlock Text="{Binding Text}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+           </StackPanel>
+          </DockPanel>
+         </Border>
+        </DataTemplate>
+       </ItemsControl.ItemTemplate>
+      </ItemsControl>
      </StackPanel>
     </ScrollViewer>
 
@@ -137,6 +166,10 @@
         </DockPanel>
         <TextBlock x:Name="VocabularyHint" Style="{StaticResource RowDescription}" Margin="2,8,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
        </StackPanel></Border>
+       <Border Style="{StaticResource Row}"><DockPanel>
+        <Button x:Name="AddTermPackButton" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="24,0,0,0" Content="Add a term pack" Click="AddTermPackClick" AutomationProperties.Name="Add a term pack"/>
+        <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Term packs"/><TextBlock Style="{StaticResource RowDescription}" Text="Ready-made terms for embedded systems, medical devices or software development. A pack goes to the top of the list: the recognizer reads about the last 60 terms, so your own names stay at the end."/></StackPanel>
+       </DockPanel></Border>
        <Border Style="{StaticResource Row}" Padding="16,10,16,12"><DockPanel>
         <DockPanel DockPanel.Dock="Top">
          <Button x:Name="DeleteTermsButton" DockPanel.Dock="Right" Style="{StaticResource Danger}" Content="Delete selected" IsEnabled="False" Click="DeleteTermsClick" AutomationProperties.Name="Delete selected"/>
@@ -234,6 +267,20 @@
           <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Shortcut"/><TextBlock x:Name="MeetingShortcutFeedback" Style="{StaticResource RowDescription}" Text="Starts a meeting with the choices on the Meetings page and stops it as Stop and finish does. Not set: click the field and press a combination; Backspace removes it."/></StackPanel>
          </DockPanel></Border>
         </StackPanel></Border>
+        <TextBlock Style="{StaticResource SectionHeading}" Text="Mark shortcut"/>
+        <Border Style="{StaticResource Card}"><StackPanel>
+         <Border Style="{StaticResource Row}" BorderThickness="0"><DockPanel>
+          <TextBox x:Name="MarkShortcutBox" Style="{StaticResource ShortcutField}" DockPanel.Dock="Right" Width="300" Margin="24,0,0,0" VerticalAlignment="Center" IsReadOnly="True" PreviewKeyDown="CaptureMarkShortcut" TextChanged="PreferenceChanged" ToolTip="Click here, then press a key combination; Backspace removes it" AutomationProperties.Name="Mark shortcut"/>
+          <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Shortcut"/><TextBlock x:Name="MarkShortcutFeedback" Style="{StaticResource RowDescription}" Text="Marks the current moment of the meeting that records, from any app, with a screenshot of the window in front when that is turned on under Meeting defaults. Not set: click the field and press a combination; Backspace removes it."/></StackPanel>
+         </DockPanel></Border>
+        </StackPanel></Border>
+        <TextBlock Style="{StaticResource SectionHeading}" Text="Memo shortcut"/>
+        <Border Style="{StaticResource Card}"><StackPanel>
+         <Border Style="{StaticResource Row}" BorderThickness="0"><DockPanel>
+          <TextBox x:Name="MemoShortcutBox" Style="{StaticResource ShortcutField}" DockPanel.Dock="Right" Width="300" Margin="24,0,0,0" VerticalAlignment="Center" IsReadOnly="True" PreviewKeyDown="CaptureMemoShortcut" TextChanged="PreferenceChanged" ToolTip="Click here, then press a key combination; Backspace removes it" AutomationProperties.Name="Memo shortcut"/>
+          <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Shortcut"/><TextBlock x:Name="MemoShortcutFeedback" Style="{StaticResource RowDescription}" Text="Starts and ends a voice memo, which is saved on the Dictate page and never pasted. Not set: click the field and press a combination; Backspace removes it."/></StackPanel>
+         </DockPanel></Border>
+        </StackPanel></Border>
         <TextBlock Style="{StaticResource SectionHeading}" Text="Profile shortcuts"/>
         <Border Style="{StaticResource Card}"><StackPanel>
          <Border Style="{StaticResource Row}" BorderThickness="0"><DockPanel>
@@ -269,7 +316,7 @@
          </DockPanel></Border>
          <Border Style="{StaticResource Row}"><DockPanel>
           <CheckBox x:Name="Technical" DockPanel.Dock="Right" Checked="PreferenceChanged" Unchecked="PreferenceChanged" Margin="24,0,0,0" AutomationProperties.Name="Protect technical text"/>
-          <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Protect technical text"/><TextBlock Style="{StaticResource RowDescription}" Text="Keeps paths, identifiers, numbers with units and code-like words exactly as recognized."/></StackPanel>
+          <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Protect technical text"/><TextBlock Style="{StaticResource RowDescription}" Text="Keeps paths, identifiers, numbers with units and code-like words exactly as recognized. Say camel case motor speed for motorSpeed, end case after it, and open paren or arrow for symbols."/></StackPanel>
          </DockPanel></Border>
          <Border Style="{StaticResource Row}"><DockPanel>
           <CheckBox x:Name="Literal" DockPanel.Dock="Right" Checked="PreferenceChanged" Unchecked="PreferenceChanged" Margin="24,0,0,0" AutomationProperties.Name="Literal mode"/>
@@ -287,7 +334,7 @@
         <Border Style="{StaticResource Card}" Padding="4"><StackPanel>
          <RadioButton x:Name="OutputExact" Style="{StaticResource Option}" GroupName="Output" Checked="ContextChanged" AutomationProperties.Name="Exact output"><StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Exact"/><TextBlock Style="{StaticResource RowDescription}" Text="Word for word, as transcribed."/></StackPanel></RadioButton>
          <RadioButton x:Name="OutputClean" Style="{StaticResource Option}" GroupName="Output" Checked="ContextChanged" AutomationProperties.Name="Clean output"><StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Clean"/><TextBlock Style="{StaticResource RowDescription}" Text="Removes filler words and stutters on this PC and applies clear spoken corrections (&quot;3 pm, no wait, 4 pm&quot;). Keeps your wording."/></StackPanel></RadioButton>
-         <RadioButton x:Name="OutputConcise" Style="{StaticResource Option}" GroupName="Output" Checked="ContextChanged" AutomationProperties.Name="Concise output"><StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Concise"/><TextBlock Style="{StaticResource RowDescription}" Text="Rewritten to the point by the API below, applying spoken corrections (&quot;sorry, I meant …&quot;). Text leaves this PC, never audio; falls back to Clean."/></StackPanel></RadioButton>
+         <RadioButton x:Name="OutputConcise" Style="{StaticResource Option}" GroupName="Output" Checked="ContextChanged" AutomationProperties.Name="Concise output"><StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Concise"/><TextBlock Style="{StaticResource RowDescription}" Text="Rewritten to the point by the API below, applying spoken corrections (&quot;sorry, I meant …&quot;). The text and your vocabulary leave this PC, never audio; falls back to Clean."/></StackPanel></RadioButton>
          <RadioButton x:Name="OutputLocal" Style="{StaticResource Option}" GroupName="Output" Checked="ContextChanged" AutomationProperties.Name="Local polish output"><StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Local polish"/><TextBlock Style="{StaticResource RowDescription}" Text="Polishes text on this PC with the optional local model. Falls back visibly to Clean when unavailable or unsafe."/></StackPanel></RadioButton>
          <Border Style="{StaticResource Row}" Margin="10,0"><DockPanel>
           <ComboBox x:Name="PolishWait" DockPanel.Dock="Right" Width="160" Margin="24,0,0,0" SelectionChanged="PreferenceChanged" AutomationProperties.Name="Local polish wait for meeting notes"/>
@@ -324,7 +371,7 @@
           <StackPanel><TextBlock Style="{StaticResource RowTitle}" Text="Updates"/><TextBlock x:Name="VersionText" Style="{StaticResource RowDescription}"/><TextBlock x:Name="BuildText" Style="{StaticResource RowDescription}"/></StackPanel>
          </DockPanel></Border>
          <Border Style="{StaticResource Row}"><StackPanel>
-          <TextBlock Style="{StaticResource RowTitle}" Text="Privacy"/><TextBlock Style="{StaticResource RowDescription}" Text="Audio and speech recognition never leave this PC. Text, never audio, goes to the API you configure only as the dictated text with the Concise style, or as one meeting's title, languages, vocabulary and transcript text when you press its notes button with the API notes style."/>
+          <TextBlock Style="{StaticResource RowTitle}" Text="Privacy"/><TextBlock Style="{StaticResource RowDescription}" Text="Audio and speech recognition never leave this PC. Text, never audio, goes to the API you configure only as the dictated or transcribed text and your vocabulary with the Concise style, or as one meeting's title, languages, vocabulary and transcript text, with the instructions and point headings of your own template, when you press its notes button with the API notes style."/>
          </StackPanel></Border>
          <Border Style="{StaticResource Row}"><StackPanel>
           <TextBlock Style="{StaticResource RowTitle}" Text="Tray"/><TextBlock Style="{StaticResource RowDescription}" Text="Closing this window keeps Private Flow running in the tray. Double-click the tray icon to open it again."/>

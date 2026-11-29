@@ -96,7 +96,7 @@ internal sealed class UpdateController(Window owner, TrayIcon tray, Action<Updat
                     $"finally {{ Remove-Item -LiteralPath {Quote(copy)} -ErrorAction SilentlyContinue }}" },
                 WorkingDirectory = System.IO.Path.GetTempPath(),
                 UseShellExecute = false
-            });
+            }.WithoutInheritedModulePath());
         }
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         { problem(new("update-not-started", PrivateFlow.Core.NoticeKind.Error, "The update did not start", ex.Message)); return null; }

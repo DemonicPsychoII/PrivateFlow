@@ -1,5 +1,6 @@
 using PrivateFlow.Core;
 using static Harness;
+using static PrivateFlow.Windows.PowerShellChild;
 
 static class ModelSetupChecks
 {
@@ -87,12 +88,13 @@ static class ModelSetupChecks
                 models.SpeechDetection = false;
                 Check(Refusal(ModelCatalogue.VoiceDetection)!.StartsWith("The final pass of meetings and file transcription use it to find speech, also with speech detection off"),
                     "with speech detection off for dictation, the voice detector stays needed, as every meeting final pass and file transcription reads it");
-                Check(PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.SpeechTurbo), true) == "Runs on: GPU (the CUDA build of the speech engine is in use), about 1.3 GB of GPU memory"
+                Check(PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.SpeechTurbo), true) == "Runs on: GPU (the CUDA build of the speech engine is in use), about 1.4 GB of GPU memory"
+                    && PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.SpeechFinalPass), true) == "Runs on: GPU (the CUDA build of the speech engine is in use), about 4.6 GB of GPU memory"
                     && PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.SpeechBase), true).StartsWith("Runs on: GPU")
                     && PrivateFlow.Windows.ModelList.RunsOn(new PrivateFlow.Windows.Settings { EnginePath = Touch(Path.Combine(testRoot, "runtime", "cpu", "whisper-cli.exe")) }, Listed(ModelCatalogue.SpeechBase), true) == "Runs on: processor (the processor build of the speech engine is in use)"
                     && PrivateFlow.Windows.ModelList.RunsOn(new PrivateFlow.Windows.Settings { EnginePath = Path.Combine(testRoot, "missing", "whisper-cli.exe") }, Listed(ModelCatalogue.SpeechBase), false).Contains("as Apply under Speech recognition sets up")
                     && PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.PolishModel), true) == "Runs on: processor (llama.cpp processor build, no GPU layers)",
-                    "a speech model runs where the speech engine build in use runs, with the GPU memory it needs; the Local polish model runs on the processor as its server is started");
+                    "a speech model runs where the speech engine build in use runs, with the GPU memory it needs dictating, the final-pass model with eight beams; the Local polish model runs on the processor as its server is started");
                 Check(PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.NotesModel), true).StartsWith("Runs on: GPU, as many layers as fit")
                     && PrivateFlow.Windows.ModelList.RunsOn(models, Listed(ModelCatalogue.NotesModel), false) == "Runs on: processor (llama.cpp processor build: no NVIDIA GPU)",
                     "the meeting notes model not installed yet runs on the GPU where setup would install the CUDA build, otherwise on the processor");
@@ -207,6 +209,46 @@ static class ModelSetupChecks
             Check(sharedNotes!.StartsWith("Local polish uses it.") && sharedDictation!.StartsWith("Dictation uses it.") && sharedFinalPass!.StartsWith("The final pass of meetings and files uses it.")
                 && outsideRefusal == "Its path was entered by hand; Private Flow removes only the models it installed.",
                 "Remove decides per file: the notes model's file that Local polish reads through its own path is kept, a speech file the final pass shares stays needed after dictation moves away, and a path entered by hand outside the data folder is never deleted");
+            // Remove takes a language model's llama.cpp along: the folder its setup unpacked into, unless the speech engine or the other installed
+            // language model runs from it, and never a folder that is or holds a link.
+            var notesListed = Listed(ModelCatalogue.NotesModel); var polishListed = Listed(ModelCatalogue.PolishModel);
+            var notesRuntime = Path.Combine(testRoot, "runtime", "notes"); var rewriteRuntime = Path.Combine(testRoot, "runtime", "rewrite");
+            var runtimes = new PrivateFlow.Windows.Settings { EnginePath = Path.Combine(testRoot, "runtime", "cuda12", "whisper-cli.exe"),
+                LocalRewriteEnginePath = Touch(Path.Combine(rewriteRuntime, "llama-server.exe")), LocalRewriteModelPath = Touch(PrivateFlow.Windows.ModelList.OwnFile(polishListed)),
+                MeetingNotesEnginePath = Touch(Path.Combine(notesRuntime, "llama-server.exe")), MeetingNotesModelPath = Touch(PrivateFlow.Windows.ModelList.OwnFile(notesListed)) };
+            File.WriteAllBytes(Path.Combine(notesRuntime, "ggml-cuda.dll"), new byte[3000]);
+            var ownFolders = (PrivateFlow.Windows.ModelList.RuntimeFolder(notesListed), PrivateFlow.Windows.ModelList.RuntimeFolder(polishListed), PrivateFlow.Windows.ModelList.RuntimeFolder(Listed(ModelCatalogue.SpeechBase)));
+            var notesAlone = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, notesListed);
+            var polishAlone = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, polishListed);
+            runtimes.LocalRewriteEnginePath = runtimes.MeetingNotesEnginePath;
+            var runByPolish = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, notesListed);
+            File.Delete(runtimes.LocalRewriteModelPath);
+            var polishNotInstalled = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, notesListed);
+            runtimes.EnginePath = Path.Combine(notesRuntime, "whisper-cli.exe");
+            var runBySpeech = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, notesListed);
+            runtimes.EnginePath = Path.Combine(testRoot, "runtime", "cuda12", "whisper-cli.exe");
+            Check(ownFolders == (notesRuntime, rewriteRuntime, null) && notesAlone == notesRuntime && polishAlone == rewriteRuntime && runByPolish is null && polishNotInstalled == notesRuntime
+                && runBySpeech is null && PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, Listed(ModelCatalogue.SpeechBase)) is null && PrivateFlow.Windows.ModelFiles.FolderBytes(notesRuntime) == 3000,
+                "Remove takes a language model's own llama.cpp folder along, unless the installed other language model or the speech engine runs from it; a speech model takes none");
+            var nested = PrivateFlow.Windows.ModelFiles.RuntimeDeletionRefusal(Path.Combine(notesRuntime, "bin"), testRoot);
+            var modelsFolder = PrivateFlow.Windows.ModelFiles.RuntimeDeletionRefusal(Path.Combine(testRoot, "models"), testRoot);
+            var linkInside = Path.Combine(notesRuntime, "linked");
+            var linkedInside = Link(linkInside, outside);
+            var holdsLink = PrivateFlow.Windows.ModelFiles.RuntimeDeletionRefusal(notesRuntime, testRoot);
+            var keptWithLink = PrivateFlow.Windows.ModelList.RuntimeToRemove(runtimes, notesListed);
+            Directory.Delete(linkInside);
+            Directory.Delete(rewriteRuntime, true);
+            var linkedRuntime = Link(rewriteRuntime, outside);
+            var isLink = PrivateFlow.Windows.ModelFiles.RuntimeDeletionRefusal(rewriteRuntime, testRoot);
+            Directory.Delete(rewriteRuntime);
+            Check(nested!.StartsWith("It is not in Private Flow's runtime folder") && modelsFolder!.StartsWith("It is not in Private Flow's runtime folder") && linkedInside && holdsLink == "“linked” in it is a link to another place; Private Flow removes only files in its own folders."
+                && keptWithLink is null && linkedRuntime && isLink == "“rewrite” on its path is a link to another place; Private Flow removes only files in its own folders." && File.Exists(outsideMedium),
+                $"a runtime folder is removed only directly in the data folder's runtime folder, never through a link or with one inside it, and the place a link leads to keeps its files ({holdsLink}; {isLink})");
+            File.WriteAllText(Path.Combine(notesRuntime, ".archive-sha256"), "stand-in marker");
+            var removable = PrivateFlow.Windows.ModelFiles.RuntimeDeletionRefusal(notesRuntime, testRoot);
+            PrivateFlow.Windows.ModelFiles.DeleteRuntime(notesRuntime);
+            Check(removable is null && !Directory.Exists(notesRuntime) && Directory.Exists(Path.Combine(testRoot, "runtime")),
+                "a runtime folder that may go is deleted with everything in it, its marker included; the runtime folder above it stays");
             // Sol's reproduction: a warm server whose launch arguments no longer match the saved choice is not reused.
             var serverType = typeof(PrivateFlow.Windows.LocalRewriter).GetNestedType("LocalServer", System.Reflection.BindingFlags.NonPublic)!;
             var launchMethod = typeof(PrivateFlow.Windows.LocalRewriter).GetMethod("PolishLaunch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
@@ -219,7 +261,7 @@ static class ModelSetupChecks
             {
                 var server = Activator.CreateInstance(serverType, true)!;
                 inert = System.Diagnostics.Process.Start(OperatingSystem.IsWindows()
-                    ? new System.Diagnostics.ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 60") { UseShellExecute = false, CreateNoWindow = true }
+                    ? new System.Diagnostics.ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep 60") { UseShellExecute = false, CreateNoWindow = true }.WithoutInheritedModulePath()
                     : new System.Diagnostics.ProcessStartInfo("sleep", "60") { UseShellExecute = false })!;
                 serverType.GetField("process", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(server, inert);
                 serverType.GetField("identity", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(server, gpuLaunch.GetType().GetProperty("Identity")!.GetValue(gpuLaunch));

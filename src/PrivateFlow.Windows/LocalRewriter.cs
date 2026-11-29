@@ -34,9 +34,16 @@ internal static class LocalRewriter
     }
     private static readonly SemaphoreSlim Gate = new(1);
     private static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
-    private static readonly LocalServer Polish = new(), Notes = new();
+    // The notes run in the background, at below-normal priority; Local polish serves a dictation.
+    private static readonly LocalServer Polish = new(), Notes = new() { Background = true };
     private static volatile string? running;
-    public const string NotesTask = "the meeting notes";
+    // The start of the Local polish server while a dictation records, with its launch and the cancel that stops it while it loads; that
+    // dictation's polish awaits it before it takes the lock.
+    private sealed record EarlyStart(Launch Launch, Task Started, CancellationTokenSource Cancel);
+    private static volatile EarlyStart? early;
+    // The idle unload reads the time here; the workspace verification moves it by hand.
+    internal static TimeProvider Clock { get; set; } = TimeProvider.System;
+    public const string NotesTask = "the meeting notes", PolishTask = "the local polish";
     public const string PolishMissing = "Local polish is not set up on this PC.";
     // The model scripts/setup-rewrite.ps1 downloads for Local polish, named on the setup action; the runtime comes on top.
     public static long PolishModelBytes => ModelCatalogue.Model(ModelCatalogue.PolishModel).Bytes;
@@ -58,7 +65,8 @@ internal static class LocalRewriter
         if (!Gate.Wait(0, CancellationToken.None))
         {
             waiting?.Invoke(running ?? "another local model task");
-            var entered = await Gate.WaitAsync(waitLimit, token);
+            bool entered;
+            using (task == PolishTask ? Notes.RaisePriority() : null) entered = await Gate.WaitAsync(waitLimit, token);
             waitEnded?.Invoke(entered);
             if (!entered) throw new TimeoutException($"Waited too long for {running ?? "another local model task"}.");
         }
@@ -75,8 +83,15 @@ internal static class LocalRewriter
         var sent = ConcisePrompt.Protect(text, quotes);
         string answer;
         IDisposable lease;
+        // A start while the dictation recorded is awaited first, so the polish neither waits for it as for another task nor says so. A start
+        // of another launch, left by an earlier dictation, is stopped instead, and the polish waits for the lock as behind any other task.
+        if (early is { } pending)
+        {
+            if (pending.Launch.Identity == launch.Identity) await pending.Started.WaitAsync(token);
+            else pending.Cancel.Cancel();
+        }
         // The wait is limited by Settings.PolishWaitSeconds; past it the dictation pastes Clean and says why.
-        try { lease = await EnterAsync("the local polish", waiting, TimeSpan.FromSeconds(settings.PolishWaitSeconds), token, waitEnded); }
+        try { lease = await EnterAsync(PolishTask, waiting, TimeSpan.FromSeconds(settings.PolishWaitSeconds), token, waitEnded); }
         catch (TimeoutException) { throw new TimeoutException($"Polish skipped because the wait for {Running ?? "another local model task"} ran out."); }
         using (lease)
             answer = await Polish.CompleteAsync(launch, ConcisePrompt.System(settings.Vocabulary), ConcisePrompt.Wrap(sent) + "\n/no_think", 4096,
@@ -86,6 +101,25 @@ internal static class LocalRewriter
         result = ConcisePrompt.Restore(result, quotes) ?? throw new InvalidOperationException("Local model changed quoted text.");
         if (!RewriteIntegrity.PreservesMeaning(text, result, settings.TechnicalMode)) throw new InvalidOperationException("Local model changed protected facts or technical text.");
         return result;
+    }
+
+    // Whether the Local polish server would run on the GPU with these settings.
+    public static bool PolishRunsOnGpu(Settings settings) => PolishLaunch(settings).UsesGpu;
+    // Starts the Local polish server while a dictation records, so its polish need not wait for the model to load; a server already
+    // running with these settings counts as used now, so the idle unload does not end it during the dictation. The start holds the shared
+    // lock and takes it only when it is free: false while another task, such as meeting notes, holds it, and nothing starts then. Without
+    // the model's files there is nothing to start. It is not tied to the dictation: a cancelled one leaves the server to the idle unload,
+    // unless a polish with another launch, or a meeting's final pass while it loads on the GPU, stops it first.
+    public static bool TryStartPolishEarly(Settings settings)
+    {
+        var launch = PolishLaunch(settings);
+        if (!File.Exists(launch.Engine) || !File.Exists(launch.Model)) return true;
+        if (!Gate.Wait(0)) return false;
+        running = PolishTask;
+        var lease = new Lease(Gate);
+        var cancel = new CancellationTokenSource();
+        early = new(launch, Task.Run(async () => { using (lease) await Polish.WarmAsync(launch, cancel.Token); }), cancel);
+        return true;
     }
 
     // One request to the meeting notes model, constrained to the JSON schema. The model is loaded for this request only and unloaded
@@ -128,18 +162,22 @@ internal static class LocalRewriter
     // to the GPU, so no device is used at all.
     private static string[] GpuArguments(int gpuLayers) => gpuLayers < 0 ? ["-ngl", "auto"] : gpuLayers == 0 ? ["-ngl", "0", "--device", "none"] : ["-ngl", gpuLayers.ToString()];
 
-    // Called by the window's timer. Stopping a server waits up to 10 s for its exit, so it runs on the thread pool, holding the lock until then.
-    public static void UnloadIfIdle()
+    // Called by the window's timer with the stored keep-warm time. Stopping a server waits up to 10 s for its exit, so it runs on the thread
+    // pool, holding the lock until then.
+    public static void UnloadIfIdle(KeepPolishWarm keepWarm)
     {
-        if (!Polish.IdleFor(TimeSpan.FromMinutes(5)) || !Gate.Wait(0)) return;
+        if (Polish.Idle is not { } idle || !PolishWarmStart.Unloads(keepWarm, idle) || !Gate.Wait(0)) return;
         _ = Task.Run(() => { try { Polish.Shutdown(); } finally { Gate.Release(); } });
     }
     public static void Shutdown() { Polish.Shutdown(); Notes.Shutdown(); }
     // Before a meeting's final pass checks GPU memory: an idle Local polish server on the GPU (the meeting notes model holds about 3.1 GB)
-    // is stopped under the shared lock; a polish in progress finishes first, and notes stop it themselves.
+    // is stopped under the shared lock, and so is one that an early start still loads there; a polish in progress finishes first, and
+    // notes stop it themselves.
     public static async Task FreeGpuAsync(CancellationToken token)
     {
-        if (!Polish.OnGpu) return;
+        var loadingOnGpu = early is { Launch.UsesGpu: true, Started.IsCompleted: false } pending ? pending : null;
+        if (!Polish.OnGpu && loadingOnGpu is null) return;
+        loadingOnGpu?.Cancel.Cancel();
         // Stopping a server waits up to 10 s for its exit, so it runs on the thread pool, as for the notes.
         await Task.Run(async () =>
         {
@@ -149,21 +187,15 @@ internal static class LocalRewriter
             try { Polish.Shutdown(); } finally { Gate.Release(); }
         }, CancellationToken.None);
     }
-    // Stops both servers unless a task holds them, so a model file can be removed; false while one is in use. On the thread pool, as
-    // for the notes, since stopping waits for the exit.
-    public static Task<bool> StopIdleAsync() => Task.Run(() =>
-    {
-        if (!Gate.Wait(0)) return false;
-        try { Shutdown(); return true; } finally { Gate.Release(); }
-    });
-    public const string SetupTask = "the setup of a local model";
+    public const string SetupTask = "the setup of a local model", RemovalTask = "the removal of a local model";
     public const string RuntimeInPlace = "Local model runtime is in place.";
-    // For a setup that extracts over the local model runtimes: both servers stop and the shared lock stays held, so a dictation waits for
-    // the setup as it waits for notes, until the lease is disposed; null while another task holds the lock.
-    public static Task<IDisposable?> ReserveForSetupAsync() => Task.Run<IDisposable?>(() =>
+    // For a setup that extracts over the local model runtimes, or a removal that deletes a model with its runtime: both servers stop and
+    // the shared lock stays held, so a dictation waits for the task, which it names, as it waits for notes, until the lease is disposed;
+    // null while another task holds the lock. On the thread pool, as for the notes, since stopping waits for the exit.
+    public static Task<IDisposable?> ReserveAsync(string task) => Task.Run<IDisposable?>(() =>
     {
         if (!Gate.Wait(0)) return null;
-        running = SetupTask;
+        running = task;
         var lease = new Lease(Gate);
         try { Shutdown(); return lease; }
         catch { lease.Dispose(); throw; }
@@ -172,13 +204,18 @@ internal static class LocalRewriter
     // One llama-server process; callers hold the shared lock.
     private sealed class LocalServer
     {
+        public bool Background { get; init; }
+        private readonly HelperPriority priority = new();
+        // Called without the lock, by a dictation that waits for this server's task.
+        public IDisposable RaisePriority() => priority.Raise(process);
         private Process? process;
         private string? identity, key;
         private bool onGpu;
         public bool OnGpu => process is { HasExited: false } && onGpu;
         private Uri? address;
-        private DateTime lastUse;
-        public bool IdleFor(TimeSpan span) => process is not null && DateTime.UtcNow - lastUse >= span;
+        private DateTimeOffset lastUse;
+        // How long the server has not been used; null while none runs.
+        public TimeSpan? Idle => process is null ? null : Clock.GetUtcNow() - lastUse;
 
         // With a JSON schema the server constrains the answer to it. An answer that arrives keeps the model loaded however the caller
         // judges it; failures unload it.
@@ -199,12 +236,12 @@ internal static class LocalRewriter
                 if (!response.IsSuccessStatusCode) throw new InvalidOperationException(task + " failed.");
                 using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(timeout.Token), cancellationToken: timeout.Token);
                 var choice = document.RootElement.GetProperty("choices")[0];
-                lastUse = DateTime.UtcNow;
+                lastUse = Clock.GetUtcNow();
                 if (choice.GetProperty("finish_reason").GetString() != "stop") throw new AnswerRejectedException("Local output was incomplete.");
                 return choice.GetProperty("message").GetProperty("content").GetString() ?? "";
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { await StopAsync(); throw new TimeoutException(task + " timed out."); }
-            catch (OperationCanceledException) { if (identity is null) await StopAsync(); else lastUse = DateTime.UtcNow; throw; }
+            catch (OperationCanceledException) { if (identity is null) await StopAsync(); else lastUse = Clock.GetUtcNow(); throw; }
             catch (AnswerRejectedException) { throw; }
             catch { await StopAsync(); throw; }
         }
@@ -234,6 +271,7 @@ internal static class LocalRewriter
             // Held locally: Quit may stop and clear the field while this waits for the server.
             var started = process = Process.Start(start) ?? throw new InvalidOperationException("The local model could not start.");
             HelperProcessJob.Attach(started);
+            priority.Apply(started, Background);
             _ = DrainAsync(started.StandardOutput); _ = DrainAsync(started.StandardError);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromMinutes(2));
             while (true)
@@ -255,7 +293,14 @@ internal static class LocalRewriter
                 await Task.Delay(250, timeout.Token);
             }
             identity = launch.Identity; onGpu = launch.UsesGpu;
-            lastUse = DateTime.UtcNow;
+            lastUse = Clock.GetUtcNow();
+        }
+        // Starts the server ahead of a request and counts that as a use. A failed or cancelled start is stopped; the request then starts it
+        // again and says why. Callers hold the shared lock and are on the thread pool.
+        public async Task WarmAsync(Launch launch, CancellationToken token)
+        {
+            try { await StartAsync(launch, token); lastUse = Clock.GetUtcNow(); }
+            catch { await StopAsync(); }
         }
         // Stopping waits up to 10 s for the exit, so a request stops its server on the thread pool: a dictation awaits the polish on the
         // interface thread, which would otherwise freeze after Escape during a start, a failure or a change of launch. The lock stays held.

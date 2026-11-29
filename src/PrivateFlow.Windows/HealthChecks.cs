@@ -26,7 +26,7 @@ internal static class HealthChecks
         $"Silero detector: {(File.Exists(settings.VadModelPath) ? "ready" : "missing")}\nLocal polish: {(ModelList.IsInstalled(settings, ModelList.PolishModel(settings)) ? $"ready with {ModelList.PolishModel(settings).Pinned.Name}" : $"optional, {ModelList.PolishModel(settings).Pinned.Name} not installed")}\n" +
         $"Meeting notes model: {(MeetingNotesModel.IsInstalled(settings) ? SpeechSetup.ModelName(settings.MeetingNotesModelPath) : "optional, not installed")}\n" +
         $"Speech worker: {(WhisperEngine.IsWarm ? "warm" : "unloaded")}\n" +
-        "Audio and speech recognition stay on this PC. Text goes to the API only as the dictated text with the Concise style, or as one meeting's title, languages, vocabulary and transcript text when you press its notes button with the API notes style.";
+        "Audio and speech recognition stay on this PC. Text goes to the API only as the dictated or transcribed text and the vocabulary with the Concise style, or as one meeting's title, languages, vocabulary and transcript text, with the instructions and point headings of a template the user made, when you press its notes button with the API notes style.";
     public static async Task<string> SyntheticAsync(Settings settings, CancellationToken token)
     {
         var directory = Path.Combine(Settings.Root, "checks", Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
@@ -34,7 +34,7 @@ internal static class HealthChecks
         try
         {
             await File.WriteAllTextAsync(script, "param([string]$Output)\nAdd-Type -AssemblyName System.Speech\n$taskSynth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n$taskSynth.SetOutputToWaveFile($Output)\n$taskSynth.Speak('This is a private voice test. Please do not delete the file. The number is forty two.')\n$taskSynth.Dispose()", token);
-            var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+            var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true }.WithoutInheritedModulePath();
             foreach (var arg in new[] { "-NoProfile", "-File", script, "-Output", wav }) start.ArgumentList.Add(arg);
             using var process = Process.Start(start)!;
             var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();

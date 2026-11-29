@@ -13,7 +13,13 @@ param(
     [ValidateSet('', 'en', 'de', 'es')][string]$Language = '',
     # Downloads the assets and synthesizes the clips, then stops (scripts/verify.ps1 does this once before its jobs).
     [switch]$PrepareOnly,
-    [string]$EnginePath = '', [string]$ModelPath = '', [string]$VadModelPath = '', [string]$EngineLabel = '', [string]$MeetingModelPath = ''
+    [string]$EnginePath = '', [string]$ModelPath = '', [string]$VadModelPath = '', [string]$EngineLabel = '', [string]$MeetingModelPath = '',
+    # Local polish with an installed llama-server and model: -LocalPolishModel PolishModel runs them as the app runs the Local polish
+    # model (on the processor), MeetingNotesModel as it runs the meeting notes model (on the GPU, automatic layers). Without both
+    # files Local polish is skipped and falls back to Clean, as when it is not set up.
+    [string]$LocalPolishEnginePath = '', [string]$LocalPolishModelPath = '', [ValidateSet('PolishModel', 'MeetingNotesModel')][string]$LocalPolishModel = 'PolishModel',
+    # How often each recording is transcribed and each case polished, for their times: the report gives each one's median and every time.
+    [ValidateRange(1, 20)][int]$Repeat = 1
 )
 . (Join-Path $PSScriptRoot 'eval-common.ps1')
 $App = Get-VerificationHost $App
@@ -67,6 +73,10 @@ Add-Case 'alias' 'en' 'I dictated this with private flow today.' @{ Corrections 
     (Check 'Clean applies an alias' 'Clean' @{ Includes = 'PrivateFlow'; Text = $true })) }
 Add-Case 'alias-other-language' 'en' 'I dictated this with private flow today.' @{ Corrections = @(Rule 'private flow' 'PrivateFlow' 'de'); Speaker = 'Ben'; Checks = @(
     (Check 'A German alias stays out of English dictation' 'Clean' @{ Excludes = 'PrivateFlow'; Text = $true })) }
+Add-Case 'code-commands' 'en' 'Set camel case motor speed end case to [five hundred] and call snake case reset driver open paren close paren.' @{ TechnicalMode = $true
+    Edited = 'Set motorSpeed to [five hundred] and call reset_driver().'; Checks = @(
+    (Check 'Technical mode writes a camel case identifier' 'Clean' @{ Includes = 'motorSpeed'; Text = $true }), (Check 'Technical mode writes a snake case call' 'Clean' @{ Includes = 'reset_driver()'; Text = $true }),
+    (Check 'Concise keeps the dictated identifier' 'Concise' @{ Includes = 'motorSpeed'; Text = $true }), (Check 'Exact keeps the spoken commands' 'Exact' @{ Excludes = 'reset_driver()'; Text = $true })) }
 Add-Case 'literal' 'en' 'Send it to [Peter], sorry, I meant [Maria].' @{ LiteralMode = $true; Speaker = 'Carl'; Checks = @(
     (Check 'Literal mode keeps the spoken correction' 'Clean' @{ Includes = 'Peter' })) }
 Add-Case 'quote' 'en' 'He said quote never trust the build end quote and left.' @{ Edited = 'He said never trust the build and left.'; Checks = @(
@@ -91,6 +101,8 @@ Add-Case 'paragraph' 'de' 'Erste Zeile neuer Absatz zweite Zeile Komma fertig.' 
     (Check 'German spoken formatting turns neuer Absatz into a paragraph break' 'Clean' @{ Includes = "`n`n"; Text = $true })) }
 Add-Case 'email' 'de' 'Hallo Anna, danke für das Update. Ich schicke es bis [Freitag]. Viele Grüße, Alex.' @{ SpokenFormatting = $true; Checks = @(
     (Check 'German email greeting gets its own line' 'Clean' @{ Includes = "Hallo Anna,`n`n"; Text = $true }), (Check 'German email closing gets its own lines' 'Clean' @{ Includes = "Viele Grüße,`nAlex"; Text = $true })) }
+Add-Case 'code-commands' 'de' 'Setz camel case Motor Drehzahl Case Ende auf [fünfhundert].' @{ TechnicalMode = $true; Edited = 'Setz motorDrehzahl auf [fünfhundert].'; Checks = @(
+    (Check 'German dictation writes a camel case identifier' 'Clean' @{ Includes = 'motorDrehzahl'; Text = $true })) }
 Add-Case 'snippet' 'de' 'Füge bitte meine Signatur ein.' @{ Snippets = @(Rule 'meine Signatur' "Viele Grüße`nAlex" 'de'); Edited = 'Füge bitte Viele Grüße Alex ein.'; Checks = @(
     (Check 'A German snippet applies to German dictation' 'Clean' @{ Includes = "Viele Grüße`nAlex"; Text = $true })) }
 Add-Case 'long' 'de' ('Der Releaseplan hat sich diese Woche wieder geändert. Der Hardware-Freeze verschiebt sich auf [Dienstag], den [vierzehnten], und der Firmware-Zweig wird einen Tag später abgezweigt. ' +
@@ -130,12 +142,18 @@ if ($PrepareOnly) { return }
 
 $taskSummary = New-Object System.Collections.Generic.List[string]
 function Out-Summary([string]$text) { Write-Host $text; $taskSummary.Add($text) }
+$taskPolish = @{}
+$taskPolishMissing = @(@($LocalPolishEnginePath, $LocalPolishModelPath) | Where-Object { $_ -and -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+if (-not $LocalPolishEnginePath -or -not $LocalPolishModelPath) { Out-Summary 'Local polish: skipped, -LocalPolishEnginePath and -LocalPolishModelPath name no installed llama-server and model; it falls back to Clean.' }
+elseif ($taskPolishMissing.Count) { Out-Summary "Local polish: skipped, not found: $($taskPolishMissing -join ', '); it falls back to Clean." }
+elseif ($LocalPolishModel -eq 'MeetingNotesModel') { $taskPolish = @{ LocalPolishModel = 'MeetingNotesModel'; MeetingNotesEnginePath = $LocalPolishEnginePath; MeetingNotesModelPath = $LocalPolishModelPath } }
+else { $taskPolish = @{ LocalPolishModel = 'PolishModel'; LocalRewriteEnginePath = $LocalPolishEnginePath; LocalRewriteModelPath = $LocalPolishModelPath } }
 foreach ($taskEntry in $Configuration) {
     $null = $taskEntry -match '^(auto|fixed)(-no-detection)?$'
     $taskMode = $Matches[1]; $taskDetection = -not $Matches[2]
-    Write-EvalSettings $taskData $taskEngine 'auto' $taskDetection
+    Write-EvalSettings $taskData $taskEngine 'auto' $taskDetection -Extra $taskPolish
     $taskSuite = Join-Path $taskRoot "suite-$taskEntry.json"
-    ConvertTo-Json -InputObject ([ordered]@{ LanguageMode = $taskMode; Cases = $taskCases.ToArray() }) -Depth 8 | Set-Content -LiteralPath $taskSuite -Encoding UTF8
+    ConvertTo-Json -InputObject ([ordered]@{ LanguageMode = $taskMode; Repeat = $Repeat; Cases = $taskCases.ToArray() }) -Depth 8 | Set-Content -LiteralPath $taskSuite -Encoding UTF8
     $taskReport = Join-Path $taskReports "$($taskEngine.Label)-piper-$taskEntry.json"
     Write-Host "Evaluating dictation: $($taskEngine.Label), configuration $taskEntry ($($taskCases.Count) recordings)..."
     $taskResult = Invoke-EvalMode $App '--evaluate-dictation' $taskSuite $taskReport $taskData
@@ -157,6 +175,17 @@ foreach ($taskEntry in $Configuration) {
     $taskMisses = @($taskResult.Cases | Where-Object Source -eq 'synthetic' | ForEach-Object { $name = $_.Name; ($_.Styles | Where-Object Style -eq 'Exact').Missed | ForEach-Object { "  $name $_" } })
     Out-Summary "Missed critical items in synthetic speech (Exact): $($taskMisses.Count)"
     $taskMisses | Select-Object -First 20 | ForEach-Object { Out-Summary $_ }
+    if ($taskResult.LocalPolish) {
+        $taskLocal = $taskResult.LocalPolish
+        Out-Summary "Local polish with $($taskLocal.Model) as the $($taskLocal.Kind): the first call, which starts the model, took $($taskLocal.FirstSeconds) s$(if ($Repeat -gt 1) { "; each case polished $Repeat times, its median counted" })"
+        foreach ($taskSource in @($taskLocal.Sources)) {
+            $taskFellBack = @($taskResult.Cases | Where-Object { $_.Source -eq $taskSource.Source -and $_.Polish.Outcome -eq 'fell back' } | ForEach-Object { "$($_.Name) ($($_.Polish.Reason))" })
+            Out-Summary ('  {0}: polished {1} of {2}, fell back to Clean {3}{4}; critical items kept {5}/{6} (Clean {7}/{6}); warm median {8:0.00} s ({9:0.00}-{10:0.00} s)' -f $taskSource.Source, $taskSource.Polished, $taskSource.Cases,
+                $taskSource.FellBack, $(if ($taskFellBack.Count) { ': ' + ($taskFellBack -join ', ') }), $taskSource.CriticalKept, $taskSource.CriticalItems, $taskSource.CleanCriticalKept,
+                $taskSource.WarmMedianSeconds, $taskSource.WarmMinimumSeconds, $taskSource.WarmMaximumSeconds)
+        }
+    }
+    Get-GpuMemoryLines $taskResult | ForEach-Object { Out-Summary $_ }
 }
 $taskSummary | Set-Content -LiteralPath (Join-Path $taskRoot "summary-$($taskEngine.Label).txt") -Encoding UTF8
 Write-Host "Reports: $taskReports"

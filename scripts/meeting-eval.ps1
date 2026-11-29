@@ -11,6 +11,11 @@ param(
     [int]$RealSpeech = 12,
     # Another engine and model than the installed one, for example from an isolated setup-engine.ps1 data root.
     [string]$EnginePath = '', [string]$ModelPath = '', [string]$VadModelPath = '', [string]$EngineLabel = '', [string]$MeetingModelPath = '',
+    # A model to try for the final pass instead of the engine's meeting model, downloaded once into artifacts\test-assets (pinned in
+    # eval-common.ps1); the reports' names carry it.
+    [ValidateSet('', 'large-v3-q5_0')][string]$TrialFinalPassModel = '',
+    # How often each scenario's finish after Stop runs, for its times: the report gives each scenario's medians and every repetition.
+    [ValidateRange(1, 20)][int]$Repeat = 1,
     # final: the live preview, then the final pass (what the app keeps); oracle: every reference utterance transcribed alone in its
     # known language, the recognizer's ceiling.
     [ValidateSet('final', 'oracle')][string]$Mode = 'final',
@@ -29,6 +34,7 @@ $App = Get-VerificationHost $App
 $Configuration = @($Configuration | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($taskEntry in $Configuration) { if ($taskEntry -notmatch '^(auto|en|de|es)(-no-detection)?$') { throw "Unknown configuration $taskEntry." } }
 $taskEngine = Resolve-Engine $EnginePath $ModelPath $VadModelPath $EngineLabel $MeetingModelPath
+if ($TrialFinalPassModel) { $taskEngine = Use-TrialFinalPassModel $taskEngine $TrialFinalPassModel }
 $taskRoot = Join-Path $EvalOutput 'meeting-eval'
 $taskData = Join-Path $taskRoot 'data'; $taskScenarios = Join-Path $taskRoot 'scenarios'; $taskReports = Join-Path $taskRoot 'reports'
 foreach ($taskFolder in $taskData, $taskReports) { New-Item -ItemType Directory -Force -Path $taskFolder | Out-Null }
@@ -421,6 +427,7 @@ foreach ($taskEntry in $taskSelected) {
 
 $taskSummary = New-Object System.Collections.Generic.List[string]
 function Out-Summary([string]$text) { Write-Host $text; $taskSummary.Add($text) }
+function Get-Total($items, [string]$property) { [double](@($items) | Measure-Object $property -Sum).Sum }
 foreach ($taskEntry in @($Configuration | Where-Object { $taskSelected.Count -gt 0 })) {
     $null = $taskEntry -match '^(auto|en|de|es)(-no-detection)?$'
     $taskCorrections = @($Corrections -split ';' | Where-Object { $_ -match '=' } | ForEach-Object { $original, $replacement = $_ -split '=', 2; [ordered]@{ Original = $original.Trim(); Replacement = $replacement.Trim(); Language = 'auto' } })
@@ -428,7 +435,7 @@ foreach ($taskEntry in @($Configuration | Where-Object { $taskSelected.Count -gt
     $taskName = "$($taskEngine.Label)-piper-$taskEntry" + $(if ($Mode -ne 'final') { "-$Mode" }) + $(if ($Tag) { "-$Tag" })
     $taskReport = Join-Path $taskReports "$taskName.json"
     $taskOptions = Join-Path $taskRoot "options-$taskName.json"
-    ConvertTo-Json -InputObject ([ordered]@{ Mode = $Mode; Title = $Title }) | Set-Content -LiteralPath $taskOptions -Encoding UTF8
+    ConvertTo-Json -InputObject ([ordered]@{ Mode = $Mode; Title = $Title; Repeat = $Repeat }) | Set-Content -LiteralPath $taskOptions -Encoding UTF8
     Write-Host "Evaluating meetings: $($taskEngine.Label), configuration $taskEntry, mode $Mode..."
     $taskResult = Invoke-EvalMode $App '--evaluate-meeting' $taskScenarios $taskReport $taskData -Extra @("`"$taskOptions`"")
 
@@ -458,6 +465,28 @@ foreach ($taskEntry in @($Configuration | Where-Object { $taskSelected.Count -gt
         Out-Summary ("Live preview: words {0:P1}, critical {1}/{2}, wrong-language windows {3}, slowest window {4:0.00} s" -f ($taskMatched / [math]::Max(1, $taskWords)),
             ($taskPreview | Measure-Object CriticalRecalled -Sum).Sum, ($taskPreview | Measure-Object CriticalItems -Sum).Sum, ($taskPreview | Measure-Object WrongLanguageWindows -Sum).Sum, ($taskPreview | Measure-Object LongestWindowSeconds -Maximum).Maximum)
     }
+    $taskTimed = @($taskResult.Scenarios | Where-Object FinalPassSteps)
+    if ($taskTimed.Count) {
+        Out-Summary ('{0,-30} {1,7} {2,7} {3,7} {4,7} {5,9} {6,7}' -f 'Finish after Stop (s)', 'Saved', 'Pass', 'Load', 'Speech', 'Language', 'Decode')
+        foreach ($taskScore in $taskTimed) {
+            $taskChannels = @($taskScore.FinalPassSteps.Channels)
+            Out-Summary ('{0,-30} {1,7:0.00} {2,7:0.00} {3,7:0.00} {4,7:0.00} {5,9:0.00} {6,7:0.00}' -f $taskScore.Name, $taskScore.StopToSavedSeconds, $taskScore.ProcessingSeconds, $taskScore.FinalPassSteps.ModelLoadSeconds,
+                (Get-Total $taskChannels SpeechDetectionSeconds), (Get-Total $taskChannels LanguageDetectionSeconds), (Get-Total $taskChannels DecodingSeconds))
+        }
+        Out-Summary ("Saved: from Stop to the completed meeting saved; the evaluation writes and previews every chunk first, so no write or preview is pending. Pass: the final pass. Load: its model. Speech: Silero speech detection. Language: language detection per stretch of speech. Decode: decoding the runs. Steps summed over the channels; each channel in the report" +
+            $(if ($Repeat -gt 1) { "; medians of $Repeat finishes per scenario, each finish in the report." } else { '.' }))
+    }
+    $taskAttribution = @($taskResult.Scenarios | Where-Object SpeakerAttribution | ForEach-Object SpeakerAttribution)
+    if ($taskAttribution.Count) {
+        Out-Summary ('Speaker attribution, {0} reference utterances (at least half of the words): {1} heard on their own channel only, {2} also in a microphone row (an echo the removal kept), {3} only in a microphone row, {4} not heard' -f
+            (Get-Total $taskAttribution Utterances), (Get-Total $taskAttribution RightChannel), (Get-Total $taskAttribution BothChannels), (Get-Total $taskAttribution OtherChannel), (Get-Total $taskAttribution NotHeard))
+        foreach ($taskScore in @($taskResult.Scenarios | Where-Object { $_.SpeakerAttribution.RemotePeople -ge 2 })) {
+            $taskShared = $taskScore.SpeakerAttribution
+            Out-Summary ('Rows mixing remote speakers, {0}: {1} of {2} system rows carry words of two or more of its {3} people; {4} of two or more voices, the show counted as one' -f
+                $taskScore.Name, $taskShared.RowsMixingPeople, $taskShared.SystemRows, $taskShared.RemotePeople, $taskShared.RowsMixingVoices)
+        }
+    }
+    if ($Mode -eq 'final') { Get-GpuMemoryLines $taskResult | ForEach-Object { Out-Summary $_ } }
     $taskMissed = @($taskResult.Scenarios | ForEach-Object { $name = $_.Name; $_.Missed | ForEach-Object { "  $name [$($_.Channel) $($_.Start)s $($_.Tags -join ',')]$(if ($_.FormattingOnly) { ' (format)' }) '$($_.Item)' heard '$($_.HeardForItem)' in '$($_.HeardForUtterance)'" } })
     Out-Summary "Missed critical items: $($taskMissed.Count), $(@($taskResult.Scenarios.Missed | Where-Object FormattingOnly).Count) of them formatting only (first 25; all in $taskReport)"
     $taskMissed | Select-Object -First 25 | ForEach-Object { Out-Summary $_ }

@@ -59,7 +59,11 @@ internal sealed record ErrorReport(int ReferenceWords, int Substitutions, int De
 internal sealed record GroupReport(string Name, ErrorReport Words, int CriticalItems, int CriticalRecalled, int CriticalFormattingOnly = 0);
 internal sealed record MissedItem(string Channel, string Item, bool FormattingOnly, string Speaker, double Start, IReadOnlyList<string> Tags, string Utterance, string HeardForItem, string HeardForUtterance);
 internal sealed record UtteranceReport(string Channel, string Speaker, string Language, double Start, double End, IReadOnlyList<string> Tags, double WordRecall, string Reference, string Heard,
-    IReadOnlyList<string> Critical);
+    IReadOnlyList<string> Critical)
+{
+    public double? OtherChannelRecall { get; init; }
+    public string Attribution { get; init; } = "";
+}
 // Segments are the transcript rows as saved, with their times.
 internal sealed record ChannelReport(string Channel, ErrorReport Words, int CriticalItems, int CriticalRecalled, string Transcript, IReadOnlyList<string> Segments);
 // A time or number the reference marks as critical, searched in the saved meeting the way a user would type it. Produced: the
@@ -79,7 +83,14 @@ internal sealed record ScenarioReport(string Name, string Description, double Se
     public string Mode { get; init; } = "final";
     public PreviewReport? Preview { get; init; }
     public IReadOnlyList<FindabilityReport> Findability { get; init; } = [];
+    // From the evaluation's Stop to the completed meeting saved, and the final pass's steps; medians when the finish was repeated
+    // (Finishes then holds every repetition).
+    public double? StopToSavedSeconds { get; init; }
+    public FinalPassSteps? FinalPassSteps { get; init; }
+    public IReadOnlyList<FinishReport>? Finishes { get; init; }
+    public AttributionSummary? SpeakerAttribution { get; init; }
 }
+internal sealed record FinishReport(double StopToSavedSeconds, double FinalPassSeconds, FinalPassSteps? Steps);
 // Mode "final" scores what the app keeps: the live preview, then the final pass. "oracle" transcribes every reference utterance
 // alone, cut at its known start and end, in its known language: the ceiling of the recognizer for perfect segmentation and language choice.
 internal sealed class EvaluationOptions
@@ -87,6 +98,8 @@ internal sealed class EvaluationOptions
     public string Mode { get; set; } = "final";
     // The meeting's title, given to Whisper with the vocabulary.
     public string Title { get; set; } = MeetingVocabulary.DefaultTitle;
+    // How often each scenario's finish after Stop runs, for its timing; accuracy is scored on the last.
+    public int Repeat { get; set; } = 1;
 }
 
 internal static class MeetingEvaluation
@@ -99,8 +112,10 @@ internal static class MeetingEvaluation
         var options = new JsonSerializerOptions { WriteIndented = true };
         try
         {
+            using var gpu = GpuMemorySampler.Start();
             var evaluation = optionsFile is null ? new EvaluationOptions() : JsonSerializer.Deserialize<EvaluationOptions>(await File.ReadAllTextAsync(optionsFile)) ?? new EvaluationOptions();
             var settings = Settings.Load().Snapshot(); settings.OutputStyle = OutputStyle.Clean;
+            await gpu.IdleAsync();
             var loading = Stopwatch.StartNew();
             await WhisperEngine.TranscribeChunkAsync(new float[Rate], settings, CancellationToken.None);
             var modelLoadSeconds = loading.Elapsed.TotalSeconds;
@@ -109,7 +124,7 @@ internal static class MeetingEvaluation
             foreach (var file in Directory.EnumerateFiles(scenariosFolder, "scenario.json", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
             {
                 var scenario = JsonSerializer.Deserialize<EvaluationScenario>(await File.ReadAllTextAsync(file)) ?? throw new InvalidDataException(file);
-                reports.Add(await EvaluateAsync(scenario, Path.GetDirectoryName(file)!, archive, settings, evaluation));
+                reports.Add(await EvaluateAsync(scenario, Path.GetDirectoryName(file)!, archive, settings, evaluation, gpu));
             }
             await File.WriteAllTextAsync(reportFile, JsonSerializer.Serialize(new
             {
@@ -117,7 +132,7 @@ internal static class MeetingEvaluation
                 Backend = settings.EnginePath.Contains("cuda", StringComparison.OrdinalIgnoreCase) ? "CUDA" : "CPU",
                 settings.Language, settings.SpeechDetection, ModelLoadSeconds = Math.Round(modelLoadSeconds, 2), evaluation.Mode, evaluation.Title, DictationVocabulary = settings.Vocabulary,
                 Corrections = settings.Corrections.Select(rule => $"{rule.Original}={rule.Replacement}").ToArray(),
-                Prompt = MeetingVocabulary.Prompt("", evaluation.Title, settings.Vocabulary, settings.Corrections), Scenarios = reports
+                Prompt = MeetingVocabulary.Prompt("", evaluation.Title, settings.Vocabulary, settings.Corrections), GpuMemory = gpu.Report(), Scenarios = reports
             }, options));
             System.Windows.Application.Current.Shutdown(0);
         }
@@ -189,12 +204,13 @@ internal static class MeetingEvaluation
         }
         catch (Exception ex)
         {
-            await File.WriteAllTextAsync(reportFile, JsonSerializer.Serialize(new { Passed = false, Error = ex.GetType().Name + ": " + ex.Message }, options));
+            await File.WriteAllTextAsync(reportFile, JsonSerializer.Serialize(new { Passed = false, Error = ex.GetType().Name + ": " + ex.Message, Exception = ex.ToString() }, options));
             System.Windows.Application.Current.Shutdown(1);
         }
     }
 
-    private static async Task<ScenarioReport> EvaluateAsync(EvaluationScenario scenario, string folder, MeetingArchive archive, Settings settings, EvaluationOptions evaluation)
+    private static async Task<ScenarioReport> EvaluateAsync(EvaluationScenario scenario, string folder, MeetingArchive archive, Settings settings, EvaluationOptions evaluation,
+        GpuMemorySampler gpu)
     {
         var (channels, placed, clipped) = Compose(scenario, folder);
         var document = new MeetingDocument { Title = evaluation.Title, Status = "Recording", Languages = settings.Language != "auto" ? settings.Language : SpeechLanguages.Offered };
@@ -218,28 +234,57 @@ internal static class MeetingEvaluation
                 }
             }
             archive.Save(document);
-            foreach (var (chunk, index) in chunks.OrderBy(entry => entry.Chunk.Offset).ThenBy(entry => entry.Chunk.Channel == "mic" ? 0 : 1))
-            {
-                var watch = Stopwatch.StartNew();
-                var result = await MeetingCapture.TranscribeChunkAsync(archive, document, chunk, settings, CancellationToken.None);
-                watch.Stop(); processing += watch.Elapsed.TotalSeconds;
-                var before = document.Segments.Select(segment => segment.Id).ToHashSet();
-                MeetingCapture.Append(document, chunk, result); archive.Save(document);
-                var added = document.Segments.Where(segment => !before.Contains(segment.Id)).Select(segment => segment.Text);
-                windows.Add(Window(placed, chunk.Channel, index, chunk.Offset, chunk.Duration, result.Language, watch.Elapsed.TotalSeconds, string.Join(" ", added)));
-            }
+            using (gpu.Measure("preview", "greedy", SpeechSetup.ModelName(settings.ModelPath)))
+                foreach (var (chunk, index) in chunks.OrderBy(entry => entry.Chunk.Offset).ThenBy(entry => entry.Chunk.Channel == "mic" ? 0 : 1))
+                {
+                    var watch = Stopwatch.StartNew();
+                    var result = await MeetingCapture.TranscribeChunkAsync(archive, document, chunk, settings, CancellationToken.None);
+                    watch.Stop(); processing += watch.Elapsed.TotalSeconds;
+                    var before = document.Segments.Select(segment => segment.Id).ToHashSet();
+                    MeetingCapture.Append(document, chunk, result); archive.Save(document);
+                    var added = document.Segments.Where(segment => !before.Contains(segment.Id)).Select(segment => segment.Text);
+                    windows.Add(Window(placed, chunk.Channel, index, chunk.Offset, chunk.Duration, result.Language, watch.Elapsed.TotalSeconds, string.Join(" ", added)));
+                }
             var previewScore = Score(scenario, placed, channels, document, windows, processing, clipped);
             var preview = new PreviewReport(previewScore.Words, previewScore.CriticalItems, previewScore.CriticalRecalled, previewScore.WrongLanguageWindows, Math.Round(processing, 2),
                 windows.Select(window => window.ProcessingSeconds).DefaultIfEmpty(0).Max());
-            var final = Stopwatch.StartNew();
-            var runs = await MeetingTranscriber.FinalizeAsync(archive, document, settings, null, CancellationToken.None);
-            final.Stop();
+            // What MeetingCapture does after Stop once the devices have stopped and the preview has finished; here every chunk was written and
+            // previewed before, so nothing is pending. Repeated for timing, each time from the state a Stop finds.
+            IReadOnlyList<FinalPassRun> runs = []; var finishes = new List<FinishReport>();
+            for (var repetition = 0; repetition < Math.Max(1, evaluation.Repeat); repetition++)
+            {
+                // After a pass the speech model loads again in the background; a Stop finds it loaded and idle.
+                if (settings.KeepModelWarm) await WhisperEngine.LoadAsync(settings, CancellationToken.None);
+                var stopped = Stopwatch.StartNew(); var timeline = new FinalPassTimeline(); double finalPass;
+                using (var finalWindow = gpu.Measure("final pass", $"{SpeechRuntime.FinalPassBeams} beams"))
+                {
+                    archive.RecoverUnlistedChunks(document);
+                    var clock = WhisperEngine.Clock; WhisperEngine.Clock = new AnswerClock(timeline, stopped);
+                    var passStart = stopped.Elapsed.TotalSeconds;
+                    try { runs = await MeetingTranscriber.FinalizeAsync(archive, document, settings, new ProgressCallback<MeetingProgress>(step => timeline.Step(stopped.Elapsed.TotalSeconds, step.Step)), CancellationToken.None); }
+                    finally { WhisperEngine.Clock = clock; }
+                    finalPass = stopped.Elapsed.TotalSeconds - passStart;
+                    document.Ended ??= DateTimeOffset.UtcNow; document.Status = "Complete"; document.UnfinishedReason = ""; archive.Save(document);
+                    finalWindow.Model = GpuMemorySampler.PassModels(document.TranscriptModel, document.ModelFallback, SpeechSetup.ModelName(settings.MeetingModelPath));
+                }
+                finishes.Add(new(Math.Round(stopped.Elapsed.TotalSeconds, 2), Math.Round(finalPass, 2), timeline.Steps()));
+            }
             var runWindows = runs.Select((run, index) => Window(placed, run.Channel, index, run.Start, run.End - run.Start, run.Language, 0, run.Text) with { Probabilities = run.Probabilities }).ToList();
             // Search and notes read the meeting as the archive stores it.
-            archive.Save(document); var saved = archive.Load(document.Id);
-            return Score(scenario, placed, channels, saved, runWindows, final.Elapsed.TotalSeconds, clipped, findability: true) with { Preview = preview };
+            var saved = archive.Load(document.Id);
+            return Score(scenario, placed, channels, saved, runWindows, Median(finishes.Select(finish => finish.FinalPassSeconds)), clipped, findability: true) with
+            {
+                Preview = preview, StopToSavedSeconds = Median(finishes.Select(finish => finish.StopToSavedSeconds)),
+                FinalPassSteps = FinalPassTimeline.Median(finishes.Select(finish => finish.Steps).OfType<FinalPassSteps>().ToArray()), Finishes = finishes.Count > 1 ? finishes : null
+            };
         }
         finally { archive.Delete(document.Id); }
+    }
+    private static double Median(IEnumerable<double> values) => Timing.Median(values.ToArray()) ?? 0;
+    // The speech worker reads its clock once after each answer, for the idle unload; the timeline hears each read.
+    private sealed class AnswerClock(FinalPassTimeline timeline, Stopwatch watch) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() { timeline.Answer(watch.Elapsed.TotalSeconds); return TimeProvider.System.GetUtcNow(); }
     }
     private static WindowReport Window(IReadOnlyList<PlacedUtterance> placed, string channel, int index, double start, double seconds, string detected, double processing, string text)
     {
@@ -264,7 +309,7 @@ internal static class MeetingEvaluation
             // Some FLEURS sentences run longer than Whisper's 30 s window; the final pass cuts its runs at 25 s the same way.
             foreach (var (start, length) in SpeechSegmentation.RecordingWindows(clip, 25 * Rate, 6 * Rate))
             {
-                var result = await WhisperEngine.TranscribeChunkAsync(clip[start..(start + length)], session, CancellationToken.None, beamSize: MeetingTranscriber.BeamSize);
+                var result = await WhisperEngine.TranscribeChunkAsync(clip[start..(start + length)], session, CancellationToken.None, beamSize: SpeechRuntime.FinalPassBeams);
                 foreach (var segment in result.Segments)
                     document.Segments.Add(new() { Start = offset + start / (double)Rate + segment.Start, End = offset + start / (double)Rate + segment.End, Text = segment.Text, Channel = utterance.Utterance.Channel, Speaker = utterance.Utterance.Speaker });
                 text.Add(result.Text); language = result.Language;
@@ -287,6 +332,10 @@ internal static class MeetingEvaluation
             groups[name] = (known.Words + words, known.Items + items.Length, known.Recalled + items.Count(item => item.Recalled), known.Formatting + items.Count(item => item.FormattingOnly));
         }
         var total = WordErrors.None;
+        var (turns, attribution) = SpeakerAttribution.Measure(
+            placed.Select(utterance => new ReferenceTurn(utterance.Utterance.Channel, utterance.Utterance.Speaker, utterance.Utterance.Tags.Contains("show"), utterance.Start, utterance.End, utterance.Utterance.Text)).ToArray(),
+            document.Segments.Select(segment => new TranscriptRow(segment.Channel, segment.Start, segment.End, segment.Text)).ToArray());
+        var turnOf = placed.Zip(turns).ToDictionary(pair => pair.First, pair => pair.Second);
         foreach (var channel in placed.Select(utterance => utterance.Utterance.Channel).Distinct())
         {
             // In time order: utterances of one channel can come from different timelines (people and a show on the system channel).
@@ -302,7 +351,8 @@ internal static class MeetingEvaluation
                 var words = score.Errors(utterance => utterance == local);
                 var items = score.CriticalItems.Where(item => item.Utterance == local).ToArray();
                 utteranceReports.Add(new(channel, reference.Utterance.Speaker, reference.Utterance.Language, Math.Round(reference.Start, 2), Math.Round(reference.End, 2), tags,
-                    Math.Round(words.Recall, 3), TranscriptScoring.Unmarked(reference.Utterance.Text), score.Heard(local), items.Select(item => item.Text).ToArray()));
+                    Math.Round(words.Recall, 3), TranscriptScoring.Unmarked(reference.Utterance.Text), score.Heard(local), items.Select(item => item.Text).ToArray())
+                    { OtherChannelRecall = turnOf[reference].OtherChannelRecall, Attribution = turnOf[reference].Attribution });
                 if (reference.Utterance.Language.Length > 0) AddGroup("language:" + reference.Utterance.Language, words, items);
                 // "people" is everything but the show, so a clean show channel cannot lift the figure for what people said.
                 foreach (var tag in tags.Append("all").Append(tags.Contains("show") ? "" : "people").Where(tag => tag.Length > 0)) AddGroup(tag, words, items);
@@ -318,7 +368,7 @@ internal static class MeetingEvaluation
             windows.Count(window => window.WrongLanguage), channelReports,
             groups.Where(pair => pair.Key.StartsWith("language:")).Select(pair => Group(pair) with { Name = pair.Key["language:".Length..] }).OrderBy(group => group.Name).ToArray(),
             groups.Where(pair => !pair.Key.StartsWith("language:")).Select(Group).OrderBy(group => group.Name).ToArray(),
-            missed, windows, utteranceReports) { Findability = findability ? Findable(document, scoredItems) : [] };
+            missed, windows, utteranceReports) { Findability = findability ? Findable(document, scoredItems) : [], SpeakerAttribution = attribution };
     }
 
     // Every critical time and number, searched through the archive's search and notes as a user would look for it.

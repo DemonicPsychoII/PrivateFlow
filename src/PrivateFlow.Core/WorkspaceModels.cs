@@ -46,7 +46,8 @@ public static class DictationProfiles
 }
 
 public sealed record TranscriptSegment(double Start, double End, string Text, string Speaker = "Speaker");
-public sealed record SpeechResult(IReadOnlyList<TranscriptSegment> Segments, double Seconds, string Language = "auto")
+// Beams: how many beams decoded it; 0 for greedy decoding.
+public sealed record SpeechResult(IReadOnlyList<TranscriptSegment> Segments, double Seconds, string Language = "auto", int Beams = 0)
 {
     public string Text => string.Join(" ", Segments.Select(s => s.Text.Trim()).Where(t => t.Length > 0));
 }

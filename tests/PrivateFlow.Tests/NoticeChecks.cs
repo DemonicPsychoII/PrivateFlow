@@ -22,7 +22,7 @@ static class NoticeChecks
             var current = NotesStatus.For(true, false, null, null, Choose);
             var longReason = NotesStatus.For(false, false, new(NotesRunOutcome.Failed, new string('x', 400)), null, Choose);
             caveat[0].Action!.Invoke();
-            Check(Keys(caveat).SequenceEqual([NotesStatus.RuleBasedKey]) && caveat[0] is { Kind: NoticeKind.Warning, Text: NotesStatus.RuleNotesCaveat, Action.Label: NotesStatus.ChooseHowNotesAreWritten, Standing: true } && chosen == 1
+            Check(Keys(caveat).SequenceEqual([NotesStatus.RuleBasedKey]) && caveat[0] is { Kind: NoticeKind.Warning, Action.Label: NotesStatus.ChooseHowNotesAreWritten, Standing: true } && caveat[0].Text == NotesStatus.RuleNotesCaveat && chosen == 1
                 && Keys(nothing).SequenceEqual([NotesStatus.NothingFoundKey, NotesStatus.RuleBasedKey])
                 && nothing[0] is { Kind: NoticeKind.Note, Text: "gpt-test through the API found no decisions, action items, open questions or times in this meeting." }
                 && Keys(nothingOverWritten).SequenceEqual([NotesStatus.NothingFoundKey])
@@ -104,6 +104,9 @@ static class NoticeChecks
                 && quietOnes && onScreenSeen && otherMeeting == "“A”: Notes could not be written. See History." && meetingSeen && pageSeen && endedNotUnseen && hiddenWindow && dismissedNotUnseen
                 && opened.SequenceEqual(["History"]) && revealed,
                 "a warning or an error raised where the user is not is unseen: the newest is named with its page (and its meeting), its page is marked; notes and standing caveats never are; it is seen when its page (and meeting) shows, and ends with its notice or its dismissal; while the window is hidden everything raised is unseen; opening it goes to its page and meeting");
+            var meetingTitle = "“D”"; var renamedMeeting = new NoticeList(); board.Add(renamedMeeting, "History", () => meetingTitle, () => false);
+            meetingTitle = "“D, renamed”"; renamedMeeting.Report(Card("late", NoticeKind.Error) with { Title = "Notes could not be written" });
+            Same(board.Pointer ?? "", "“D, renamed”: Notes could not be written. See History.", "a meeting renamed after its notices were added is pointed to by its new title");
             Check(NoticeText.Short("First sentence. Second one.") == "First sentence." && NoticeText.Detail("First sentence. Second one.") == "First sentence. Second one." && NoticeText.Detail("One sentence.") is null,
                 "a card says the first sentence of a reason and keeps the whole as its detail only when it shortened it");
         }

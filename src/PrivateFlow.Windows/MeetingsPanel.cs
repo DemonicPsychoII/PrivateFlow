@@ -48,9 +48,11 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     // The defaults in the settings popup; the choices above start with them and a started meeting saves its choices back.
     private readonly System.Windows.Controls.ComboBox defaultLanguages;
     private readonly CheckBox defaultKeep = WorkspacePages.Toggle("Retain processed audio by default", false);
+    private readonly CheckBox markScreenshots = WorkspacePages.Toggle("Take a screenshot of the window in front with each mark", false);
     private readonly Dictionary<MeetingNotesStyle, RadioButton> notesStyles = [];
     private readonly FrameworkElement notesStyleSection;
-    private readonly TextBox retentionDays;
+    private readonly TextBox retentionDays, notesFolder;
+    private readonly CheckBox writeNotesToFolder = WorkspacePages.Toggle("Write notes to a folder", false);
     // The marked swatch, stored by Save preferences; the pill and the page wave keep the stored colour until then.
     private string chosenColor;
     private Action markColor = () => { };
@@ -61,7 +63,8 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     // The Meetings page's warnings and errors, above the composer; the History page and Meeting defaults have their own.
     private readonly NoticeStack meetingNotices = new("Meetings notices") { Margin = new(0, 24, 0, 0) }, settingsNotices = new("Meeting defaults notices");
     private const string SilentMicrophoneKey = "meeting-silent-microphone", PlaybackFallbackKey = "meeting-playback-fallback", PreviewStoppedKey = "meeting-preview-stopped",
-        CouldNotStartKey = "meeting-could-not-start", EndedKey = "meeting-ended", ModelFallbackKey = "meeting-model-fallback", CaptureStoppedKey = "meeting-capture-stopped";
+        CouldNotStartKey = "meeting-could-not-start", EndedKey = "meeting-ended", ModelFallbackKey = "meeting-model-fallback", CaptureStoppedKey = "meeting-capture-stopped",
+        MarkFailedKey = "meeting-mark-failed", ImportBusyKey = "meeting-import-busy", ImportRefusedKey = "meeting-import-refused", ImportNotDeletedKey = "meeting-import-not-deleted";
     // Points to warnings and errors of pages the user does not see; the window shows which page is on screen.
     internal NoticeBoard Board { get; }
     internal const string MeetingsPage = "Meetings", HistoryPage = "History";
@@ -70,7 +73,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     private readonly System.Windows.Controls.ProgressBar progress = ProgressBar();
     private readonly TextBlock unfinishedText = WorkspacePages.Description("");
     private readonly StackPanel unfinishedSection = new() { Visibility = Visibility.Collapsed };
-    private readonly Button record, interrupt, finishUnfinished, deleteUnfinishedAudio;
+    private readonly Button record, interrupt, markMoment, finishUnfinished, deleteUnfinishedAudio, importRecording;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private MeetingCapture? capture;
     private MeetingDocument? selected;
@@ -81,6 +84,13 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     // so the second click of a double click lands on the new action.
     private static readonly TimeSpan RelabelledClickGuard = TimeSpan.FromSeconds(0.5);
     private MeetingProgress currentProgress = new("", 0);
+    // What the page says while a final pass runs: after a meeting or for unfinished ones, or for an imported recording.
+    private sealed record FinishingTexts(string Heading, string Cancel, string Cancelling)
+    {
+        public static readonly FinishingTexts Pass = new("Finishing the transcript", "Cancel finishing", "Cancelling; the audio stays to finish later");
+        public static readonly FinishingTexts Import = new("Importing the recording", "Cancel import", "Cancelling; nothing is imported");
+    }
+    private FinishingTexts finishingTexts = FinishingTexts.Pass;
     private DateTime stepStarted;
     private MeetingProgressWindow? progressWindow;
     private bool progressWindowDismissed;
@@ -103,36 +113,57 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     internal string? PlaybackWarning => meetingNotices.Notices.Find(PlaybackFallbackKey)?.Text;
     internal bool ShowsUnfinished => unfinishedSection.Visibility == Visibility.Visible;
     internal string UnfinishedText => unfinishedText.Text;
+    // Null shows the folder dialog. The verification host sets a stand-in, so no dialog opens.
+    internal Func<string, string?>? ChooseNotesFolder { get; set; }
+    private static string? PickNotesFolder(string current)
+    {
+        var picker = new Microsoft.Win32.OpenFolderDialog { Title = "Folder for meeting notes" };
+        if (Directory.Exists(current)) picker.InitialDirectory = current;
+        return picker.ShowDialog() == true ? picker.FolderName : null;
+    }
     // Past meetings with their transcripts and notes, the search and the deletion of expired meetings, shown as the History page.
     public FrameworkElement History { get; }
     // Meeting defaults and retention, shown in the settings popup.
     public WorkspacePage MeetingSettings { get; }
     // How meeting notes are written, shown under Settings → Models with the other choices of a model.
     public FrameworkElement NotesStyleChoice { get; }
+    // The notes style that choice shows, saved or not; choosing one there is an unsaved change like a click on it.
+    internal MeetingNotesStyle ShownNotesStyle => notesStyles.First(option => option.Value.IsChecked == true).Key;
+    internal void ChooseNotesStyle(MeetingNotesStyle style) => notesStyles[style].IsChecked = true;
     // The system audio colour swatches, shown with the audio settings.
     public FrameworkElement SystemAudioColorChoice { get; }
-    // notesInstall is the install of the meeting notes model, which Settings → Models runs. openNotesSettings opens where the notes style
-    // is chosen.
-    public MeetingsPanel(Settings settings, System.Windows.Controls.ComboBox microphones, System.Windows.Controls.ComboBox playbackDevices, Action<string> report, NotesModelInstall notesInstall,
+    // devices is the app's one audio device listener, which the window owns and disposes. notesInstall is the install of the meeting notes
+    // model, which Settings → Models runs. openNotesSettings opens where the notes style is chosen.
+    public MeetingsPanel(Settings settings, MicrophoneDevices devices, System.Windows.Controls.ComboBox microphones, System.Windows.Controls.ComboBox playbackDevices, Action<string> report, NotesModelInstall notesInstall,
         Action<string, bool>? notify = null, Action? open = null, Action? openShortcutSettings = null, Action? openNotesSettings = null,
         NoticeBoard? board = null)
     {
         Board = board ?? new();
         Board.Add(meetingNotices.Notices, MeetingsPage); Board.Add(settingsNotices.Notices, MainWindow.MeetingDefaultsTitle); Board.Add(historyNotices.Notices, HistoryPage);
-        this.settings = settings; this.microphones = microphones; this.playbackDevices = playbackDevices; this.report = report; this.notify = notify ?? ((_, _) => { });
+        this.settings = settings; this.devices = devices; this.microphones = microphones; this.playbackDevices = playbackDevices; this.report = report; this.notify = notify ?? ((_, _) => { });
         this.open = open ?? (() => { if (Window.GetWindow(this) is { } host) { host.Show(); host.WindowState = WindowState.Normal; host.Activate(); } });
         this.openShortcutSettings = openShortcutSettings ?? (() => { });
         this.notesInstall = notesInstall;
-        archive = new(Path.Combine(Settings.Root, "meetings")); devices = new(Dispatcher);
-        keepAudio = settings.RetainMeetingAudio; defaultKeep.IsChecked = settings.RetainMeetingAudio;
+        archive = new(Path.Combine(Settings.Root, "meetings"));
+        LoadTemplates();
+        keepAudio = settings.RetainMeetingAudio; defaultKeep.IsChecked = settings.RetainMeetingAudio; markScreenshots.IsChecked = settings.MarkScreenshots;
         selectedLanguages = SavedLanguages;
         followedDefaults = (keepAudio, selectedLanguages);
         defaultLanguages = WorkspacePages.Choice("Default meeting languages", SavedLanguages, LanguageChoices);
         retentionDays = WorkspacePages.Field("Meeting retention days", settings.MeetingRetentionDays.ToString(), WorkspacePages.ControlWidth);
+        notesFolder = WorkspacePages.Field("Notes folder", settings.NotesFolder);
+        writeNotesToFolder.IsChecked = settings.WriteNotesToFolder;
         chosenColor = settings.SystemAudioColor;
         void Changed() => PreferenceChanged?.Invoke();
         defaultLanguages.SelectionChanged += (_, _) => Changed(); retentionDays.TextChanged += (_, _) => Changed();
         defaultKeep.Checked += (_, _) => Changed(); defaultKeep.Unchecked += (_, _) => Changed();
+        markScreenshots.Checked += (_, _) => Changed(); markScreenshots.Unchecked += (_, _) => Changed();
+        writeNotesToFolder.Checked += (_, _) => Changed(); writeNotesToFolder.Unchecked += (_, _) => Changed(); notesFolder.TextChanged += (_, _) => Changed();
+        var chooseNotesFolder = WorkspacePages.Button("Choose folder", () =>
+        {
+            if ((ChooseNotesFolder ?? PickNotesFolder)(notesFolder.Text) is { } chosen) notesFolder.Text = chosen;
+        });
+        chooseNotesFolder.Margin = new(8, 0, 0, 0); DockPanel.SetDock(chooseNotesFolder, Dock.Right);
         // While a transcript is being finished, the record control continues it in the background and the quiet action cancels it.
         record = WorkspacePages.Button("Start meeting", () =>
         {
@@ -142,11 +173,40 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
             else _ = StopAsync();
         }, "Record");
         interrupt = WorkspacePages.Button("Stop; finish later", () => { if (processing) CancelFinishing(); else _ = StopAsync(true); }, "QuietAction"); interrupt.IsEnabled = false;
+        // Shown while a meeting records. Pressed here, Private Flow itself is in front, so its marks never take a screenshot.
+        markMoment = WorkspacePages.Button("Mark moment", () => Mark(false), "QuietAction"); markMoment.Visibility = Visibility.Collapsed;
+        ShowMarkShortcut(null);
         finishUnfinished = WorkspacePages.Button("Finish transcripts", () => _ = FinishUnfinishedAsync(), "Primary");
         deleteUnfinishedAudio = WorkspacePages.Button("Delete their audio", () => _ = DeleteUnfinishedAudioAsync(), "Danger");
+        // As Transcribe file on Dictate. It stays enabled while a meeting records or is finished, and a card then says why nothing is imported.
+        importRecording = WorkspacePages.Button("", () => _ = PickRecordingAsync(), "Ghost");
+        importRecording.Content = new StackPanel
+        {
+            Orientation = System.Windows.Controls.Orientation.Horizontal,
+            Children = { new System.Windows.Shapes.Path { Style = WorkspacePages.Theme("Icon"), Data = WorkspacePages.Theme<System.Windows.Media.Geometry>("IconAudioFile"), Margin = new(0, 0, 8, 0) }, new TextBlock { Text = "Import recording" } }
+        };
+        importRecording.Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xB8, 0xB8, 0xB8)); importRecording.Padding = new(8, 6, 8, 6);
+        importRecording.ToolTip = "Make a meeting of a recording on this PC, such as a call or a voice memo: transcribed here, then in History";
+        System.Windows.Automation.AutomationProperties.SetName(importRecording, "Import recording");
         segments = TranscriptGrid();
         saveEdits = WorkspacePages.Button("Save edits", () => SaveEdits(), "Primary");
-        export = WorkspacePages.Button("Export", Export);
+        export = WorkspacePages.Button("Export", () => export!.ContextMenu.IsOpen = true);
+        export.ContextMenu = new System.Windows.Controls.ContextMenu { PlacementTarget = export, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom, VerticalOffset = 4 };
+        foreach (var (kind, label) in ExportChoices)
+        {
+            var choice = new MenuItem { Header = new TextBlock { Text = label } };
+            choice.Click += (_, _) => _ = ExportAsync(kind);
+            System.Windows.Automation.AutomationProperties.SetName(choice, "Export " + label);
+            export.ContextMenu.Items.Add(choice);
+        }
+        copy = WorkspacePages.Button(CopyTranscriptLabel, Copy);
+        System.Windows.Automation.AutomationProperties.SetName(copy, CopyTranscriptLabel);
+        rename = WorkspacePages.Button("", OpenTitleEditor, "IconButton");
+        rename.Content = new System.Windows.Shapes.Path { Style = WorkspacePages.Theme("Icon"), Data = WorkspacePages.Theme<System.Windows.Media.Geometry>("IconEdit") };
+        rename.ToolTip = "Rename"; System.Windows.Automation.AutomationProperties.SetName(rename, "Rename meeting");
+        saveTitle = WorkspacePages.Button("Rename", Rename, "Primary");
+        cancelTitle = WorkspacePages.Button("Cancel", CloseTitleEditor);
+        System.Windows.Automation.AutomationProperties.SetName(cancelTitle, "Cancel renaming");
         retranscribe = new MenuItem { Header = new TextBlock { Text = "Re-transcribe" } };
         retranscribe.Click += (_, _) => _ = RetryAsync();
         deleteMeeting = new MenuItem { Header = new TextBlock { Text = "Delete meeting" }, Foreground = WorkspacePages.Theme<Brush>("DangerText") };
@@ -190,16 +250,20 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         shortcutNote.Inlines.Add(link);
         ShowShortcut(null);
         var actions = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-        interrupt.Margin = new(0, 0, 8, 0); actions.Children.Add(interrupt); actions.Children.Add(record);
+        markMoment.Margin = interrupt.Margin = new(0, 0, 8, 0); actions.Children.Add(markMoment); actions.Children.Add(interrupt); actions.Children.Add(record);
         var bottomBar = new DockPanel { Margin = new(8, 0, 8, 8) };
-        DockPanel.SetDock(actions, Dock.Right); bottomBar.Children.Add(actions); bottomBar.Children.Add(pageWave);
+        var tools = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        tools.Children.Add(pageWave);
+        tools.Children.Add(new Border { Width = 1, Height = 18, Background = WorkspacePages.Theme<Brush>("Edge"), Margin = new(10, 0, 6, 0) });
+        tools.Children.Add(importRecording);
+        DockPanel.SetDock(actions, Dock.Right); bottomBar.Children.Add(actions); bottomBar.Children.Add(tools);
         progress.Margin = new(16, 0, 16, 10); progress.Visibility = Visibility.Collapsed;
         var status = WorkspacePages.Stack(indicator, progress);
         var composer = new DockPanel();
         DockPanel.SetDock(title, Dock.Top); DockPanel.SetDock(bottomBar, Dock.Bottom); DockPanel.SetDock(status, Dock.Bottom);
         foreach (var part in new UIElement[] { title, bottomBar, status, transcript }) composer.Children.Add(part);
         var chips = new WrapPanel { Margin = new(2, 12, 2, 0) };
-        foreach (var chip in new[] { microphoneChip, systemAudioChip, languagesChip, keepChip }) chips.Children.Add(chip);
+        foreach (var chip in new[] { microphoneChip, systemAudioChip, languagesChip, keepChip, NextTemplateChip() }) chips.Children.Add(chip);
         unfinishedSection.Children.Add(WorkspacePages.Section("Unfinished meetings"));
         var unfinishedButtons = WorkspacePages.Buttons(finishUnfinished, deleteUnfinishedAudio); unfinishedButtons.Margin = new(0, 10, 0, 0);
         unfinishedText.Margin = new(0);
@@ -219,7 +283,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         {
             (MeetingNotesStyle.Extractive, "Rules on this PC", "Built at once without a model. Nothing leaves this PC. Usable for action items and times, not for decisions and summaries."),
             (MeetingNotesStyle.LocalModel, "Local model", "Written on this PC when you press the button for a meeting, by the meeting notes model (Qwen3.5-4B, installed on request). Nothing leaves this PC. "),
-            (MeetingNotesStyle.Api, "API", "Written by the Concise API connection under Text style when you press the button for a meeting. That meeting's title, languages, vocabulary and transcript text leave this PC, never audio.")
+            (MeetingNotesStyle.Api, "API", "Written by the Concise API connection under Text style when you press the button for a meeting. That meeting's title, languages, vocabulary and transcript text, with the instructions and point headings of your own template, leave this PC, never audio.")
         })
         {
             var option = new RadioButton
@@ -248,23 +312,37 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
             WorkspacePages.Card(
                 WorkspacePages.Row("Languages", "Spoken in your meetings. Each stretch of speech is written in the most likely of them.", defaultLanguages),
                 WorkspacePages.Row("Retain processed audio", "Keeps the audio after the final pass, for Re-transcribe. Off deletes it once the transcript is final.", defaultKeep)),
+            WorkspacePages.Section("Marked moments"),
+            WorkspacePages.Card(
+                WorkspacePages.Row("Take a screenshot of the window in front with each mark",
+                    "Off by default. A mark set with the mark shortcut (Settings → Shortcuts) also saves a picture of the window in front, only that window, in the meeting's folder on this PC. "
+                    + "It is never sent anywhere, also not with notes written through the API, and is deleted with the meeting. None is taken while Private Flow itself, the lock or sign-in screen, a secure desktop or a window that keeps itself out of screenshots is in front. "
+                    + "The picture holds whatever that window shows, also a notification or a password manager's panel inside it. Shared screens of other people need their consent, as recordings do.", markScreenshots)),
             WorkspacePages.Section("Retention"),
             WorkspacePages.Card(
                 WorkspacePages.Row("Keep completed meetings for", "Days, from 1 to 3650. Delete expired meetings on the History page removes older ones. Unfinished meetings are kept until you finish them or delete their audio.", retentionDays)),
             WorkspacePages.Section("Meeting notes"),
             WorkspacePages.Card(WorkspacePages.Row("How notes are written", "Rules, the meeting notes model or the API, and the install of the meeting notes model, are under Models with the other models.",
-                WorkspacePages.Button("Open Models", this.openNotesSettings)))),
+                WorkspacePages.Button("Open Models", this.openNotesSettings))),
+            WorkspacePages.Section("Notes folder"),
+            WorkspacePages.Card(
+                WorkspacePages.Row("Write notes to a folder", "Each meeting's notes also go to “date title.md” in the folder below, such as an Obsidian vault, when a final transcript or edits are saved and when notes are written. Private Flow replaces only that meeting's own file there, and only while nobody changed it. Deleting a meeting, and uninstalling, keep its file. A network folder gets the notes directly; one inside OneDrive is refused.", writeNotesToFolder),
+                WorkspacePages.Row("Folder", "An existing folder of yours outside Private Flow's data folder, reached without links. Private Flow does not create it.",
+                    new DockPanel { Width = WorkspacePages.ControlWidth, Children = { chooseNotesFolder, notesFolder } }))),
             null);
         SystemAudioColorChoice = ColorSwatches(Changed);
         PreferenceControls = Controls();
         timer.Tick += (_, _) => Tick();
         // Every meeting file is read once, on the interface thread, for the leftover audio, the history and the unfinished meetings.
         var stored = archive.List();
+        DeleteDiscardedImports(stored);
         try { archive.DeleteLeftoverAudio(stored); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         { meetingNotices.Report(new("meeting-leftover-audio", NoticeKind.Error, "Audio left by an earlier run was not deleted", ex.Message)); }
         Refresh(stored);
         if (archive.Unfinished(stored) is { Count: > 0 } unfinished) this.notify(UnfinishedSummary(unfinished) + " Open Meetings to finish or delete it.", true);
+        // An import refused for a meeting may start once that meeting has ended.
+        Ended += () => meetingNotices.Clear(ImportBusyKey);
     }
     internal static System.Windows.Controls.ProgressBar ProgressBar() => new()
     {
@@ -284,7 +362,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     private void ShowHint()
     {
         var idle = capture is null && !processing;
-        if (processing) WorkspacePages.KeyHint(ShortcutHint, "Finishing the transcript", [], "");
+        if (processing) WorkspacePages.KeyHint(ShortcutHint, finishingTexts.Heading, [], "");
         else if (!idle) { if (shortcutKeys is null) WorkspacePages.KeyHint(ShortcutHint, "Meeting recording", [], ""); else WorkspacePages.KeyHint(ShortcutHint, "Press", shortcutKeys, "to stop and finish"); }
         else if (shortcutKeys is null) WorkspacePages.KeyHint(ShortcutHint, "Start a meeting below", [], "");
         else WorkspacePages.KeyHint(ShortcutHint, "Press", shortcutKeys, "to start a meeting");
@@ -315,9 +393,10 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     {
         var bytes = unfinished.Sum(found => found.AudioBytes);
         var size = bytes < 1024 * 1024 ? "Less than 1 MB" : $"{bytes / (1024.0 * 1024):0} MB";
+        var transcripts = MeetingArchive.UnfinishedTranscripts([.. unfinished.Select(found => found.Document)]);
         return unfinished.Count == 1
-            ? $"1 meeting is not finished: its transcript is only the live preview, which can miss parts. {size} of its audio is kept on this PC only to finish it."
-            : $"{unfinished.Count} meetings are not finished: their transcripts are only the live preview, which can miss parts. {size} of their audio is kept on this PC only to finish them.";
+            ? $"1 meeting is not finished: {transcripts}. {size} of its audio is kept on this PC only to finish it."
+            : $"{unfinished.Count} meetings are not finished: {transcripts}. {size} of their audio is kept on this PC only to finish them.";
     }
     private static readonly (string Value, string Label)[] LanguageChoices =
     [
@@ -335,6 +414,9 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         // Days that are not a number read as 0, which PreferenceSections.Problem rejects.
         new([nameof(Settings.MeetingRetentionDays)], source => retentionDays.Text = source.MeetingRetentionDays.ToString(),
             target => target.MeetingRetentionDays = int.TryParse(retentionDays.Text, out var days) ? days : 0),
+        new([nameof(Settings.MarkScreenshots)], source => markScreenshots.IsChecked = source.MarkScreenshots, target => target.MarkScreenshots = markScreenshots.IsChecked == true),
+        new([nameof(Settings.WriteNotesToFolder)], source => writeNotesToFolder.IsChecked = source.WriteNotesToFolder, target => target.WriteNotesToFolder = writeNotesToFolder.IsChecked == true),
+        new([nameof(Settings.NotesFolder)], source => notesFolder.Text = source.NotesFolder, target => target.NotesFolder = notesFolder.Text.Trim()),
         new([nameof(Settings.MeetingNotesStyle)], source => notesStyles[source.MeetingNotesStyle].IsChecked = true, target => target.MeetingNotesStyle = notesStyles.First(option => option.Value.IsChecked == true).Key),
         new([nameof(Settings.SystemAudioColor)], source => { chosenColor = source.SystemAudioColor; markColor(); }, target => target.SystemAudioColor = chosenColor),
     ];
@@ -386,6 +468,10 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     }
     // An update runs until Private Flow restarts: Start meeting and the meeting shortcut refuse meanwhile.
     public Func<bool> Updating { get; set; } = () => false;
+    // What the meeting shortcut is told when pressed, for Import recording: a dictation runs, or a setup, check or model removal.
+    public Func<bool> DictationActive { get; set; } = () => false;
+    public Func<bool> OtherOperation { get; set; } = () => false;
+    private bool quitting;
     private void StartCapture(MeetingCapture active) =>
         active.Start(recordMicrophone ? (microphones.SelectedItem as MicrophoneDevice)?.Id ?? settings.MicrophoneId : null, PlaybackChoice, devices);
     // The output device a meeting started now records: empty for the Windows default, null when system audio is left out.
@@ -401,9 +487,46 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         else if (decision.Action == MeetingShortcutAction.Stop) _ = StopAsync();
         return decision;
     }
+    // The mark shortcut: marks the meeting that records, as the Mark moment button does, with the screenshot of the window in front when
+    // that option is on. Anything else is refused with the reason for a tray notice.
+    public MarkDecision PressMarkShortcut() => Mark(App.DiagnosticMode);
+    internal MarkDecision Mark(bool diagnostic)
+    {
+        var recording = capture is not null && !processing && !starting.IsStarting;
+        var decision = MeetingMarks.Decide(diagnostic, recording, starting.IsStarting, processing);
+        if (decision.Action == MarkAction.Mark) _ = MarkAsync(capture!);
+        return decision;
+    }
+    // Saves the picture of the window in front into a file and returns why there is none. A diagnostic instance never reads the screen;
+    // the verification sets its own fixture window.
+    internal Func<string, Task<string?>> TakeScreenshot { get; set; } =
+        file => App.DiagnosticMode ? Task.FromResult<string?>("a diagnostic instance takes no screenshots.") : WindowCapture.SaveForegroundAsync(file);
+    // The pill confirms the mark at once; the result follows in the status line, or in the tray while the window is hidden, never taking the focus.
+    private async Task MarkAsync(MeetingCapture active)
+    {
+        hud?.ShowMarked();
+        try
+        {
+            var (mark, noScreenshot) = await active.MarkAsync(settings.MarkScreenshots ? TakeScreenshot : null);
+            var confirmation = $"Marked {MeetingMarks.Clock(mark.Time)}" + (mark.Screenshot.Length > 0 ? " with a screenshot of the window in front." : noScreenshot is null ? "." : ". No screenshot: " + noScreenshot);
+            meetingNotices.Clear(MarkFailedKey);
+            report(confirmation);
+            if (!HostShowing) notify(confirmation, false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ReportOutcome(new(MarkFailedKey, NoticeKind.Error, "The mark was not saved", ex.Message));
+            if (!HostShowing) notify("The mark was not saved: " + ex.Message, true);
+        }
+        if (ReferenceEquals(capture, active)) Tick();
+    }
+    // The mark shortcut's keys in the Mark moment button's tooltip, or null while none is set.
+    public void ShowMarkShortcut(IReadOnlyList<string>? keys) =>
+        markMoment.ToolTip = "Marks this moment of the meeting" + (keys is null ? ". Set a mark shortcut under Settings → Shortcuts to mark from any app." : $"; {string.Join(" + ", keys)} does the same from any app.");
     private void ShowLevels()
     {
         hud!.Starting = false;
+        markMoment.Visibility = Visibility.Visible;
         FollowPageWave();
         System.Windows.Media.CompositionTarget.Rendering += ReadLevels;
         CaptureChanged?.Invoke(true);
@@ -414,6 +537,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     private void HideLevels()
     {
         meetingNotices.Clear(CloseRefusedKey);
+        markMoment.Visibility = Visibility.Collapsed;
         if (hud is null) return;
         System.Windows.Media.CompositionTarget.Rendering -= ReadLevels;
         hud.Close(); hud = null;
@@ -455,6 +579,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
             followedDefaults = (keepAudio, selectedLanguages);
             // The shared vocabulary joins the prompt when the meeting is transcribed; the meeting itself stores none.
             capture = active = new(archive, meeting, title.Text, selectedLanguages, "");
+            active.Document.Template = nextTemplate;
             var started = active;
             ClearOutcome();
             started.Changed += message => Dispatcher.BeginInvoke(() => { if (ReferenceEquals(capture, started)) report(message); });
@@ -518,7 +643,8 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         if (capture is null) return;
         var devicesText = (capture.Document.MicrophoneDevice.Length > 0 ? $" · microphone “{capture.Document.MicrophoneDevice}”" : "") +
             (capture.Document.PlaybackDevice.Length > 0 ? $" · system audio of “{capture.Document.PlaybackDevice}”" : "");
-        indicator.Text = $"● Meeting recording · {capture.Seconds:0} s{devicesText} · Stop and finish ends it";
+        var marks = capture.MarkCount switch { 0 => "", 1 => " · 1 mark", var count => $" · {count} marks" };
+        indicator.Text = $"● Meeting recording · {capture.Seconds:0} s{devicesText}{marks} · Stop and finish ends it";
         if (capture.CheckMicrophone())
             notify($"No sound from the microphone “{capture.Document.MicrophoneDevice}” in this meeting. Check its mute switch or choose another microphone.", true);
         // No x while the silence lasts: dismissed, a muted microphone would go unnoticed for the rest of the meeting. It ends by itself.
@@ -545,6 +671,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         }
         catch (Exception ex) { failure = ex; confirmation = "The meeting stopped without a final transcript. " + Kept; }
         capture = null; active.Dispose();
+        if (active.Document.Status == "Complete") WriteToNotesFolder(active.Document);
         if (failure is not null) ReportOutcome(new(EndedKey, NoticeKind.Error, "Finishing failed", NoticeText.Short(failure.Message) + " " + Kept, NoticeText.Detail(failure.Message)));
         else if (active.Document.Status != "Complete" && !finishLater) ReportOutcome(new(EndedKey, NoticeKind.Note, "Finishing cancelled", Kept));
         if (active.CaptureError is { } error) ReportOutcome(new(CaptureStoppedKey, NoticeKind.Error, "The capture stopped on its own", error));
@@ -555,8 +682,12 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         // The tray notice of a hidden window says it all, as before.
         var whole = (active.CaptureError is { } stopped ? MeetingArchive.CaptureStopped(stopped) + " " : "")
             + (failure is null ? confirmation + problems : failure.Message + " " + Kept);
+        // A meeting with unsaved edits stays shown on History, said after the outcome.
+        var keptOpen = KeepsUnsavedEdits(active.Document);
+        if (keptOpen) { var staysOpen = $" “{selected!.Title}” stays open on History with unsaved edits."; confirmation += staysOpen; whole += staysOpen; }
         EndFinishing(confirmation, whole, failure is not null || active.CaptureError is not null || active.Document.ModelFallback.Length > 0);
-        if (!KeepsUnsavedEdits(active.Document)) Show(active.Document); transcript.Text = Lines(active.Document.Segments);
+        if (!keptOpen) Show(active.Document);
+        transcript.Text = Lines(active.Document.Segments);
     }
     // The cards a final pass leaves on the Meetings page for a meeting: the smaller model it fell back to and each channel that delivered
     // no sound. Returns their text for a tray notice.
@@ -580,16 +711,17 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     private void Relabel(string action) { record.Content = action; relabelled = DateTime.UtcNow; ShowHint(); }
     private static string Fallback(MeetingDocument document) => document.ModelFallback.Length == 0 ? "" : " " + document.ModelFallback;
     private static string Silence(MeetingDocument document) => string.Concat(MeetingArchive.SilentChannels(document).Select(channel => " " + MeetingArchive.DescribeSilence(document, channel)));
-    private void BeginFinishing(Action<string>? cancel, string firstStep)
+    private void BeginFinishing(Action<string>? cancel, string firstStep, FinishingTexts? texts = null)
     {
+        finishingTexts = texts ?? FinishingTexts.Pass;
         processing = true; cancelFinishing = cancel; progressWindowDismissed = false;
         currentProgress = new(firstStep, 0); stepStarted = DateTime.UtcNow;
         SetInputs(false); meetingNotices.Clear(SilentMicrophoneKey); meetingNotices.Clear(PlaybackFallbackKey);
         Relabel("Continue in background");
-        interrupt.Content = "Cancel finishing"; interrupt.IsEnabled = cancel is not null;
+        interrupt.Content = finishingTexts.Cancel; interrupt.IsEnabled = cancel is not null;
         progress.Value = 0; progress.Visibility = Visibility.Visible;
         timer.Start(); UpdateProgress(); indicator.BringIntoView();
-        report("Finishing the transcript; the Meetings page shows its progress.");
+        report(finishingTexts.Heading + "; the Meetings page shows its progress.");
     }
     // confirmation goes to the status line; a hidden window gets whole as a tray notice.
     // A meeting that failed to start, or one whose recording and finishing are over.
@@ -613,7 +745,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     {
         if (cancelFinishing is null) return;
         cancelFinishing(MeetingArchive.FinishingCancelled); interrupt.IsEnabled = false;
-        ShowProgress(new("Cancelling; the audio stays to finish later", currentProgress.Share));
+        ShowProgress(new(finishingTexts.Cancelling, currentProgress.Share));
     }
     private void ContinueInBackground()
     {
@@ -633,7 +765,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     {
         var elapsed = (DateTime.UtcNow - stepStarted).TotalSeconds;
         var text = $"{currentProgress.Step} · {currentProgress.Share:P0}" + (elapsed >= 2 ? $" · {elapsed:0} s" : "");
-        indicator.Text = "Finishing the transcript · " + text; progress.Value = currentProgress.Share;
+        indicator.Text = finishingTexts.Heading + " · " + text; progress.Value = currentProgress.Share;
         var host = Window.GetWindow(this);
         if (host is not null)
         {
@@ -657,6 +789,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     {
         // A start in progress ends before any of its devices opens.
         if (starting.IsStarting && StartingCapture.Meeting(StartingEvent.Quit) == StartingOutcome.Cancel) CancelStart();
+        quitting = true;
         notesCancellation?.Cancel();
         cancelFinishing?.Invoke(MeetingArchive.QuitBeforeFinished); capture?.CancelProcessing(MeetingArchive.QuitBeforeFinished);
         await StopAsync(true);
@@ -667,7 +800,7 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
     internal string SelectedLanguages => selectedLanguages;
     private void SetInputs(bool enabled)
     {
-        microphoneChip.IsEnabled = systemAudioChip.IsEnabled = languagesChip.IsEnabled = keepChip.IsEnabled = title.IsEnabled = finishUnfinished.IsEnabled = deleteUnfinishedAudio.IsEnabled = enabled;
+        microphoneChip.IsEnabled = systemAudioChip.IsEnabled = languagesChip.IsEnabled = keepChip.IsEnabled = nextTemplateChip.IsEnabled = title.IsEnabled = finishUnfinished.IsEnabled = deleteUnfinishedAudio.IsEnabled = enabled;
         SetHistoryActions(enabled);
         RecordingChanged?.Invoke();
     }
@@ -715,6 +848,8 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         var edited = shown is not null && HasUnsavedEdits();
         if (edited && !await ConfirmAsync("Finish transcripts", $"Finishing replaces the transcript of “{shown!.Title}”, including the edits you have not saved.", "Finish transcripts")) return;
         var snapshot = settings.Snapshot();
+        // Only a pass that returned saved its final transcript; a failed one leaves its meeting as it was saved before.
+        var saved = new List<MeetingDocument>();
         await RunFinishingAsync(async (reporter, token) =>
         {
             var failures = new List<string>();
@@ -726,12 +861,14 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
                 {
                     await MeetingCapture.RetryAsync(archive, document, snapshot, token,
                         new ProgressCallback<MeetingProgress>(step => reporter.Report(new(prefix + step.Step, (position + step.Share) / unfinished.Count))));
+                    saved.Add(document);
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested) { failures.Add($"{document.Title}: {ex.Message}"); }
             }
             if (failures.Count > 0) throw new InvalidOperationException($"{failures.Count} of {unfinished.Count} meetings could not be finished ({string.Join("; ", failures)}).");
             return unfinished.Count == 1 ? "The meeting is finished; its final transcript is saved." : $"{unfinished.Count} meetings are finished; their final transcripts are saved.";
         }, [.. unfinished.Select(found => found.Document)]);
+        foreach (var document in saved) { WriteToNotesFolder(document); ForgetOffer(document.Id); }
         if (shown is null || !ReferenceEquals(selected, shown)) return;
         var fresh = archive.Load(shown.Id);
         if (edited && fresh.Status != "Complete") KeepEdits(fresh, shown); else Show(fresh);
@@ -748,5 +885,75 @@ internal sealed partial class MeetingsPanel : DockPanel, IDisposable
         { meetingNotices.Report(new("meeting-audio-not-deleted", NoticeKind.Error, "The audio was not deleted", ex.Message)); }
         Refresh();
     }
-    public void Dispose() { timer.Stop(); notesTimer.Stop(); notesCancellation?.Cancel(); HideLevels(); progressWindow?.Close(); capture?.Dispose(); devices.Dispose(); }
+    // Import recording: a file the user picks becomes a meeting with the languages and the audio choice on this page, decoded on this PC
+    // and finished by the final pass like a recorded meeting.
+    private async Task PickRecordingAsync()
+    {
+        if (ImportRefused()) return;
+        var picker = new Microsoft.Win32.OpenFileDialog { Filter = MeetingImport.FileFilter, Title = "Import a recording as a meeting" };
+        if (picker.ShowDialog(Window.GetWindow(this)) != true) return;
+        await ImportAsync(picker.FileName);
+    }
+    // Quit refuses it without a card: the window is closing.
+    private bool ImportRefused()
+    {
+        if (quitting) return true;
+        if (MeetingImport.Refusal(IsCapturing, processing, DictationActive(), OtherOperation(), Updating()) is not { } reason) return false;
+        meetingNotices.Report(new(ImportBusyKey, NoticeKind.Warning, "Not imported", reason));
+        return true;
+    }
+    // The verification passes a file instead of the picker's. Asked again: a meeting may have started while the picker was open.
+    internal async Task ImportAsync(string path)
+    {
+        if (ImportRefused()) return;
+        meetingNotices.Clear(ImportBusyKey); ClearOutcome();
+        var snapshot = settings.Snapshot(); var (languages, keep, template) = (selectedLanguages, keepAudio, nextTemplate);
+        using var cancellation = new CancellationTokenSource();
+        BeginFinishing(_ => cancellation.Cancel(), MeetingImport.Reading(path), FinishingTexts.Import);
+        transcript.Clear();
+        var reporter = new ProgressCallback<MeetingProgress>(step => Dispatcher.BeginInvoke(() => ShowProgress(step)));
+        const string NothingImported = "Nothing was imported; the file is unchanged.";
+        MeetingDocument? imported = null; string confirmation, whole;
+        try
+        {
+            imported = await Task.Run(() => MeetingCapture.ImportAsync(archive, path, snapshot, languages, keep, reporter, cancellation.Token, template));
+            confirmation = whole = $"“{imported.Title}” imported with its final transcript; see History.";
+        }
+        catch (ImportRefusedException refused)
+        {
+            ReportOutcome(new(ImportRefusedKey, NoticeKind.Warning, "Not imported", NoticeText.Short(refused.Message), NoticeText.Detail(refused.Message)));
+            confirmation = whole = "Not imported: " + refused.Message;
+        }
+        catch (Exception) when (cancellation.IsCancellationRequested)
+        {
+            ReportOutcome(new(EndedKey, NoticeKind.Note, "Import cancelled", NothingImported));
+            confirmation = whole = "Import cancelled. " + NothingImported;
+        }
+        catch (Exception ex)
+        {
+            ReportOutcome(new(EndedKey, NoticeKind.Error, "Import failed", NoticeText.Short(ex.Message) + " " + NothingImported, NoticeText.Detail(ex.Message)));
+            confirmation = "The import stopped without a transcript. " + NothingImported; whole = "Import failed: " + ex.Message + " " + NothingImported;
+        }
+        if (imported is not null) WriteToNotesFolder(imported);
+        if (imported is not null && ReportFinished(imported) is { Length: > 0 } problems) { confirmation = $"“{imported.Title}” imported with a problem; see Meetings."; whole += problems; }
+        var notDeleted = imported is null ? DeleteDiscardedImports([]) : null;
+        if (notDeleted is not null) whole += " " + notDeleted;
+        // A meeting with unsaved edits stays shown on History, said after the outcome, as after Stop and finish.
+        var keptOpen = imported is not null && KeepsUnsavedEdits(imported);
+        if (keptOpen) { var staysOpen = $" “{selected!.Title}” stays open on History with unsaved edits."; confirmation += staysOpen; whole += staysOpen; }
+        EndFinishing(confirmation, whole, imported is null ? !cancellation.IsCancellationRequested || notDeleted is not null : imported.ModelFallback.Length > 0);
+        if (imported is null) return;
+        if (!keptOpen) Show(imported);
+        transcript.Text = Lines(imported.Segments);
+    }
+    // Imports that are not kept, also by an earlier run, go with their audio; one that cannot be deleted is tried again at the next start.
+    // Returns the card's text for a tray notice while one is left, or null.
+    private string? DeleteDiscardedImports(List<MeetingDocument> stored)
+    {
+        if (archive.DeleteDiscardedImports(stored) is not { } failure) { meetingNotices.Clear(ImportNotDeletedKey); return null; }
+        const string Later = "An import that was not kept could not be deleted yet. Private Flow deletes it with its audio at the next start.";
+        meetingNotices.Report(new(ImportNotDeletedKey, NoticeKind.Error, "The audio of an import was not deleted", Later + " " + NoticeText.Short(failure), NoticeText.Detail(failure)));
+        return Later;
+    }
+    public void Dispose() { timer.Stop(); notesTimer.Stop(); notesCancellation?.Cancel(); HideLevels(); progressWindow?.Close(); capture?.Dispose(); }
 }

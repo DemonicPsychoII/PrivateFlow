@@ -38,8 +38,10 @@ internal sealed class SpeechWorker : IDisposable
     private Task exited = Task.CompletedTask;
     private static readonly AsyncLocal<bool> finalPass = new();
     // Set by a final pass for its loads: it can wait for GPU memory or finish with a smaller model, so a model that does not fit the
-    // free memory is refused. Other loads, such as dictation's, go ahead with a warning.
+    // free memory is refused. Other loads, such as dictation's, go ahead with a warning. A final pass's loads and requests also run at
+    // below-normal priority, a dictation's at normal.
     internal static bool FinalPassLoads { get => finalPass.Value; set => finalPass.Value = value; }
+    private readonly HelperPriority priority = new();
     private static readonly AsyncLocal<bool> otherModelLeft = new();
     // Set by a final pass for an attempt that another model can still finish, so its requests get the shorter limit
     // (SpeechRuntime.SpeechRequestLimit); every other request keeps five minutes.
@@ -55,10 +57,11 @@ internal sealed class SpeechWorker : IDisposable
     {
         // The worker stops reading a longer message, which would leave this side writing until the request's time limit.
         if (samples.Length > MaximumSamples) throw new InvalidOperationException("Invalid speech chunk length.");
-        await gate.WaitAsync(cancellation);
+        await EnterAsync(cancellation);
         try
         {
             await EnsureStartedAsync(settings, cancellation);
+            priority.Apply(process, FinalPassLoads);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(SpeechRuntime.SpeechRequestLimit(samples.Length / (double)SpeechSegmentation.SampleRate, modelBytes, onGpu, OtherModelLeft));
             await PipeProtocol.WriteJsonAsync(pipe!, request, timeout.Token);
@@ -82,13 +85,18 @@ internal sealed class SpeechWorker : IDisposable
     // loadingWithLowMemory hears on a worker thread, before this load is done, that it goes into too little free GPU memory.
     public async Task LoadAsync(Settings settings, CancellationToken cancellation, Action<GpuMemory>? loadingWithLowMemory = null)
     {
-        await gate.WaitAsync(cancellation);
+        await EnterAsync(cancellation);
         try { await EnsureStartedAsync(settings, cancellation, loadingWithLowMemory); lastUse = Clock.GetUtcNow(); }
         catch (OperationCanceledException ex) when (!cancellation.IsCancellationRequested)
         { Stop(); throw new TimeoutException("Local speech worker timed out. Check the runtime and model pair.", ex); }
         catch (IOException) { Stop(); throw new InvalidOperationException(ExitedMessage); }
         catch { Stop(); throw; }
         finally { gate.Release(); }
+    }
+    // A dictation that waits for the worker raises a final pass's load or request that holds it to normal priority meanwhile.
+    private async Task EnterAsync(CancellationToken cancellation)
+    {
+        using (FinalPassLoads ? null : priority.Raise(process)) await gate.WaitAsync(cancellation);
     }
     private async Task EnsureStartedAsync(Settings settings, CancellationToken cancellation, Action<GpuMemory>? loadingWithLowMemory = null)
     {
@@ -105,6 +113,7 @@ internal sealed class SpeechWorker : IDisposable
         foreach (var arg in new[] { "--speech-worker", name, settings.EnginePath, settings.ModelPath, FinalPassLoads ? RefuseShort : WarnShort }) start.ArgumentList.Add(arg);
         var started = process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the speech worker.");
         HelperProcessJob.Attach(started);
+        priority.Apply(started, FinalPassLoads);
         _ = DrainAsync(started.StandardOutput); _ = DrainAsync(started.StandardError);
         var ready = await WaitUntilLoadedAsync(started, connection, memory => loadingWithLowMemory?.Invoke(memory), cancellation);
         LowMemory = ready.Memory; onGpu = ready.OnGpu; modelBytes = bytes;
@@ -230,7 +239,7 @@ internal sealed class SpeechWorker : IDisposable
     }
 
     // instead, given the connected pipe, may answer in place of the worker and return true; the verification host's worker that fails
-    // on cue is the only one that does, so the app passes nothing.
+    // on cue is the only one that does, so the app passes nothing. The worker ends when this returns.
     public static async Task RunChildAsync(string name, string engine, string model, string memoryMode, Func<NamedPipeClientStream, Task<bool>>? instead = null)
     {
         using var connection = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -263,7 +272,6 @@ internal sealed class SpeechWorker : IDisposable
                 try { await PipeProtocol.WriteJsonAsync(connection, new WorkerReply(null, error, Memory: memory), CancellationToken.None); }
                 catch (IOException) { }
         }
-        finally { System.Windows.Application.Current.Dispatcher.Invoke(() => System.Windows.Application.Current.Shutdown()); }
     }
 }
 

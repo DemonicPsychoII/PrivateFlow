@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using static Harness;
+using static PrivateFlow.Windows.PowerShellChild;
 
 static class PublicationChecks
 {
@@ -32,8 +33,7 @@ static class PublicationChecks
             {
                 var start = new ProcessStartInfo(command) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (var argument in arguments) start.ArgumentList.Add(argument);
-                if (Path.GetFileName(command) == "powershell.exe")
-                    start.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
+                if (Path.GetFileName(command) == "powershell.exe") start.WithoutInheritedModulePath();
                 using var process = Process.Start(start)!;
                 var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(30000)) { process.Kill(true); throw new Exception("Public export check timed out."); }
@@ -237,8 +237,7 @@ static class PublicationChecks
                 if (command != "git")
                     foreach (var variable in new[] { "GIT_AUTHOR", "GIT_COMMITTER" })
                     { start.Environment[variable + "_NAME"] = "Ambient Author"; start.Environment[variable + "_EMAIL"] = "1+ambient@users.noreply.github.com"; }
-                if (Path.GetFileName(command) == "powershell.exe")
-                    start.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
+                if (Path.GetFileName(command) == "powershell.exe") start.WithoutInheritedModulePath();
                 using var process = Process.Start(start)!;
                 var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(120000)) { process.Kill(true); throw new Exception("Publication check timed out."); }
@@ -518,8 +517,7 @@ static class PublicationChecks
                 """);
             foreach (var shell in new[] { Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), "pwsh.exe" })
             {
-                var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-                if (Path.GetFileName(shell) == "powershell.exe") start.Environment["PSModulePath"] = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "Modules");
+                var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true }.WithoutInheritedModulePath();
                 foreach (var argument in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", runner, "-Exporter", Path.Combine(repository.FullName, "scripts", "export-public.ps1"), "-Table", table }) start.ArgumentList.Add(argument);
                 using var process = Process.Start(start)!;
                 var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();

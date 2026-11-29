@@ -1,0 +1,24 @@
+{
+  "Id": "one-to-one",
+  "Name": "One-to-one",
+  "Description": "The topics talked about, what was decided and the follow-ups.",
+  "RuleCaveat": "Built by rules on this PC, without a model. Listed follow-ups are usually right, but some are missing; decisions are only candidates and most are missing; the topics quote only a few rows. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date is only words of the task's own rows.",
+  "RuleNotice": "Built by rules on this PC without a model. It misses most decisions and quotes only a few rows as topics.",
+  "Sections": [
+    {
+      "Key": "topics", "Kind": "points", "Rules": "summary", "Point": "topic", "Points": "topics",
+      "Heading": "Topics", "RuleHeading": "Topics — quoted rows",
+      "Instruction": "each subject talked about, in one sentence with what was said about it, in the order of the meeting."
+    },
+    {
+      "Key": "decisions", "Kind": "points", "Rules": "decisions", "Point": "decision", "Points": "decisions",
+      "Heading": "Decisions", "RuleHeading": "Decision candidates — verify against the cited rows",
+      "Instruction": "what the two agreed on, not proposals that were left open."
+    },
+    {
+      "Key": "followUps", "Kind": "actions", "Rules": "actions", "Point": "follow-up", "Points": "follow-ups",
+      "Heading": "Follow-ups — check owner and due date against the cited rows", "RuleHeading": "Follow-ups — owner is the speaker or the person addressed, due date only as spoken",
+      "Instruction": "tasks someone takes on. Give owner and due only when the transcript says who does it and by when; otherwise null. Never guess them."
+    }
+  ]
+}

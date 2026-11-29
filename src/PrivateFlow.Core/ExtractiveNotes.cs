@@ -3,19 +3,23 @@ using System.Text.RegularExpressions;
 
 namespace PrivateFlow.Core;
 
-// Meeting notes built on this PC without a model, in the sections ModelNotes renders. Every line quotes the transcript rows it rests on
-// and cites them. Rules, not a model: English, German and Spanish phrases mark proposals, agreements, commitments, requests, declines
-// and deferrals, and the order of the rows connects them. Where a rule is unsure it leaves the point out rather than guess.
+// Meeting notes built on this PC without a model, in the sections of the meeting's template (NotesTemplates), as ModelNotes renders
+// them. Every line quotes the transcript rows it rests on and cites them. Rules, not a model: English, German and Spanish phrases mark
+// proposals, agreements, commitments, requests, declines and deferrals, the order of the rows connects them, and a template's own
+// sections list the sentences that say one of its cues. Where a rule is unsure it leaves the point out rather than guess.
 public static partial class ExtractiveNotes
 {
-    public const string Header = "Built by rules on this PC, without a model. Listed action items and times are usually right, but some are missing; decisions and open questions "
-        + "are only candidates and most are missing; the summary quotes only a few rows. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date "
-        + "is only words of the task's own rows.";
-    public const string SummaryHeading = "Summary — quoted rows";
-    public const string DecisionsHeading = "Decision candidates — verify against the cited rows";
-    public const string ActionsHeading = "Action items — owner is the speaker or the person addressed, due date only as spoken";
-    public const string QuestionsHeading = "Open question candidates — verify against the cited rows";
-    public const string TimesHeading = "Times mentioned";
+    // The caveat heading the general notes; each template has its own (NotesTemplate.RuleCaveat).
+    public static string Header => NotesTemplates.General.RuleCaveat;
+    // The line of a section of a user's template that has no words to look for.
+    public const string ModelOnly = "Written only by a model: this section has no words to look for. Write the notes with a model to fill it.";
+    // The headings of the general notes.
+    public static string SummaryHeading => GeneralHeading("summary");
+    public static string DecisionsHeading => GeneralHeading("decisions");
+    public static string ActionsHeading => GeneralHeading("actionItems");
+    public static string QuestionsHeading => GeneralHeading("openQuestions");
+    public static string TimesHeading => GeneralHeading("timesMentioned");
+    private static string GeneralHeading(string key) => NotesTemplates.General.Sections.Single(section => section.Key == key).RuleHeading;
     // Rows after a proposal, request or question in which an agreement, acceptance or answer still counts.
     private const int AnswerRows = 3;
     // Every pattern is bounded, so no transcript can stall the window that builds the notes.
@@ -32,11 +36,13 @@ public static partial class ExtractiveNotes
     public static string Write(MeetingDocument document)
     {
         var silence = MeetingArchive.Caveats(document);
-        // A row the editor emptied carries no words; the order of the others is kept, identical timestamps included.
-        var segments = document.Segments.Where(segment => !string.IsNullOrWhiteSpace(segment.Text)).OrderBy(segment => segment.Start).ToArray();
-        if (segments.Length == 0) return silence + "No transcript evidence yet.";
-        try { return silence + Build(document, segments); }
-        catch (RegexMatchTimeoutException) { return silence + Header + "\n\nThese notes could not be built: a transcript row took too long to read. The transcript itself is unchanged."; }
+        var marks = MeetingMarks.Section(document);
+        // A row the editor emptied carries no words, and a row without a time cannot be cited; the order of the others is kept, identical
+        // timestamps included.
+        var segments = document.Segments.Where(segment => !string.IsNullOrWhiteSpace(segment.Text) && segment.HasTime).OrderBy(segment => segment.Start).ToArray();
+        if (segments.Length == 0) return silence + "No transcript evidence yet." + marks;
+        try { return silence + Build(document, segments) + marks; }
+        catch (RegexMatchTimeoutException) { return silence + NotesTemplates.Of(document).RuleCaveat + "\n\nThese notes could not be built: a transcript row took too long to read. The transcript itself is unchanged." + marks; }
     }
 
     private static string Build(MeetingDocument document, MeetingSegment[] segments)
@@ -51,26 +57,49 @@ public static partial class ExtractiveNotes
         string Cited(IEnumerable<Row> cited) => string.Join(" ", cited.DistinctBy(row => row.Index).OrderBy(row => row.Index).Select(row => new EvidenceHit(document.Id, document.Title, row.Segment, 0).Citation));
         static string Said(Row row, string text) => $"{row.Speaker}: “{text}”";
         string Section(string heading, IReadOnlyList<string> lines) => "\n\n" + heading + "\n" + (lines.Count == 0 ? "None identified." : string.Join("\n", lines));
-        var text = new StringBuilder(Header);
-        text.Append(Section(SummaryHeading, summary.Select(row => "- " + Quote(row, sentence => sentence == row.Sentences[0] || row.Sentences.Length > 1 && sentence == row.Sentences[1]) + " " + Cited([row])).ToArray()));
-        text.Append(Section(DecisionsHeading, decisions.Select(decision =>
+        string[] SummaryLines() => [.. summary.Select(row => "- " + Quote(row, sentence => sentence == row.Sentences[0] || row.Sentences.Length > 1 && sentence == row.Sentences[1]) + " " + Cited([row]))];
+        string[] DecisionLines() => [.. decisions.Select(decision =>
         {
             var line = "- " + Quote(decision.Rows[0], IsDecisionSentence) + string.Concat(decision.Rows.Skip(1).Select(row => " · " + Said(row, Quote(row, IsDecisionSentence))));
             if (decision.ChangedBy is { } change) line += " · Later changed: " + Said(change, Quote(change, IsDecisionSentence));
             return line + " " + Cited(decision.ChangedBy is null ? decision.Rows : decision.Rows.Append(decision.ChangedBy));
-        }).ToArray()));
-        text.Append(Section(ActionsHeading, actions.Select(action =>
+        })];
+        string[] ActionLines() => [.. actions.Select(action =>
         {
             var due = Due(action.DueSentences);
             return "- " + string.Join(" ", action.Rows.Where(row => !IsAgreementOnly(row) && !IsShortAcceptance(row)).Select(row => Quote(row, IsActionSentence)).DefaultIfEmpty(action.Rows[0].Segment.Text.Trim()))
                 + (action.Owner is { } owner ? " · Owner: " + owner : "") + (due.Length > 0 ? " · Due: " + due : "") + " " + Cited(action.Rows);
-        }).ToArray()));
-        text.Append(Section(QuestionsHeading, questions.Select(question => "- " + QuestionText(question.Row)
+        })];
+        string[] QuestionLines() => [.. questions.Select(question => "- " + QuestionText(question.Row)
             + (question.Reason is not { } reason ? "" : question.Deferred ? " · Answer deferred: " + Said(reason, Quote(reason, sentence => DeferralPattern().IsMatch(Lower(sentence))))
                 : " · Not answered before: " + Said(reason, reason.Segment.Text.Trim()))
-            + " " + Cited(question.Reason is null ? [question.Row] : [question.Row, question.Reason])).ToArray()));
-        text.Append(Section(TimesHeading, rows.Select(row => (Row: row, Times: TimesIn(row.Segment.Text))).Where(found => found.Times.Count > 0)
-            .Select(found => "- " + string.Join(", ", found.Times) + " · " + Quote(found.Row, sentence => TimesIn(sentence).Count > 0) + " " + Cited([found.Row])).ToArray()));
+            + " " + Cited(question.Reason is null ? [question.Row] : [question.Row, question.Reason]))];
+        string[] TimeLines()
+        {
+            var timesBefore = new List<HashSet<string>>(); var times = new List<IReadOnlyList<string>>();
+            foreach (var row in rows)
+            {
+                timesBefore.Add(times.Skip(Math.Max(0, row.Index - AnswerRows)).SelectMany(found => found).ToHashSet(StringComparer.Ordinal));
+                times.Add(TimesIn(row.Segment.Text, timesBefore[row.Index]));
+            }
+            return [.. rows.Where(row => times[row.Index].Count > 0)
+                .Select(row => "- " + string.Join(", ", times[row.Index]) + " · " + Quote(row, sentence => TimesIn(sentence, timesBefore[row.Index]).Count > 0) + " " + Cited([row]))];
+        }
+        // A row that says one of the section's cues, quoted with who said it, also one that opens with thanks or an apology ("Sorry, the
+        // alarm fires too late."); questions belong to the open questions, unless the section lists them too, as the safety review's
+        // hazards do, which has none.
+        string[] CueLines(NotesSection section) => [.. rows
+            .Select(row => (Row: row, Listed: NotesTemplates.Listed(section, [.. row.Sentences.Select(Lower)], [.. row.Sentences.Select(IsQuestion)])))
+            .Where(found => found.Listed.Count > 0)
+            .Select(found => "- " + Said(found.Row, Quote(found.Row, sentence => found.Listed.Any(index => found.Row.Sentences[index] == sentence))) + " " + Cited([found.Row]))];
+        var template = NotesTemplates.Of(document);
+        var text = new StringBuilder(template.RuleCaveat);
+        foreach (var section in template.Sections)
+            text.Append(section.Rules == NotesTemplates.ModelOnlyRules ? $"\n\n{section.RuleHeading}\n{ModelOnly}" : Section(section.RuleHeading, section.Rules switch
+            {
+                "summary" => SummaryLines(), "decisions" => DecisionLines(), "actions" => ActionLines(), "openQuestions" => QuestionLines(), "times" => TimeLines(),
+                _ => CueLines(section)
+            }));
         return text.ToString();
     }
 
@@ -381,33 +410,49 @@ public static partial class ExtractiveNotes
     }
 
     // Clock times, weekdays and dates of a row: the shared time parser's clock times, then the dates and weekdays it does not read. The
-    // only correction here: a dotted number is a version ("Lumen 2.10", "8.0.10") unless a time word comes before it or "Uhr" after it.
-    public static IReadOnlyList<string> TimesIn(string text)
+    // corrections here: a dotted number is a version ("Lumen 2.10", "8.0.10") unless a time word comes before it, "Uhr" after it, or
+    // it repeats a time of the rows just before it as a reply that confirms one does: it opens its sentence or follows only a confirmation
+    // word, and at most two words without a unit follow it there ("8.15 tomorrow? Okay.", "Genau, 8.15 morgen." after "… at 8.15."), a
+    // numeric date holds no clock time ("by 2026-03-12" is neither 20:26 nor 3:12), and a time whose hour is settled ("4:30 a.m.",
+    // "04:30") is not the open "4:30", which may also be 16:30.
+    public static IReadOnlyList<string> TimesIn(string text, IReadOnlySet<string>? timesBefore = null)
     {
-        var times = TranscriptScoring.TimeReferences(VersionPattern().Replace(text, match => IsVersion(text, match) ? " " : match.Value)).ToList();
+        timesBefore ??= new HashSet<string>();
+        // A masked version or date ends a clause, so the words around it do not join into a time ("by 2026-03-12 500 copies" is not 5:00).
+        var masked = NumericDatePattern().Replace(VersionPattern().Replace(text, match => IsVersion(text, match, timesBefore) ? MaskedNumber : match.Value), MaskedNumber);
+        var times = TranscriptScoring.TimeReferences(masked).ToList();
         foreach (Match match in ModelNotes.ClockTimeOrDate().Matches(text))
         {
-            if (VersionPattern().Matches(text).Any(version => version.Index <= match.Index && match.Index < version.Index + version.Length && IsVersion(text, version))) continue;
+            if (VersionPattern().Matches(text).Any(version => version.Index <= match.Index && match.Index < version.Index + version.Length && IsVersion(text, version, timesBefore))) continue;
             var spoken = match.Value.Trim();
             var clock = ClockForm(spoken);
-            if (clock is not null ? !times.Contains(clock) && !times.Contains(spoken) : !times.Any(time => time.Equals(spoken, StringComparison.OrdinalIgnoreCase))) times.Add(clock ?? spoken);
+            var open = clock is null ? ClockForm(MeridiemPattern().Replace(spoken, "")) : spoken.StartsWith('0') && !clock.StartsWith('0') ? clock : null;
+            if (open is not null && times.IndexOf(open) is var openAt and >= 0) times[openAt] = clock is null ? spoken : "0" + clock;
+            else if (clock is not null ? !times.Contains(clock) && !times.Contains(spoken) : !times.Any(time => time.Equals(spoken, StringComparison.OrdinalIgnoreCase))) times.Add(clock ?? spoken);
         }
         return times;
     }
+    private const string MaskedNumber = " ; ";
     // A dotted date needs its four-digit year ("12.03.2026"); "4.1.30" and "version 8.0.10" are versions.
-    private static bool IsVersion(string text, Match match) =>
+    private static bool IsVersion(string text, Match match, IReadOnlySet<string> timesBefore) =>
         !(DottedDatePattern().IsMatch(match.Value) && !VersionCueBefore().IsMatch(text[..match.Index]))
-        && !(match.Value.Count(character => character == '.') == 1 && (TimeCueBefore().IsMatch(text[..match.Index]) || ClockUnitAfter().IsMatch(text[(match.Index + match.Length)..])));
+        && !(match.Value.Count(character => character == '.') == 1 && (TimeCueBefore().IsMatch(text[..match.Index]) || ClockUnitAfter().IsMatch(text[(match.Index + match.Length)..])
+            || ClockForm(match.Value) is { } clock && timesBefore.Contains(clock) && ConfirmationBefore().IsMatch(text[..match.Index])
+                && ShortReplyAfter().IsMatch(text[(match.Index + match.Length)..])));
     private static string? ClockForm(string spoken) =>
         ClockFormPattern().Match(spoken) is { Success: true } match && (match.Groups[2].Success || spoken.EndsWith("uhr", StringComparison.OrdinalIgnoreCase))
             ? $"{int.Parse(match.Groups[1].Value)}:{(match.Groups[2].Success ? match.Groups[2].Value : "00")}" : null;
 
-    // The clock times, dates, weekdays and relative days ("tomorrow", "pasado mañana", "Ende der Woche") said in the sentences of a task.
-    private static string Due(IEnumerable<string> sentences) => string.Join(", ", sentences.Where(sentence => !DeclinePattern().IsMatch(Lower(sentence))).SelectMany(sentence =>
+    // The clock times, dates, weekdays and relative days said in the sentences of a task.
+    private static string Due(IEnumerable<string> sentences) =>
+        string.Join(", ", sentences.Where(sentence => !DeclinePattern().IsMatch(Lower(sentence))).SelectMany(DueExpressions).Distinct(StringComparer.OrdinalIgnoreCase));
+    // The clock times, dates, weekdays and relative days ("tomorrow", "pasado mañana", "Ende der Woche") a text says, as said; a weekday
+    // inside a relative day ("next Friday") is part of it.
+    internal static IEnumerable<string> DueExpressions(string text)
     {
-        var relative = RelativeDayPattern().Matches(sentence).Select(match => match.Value.Trim()).ToArray();
-        return TimesIn(sentence).Where(time => !time.StartsWith("minute", StringComparison.Ordinal) && !relative.Any(phrase => phrase.Contains(time, StringComparison.OrdinalIgnoreCase))).Concat(relative);
-    }).Distinct(StringComparer.OrdinalIgnoreCase));
+        var relative = RelativeDayPattern().Matches(text).Select(match => match.Value.Trim()).ToArray();
+        return TimesIn(text).Where(time => !time.StartsWith("minute", StringComparison.Ordinal) && !relative.Any(phrase => phrase.Contains(time, StringComparison.OrdinalIgnoreCase))).Concat(relative);
+    }
 
     private static readonly HashSet<string> AgreementWords = new(StringComparer.Ordinal) { "agreed", "agree", "i", "we", "all", "ok", "okay", "yes", "yeah", "yep", "sure", "fine", "deal", "alright", "right",
         "good", "great", "perfect", "sounds", "me", "to", "too", "with", "works", "for", "that", "do", "will", "it", "by", "same", "here", "absolutely", "exactly",
@@ -523,14 +568,23 @@ public static partial class ExtractiveNotes
     private static partial Regex VersionPattern();
     [GeneratedRegex(@"^\d{1,2}\.\d{1,2}\.\d{4}$", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex DottedDatePattern();
+    [GeneratedRegex(@"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./](?:\d{4}|\d{2}))\b", Invariant, MatchTimeoutMilliseconds)]
+    private static partial Regex NumericDatePattern();
+    [GeneratedRegex(@"\s*(?:a\.m\.|p\.m\.|am|pm)$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    private static partial Regex MeridiemPattern();
     [GeneratedRegex(@"\b(?:version|versión|release|build|v)\s*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex VersionCueBefore();
     [GeneratedRegex(@"\b(?:at|um|las|bis|ab|until|from|by|gegen|hasta|desde)\s*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex TimeCueBefore();
     [GeneratedRegex(@"^\s*(?:uhr|h|horas)\b", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex ClockUnitAfter();
-    [GeneratedRegex(@"^(\d{1,2})(?:[.:](\d{2}))?(?:\s*Uhr)?$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"(?:^|[.!?]\s)[\s¿¡]*(?:(?:yes|yeah|yep|ok|okay|right|exactly|sure|fine|ja|genau|gut|klar|sí|si|vale|claro|exacto|bueno|perfecto)[\s,.!?¿¡]+)*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    private static partial Regex ConfirmationBefore();
+    [GeneratedRegex(@"^(?!\s*(?:[%€$£]|(?:v|volts?|voltios?|percent|prozent|por ciento|points?|punkte?|puntos?|euros?|dollars?|dólares|version|versión|release|build)\b))(?:[\s,]*[\p{L}\p{N}]+){0,2}[\s,]*(?:[.!?]|$)", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    private static partial Regex ShortReplyAfter();
+    // ASCII digits only, as int.Parse reads them: "９ Uhr" in full-width digits stays as said.
+    [GeneratedRegex(@"^([0-9]{1,2})(?:[.:]([0-9]{2}))?(?:\s*Uhr)?$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex ClockFormPattern();
-    [GeneratedRegex(@"\b(?:next (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:lunes|martes|miércoles|jueves|viernes|sábado|domingo) que viene|nächste[nr]? (?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)|tomorrow(?: morning)?|today|tonight|day after tomorrow|this week|next week|end of (?:the )?(?:week|month|day)|pasado mañana|(?<!la |esta |por la )mañana|hoy|esta semana|la semana que viene|la próxima semana|fin(?:al)?(?:es)? de (?:la )?semana|übermorgen|(?<!guten )morgen|heute|(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)(?:abend|morgen|nachmittag|vormittag|mittag)|diese woche|nächste(?:n)? woche|ende der woche|ende des monats|anfang (?:januar|februar|märz|april|mai|juni|juli|august|september|oktober|november|dezember)|(?:early|end of) (?:january|february|march|april|may|june|july|august|september|october|november|december))\b", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"\b(?:next (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:lunes|martes|miércoles|jueves|viernes|sábado|domingo) que viene|nächste[nr]? (?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)|tomorrow(?: morning)?|today|tonight|day after tomorrow|this week|next week|end of (?:the )?(?:week|month|day)|pasado mañana|(?<!la |esta |por la )mañana|hoy|esta semana|la semana que viene|la próxima semana|fin(?:al)?(?:es)? de (?:la )?semana|übermorgen|(?<!\b(?:guten|schönen|frühen|am|jeden|diesen|heute|gestern|morgen|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\s)morgen|heute|(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)(?:abend|morgen|nachmittag|vormittag|mittag)|diese woche|nächste(?:n)? woche|ende der woche|ende des monats|(?:anfang (?:januar|februar|märz|april|mai|juni|juli|august|september|oktober|november|dezember)|(?:early|end of) (?:january|february|march|april|may|june|july|august|september|october|november|december))(?:,?\s+(?:19|20)\d{2})?)\b", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex RelativeDayPattern();
 }

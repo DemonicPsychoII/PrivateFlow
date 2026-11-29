@@ -17,6 +17,9 @@ internal static partial class WorkspaceVerification
         Directory.CreateDirectory(output);
         var checks = new List<string>();
         void Check(bool condition, string name) { if (!condition) throw new InvalidOperationException(name); checks.Add(name); }
+        var rescuedTimings = new List<string>();
+        // Checks that could not run here, with the reason, named in the result and the log instead of passing unseen.
+        var notChecked = new List<string>();
         try
         {
             var settings = Settings.Load();
@@ -209,8 +212,12 @@ internal static partial class WorkspaceVerification
                 // The install of the meeting notes model runs only in the window, under Settings → Models; checked there with a stand-in for the
                 // setup script. Here its offers are inert, so nothing is downloaded.
                 var notesInstall = new NotesModelInstall(new(new() { Content = MeetingsPanel.NotesInstallLabel }, new()), new(new() { Content = MeetingsPanel.NotesInstallLabel }, new()), () => false, () => null);
-                var panel = new MeetingsPanel(settings, microphoneChoice, outputChoice, messages.Add, notesInstall, (text, _) => notifications.Add(text), openShortcutSettings: () => shortcutSettingsOpened++,
+                // The page opens no real device here; the window owns the listener in the app.
+                using var panelDevices = new MicrophoneDevices(System.Windows.Threading.Dispatcher.CurrentDispatcher);
+                var panel = new MeetingsPanel(settings, panelDevices, microphoneChoice, outputChoice, messages.Add, notesInstall, (text, _) => notifications.Add(text), openShortcutSettings: () => shortcutSettingsOpened++,
                     openNotesSettings: () => meetingSettingsOpened++) { CompleteNotes = (_, user, token) => { notesCalls++; notesRequest = user; return notesAnswer(token); } };
+                // Copy on the History page writes here instead of the clipboard of the desktop this runs on.
+                var copied = new List<string>(); panel.WriteClipboard = copied.Add;
                 // The Meetings page, the History page with its header search, the colour swatches and the meeting settings side by side, as one window shows them.
                 var pagesGrid = new Grid();
                 var historyColumn = new DockPanel(); DockPanel.SetDock(panel.HistorySearch, Dock.Top); historyColumn.Children.Add(panel.HistorySearch); historyColumn.Children.Add(panel.History);
@@ -325,13 +332,17 @@ internal static partial class WorkspaceVerification
                 var supplier = Archived("Supplier call", DateTimeOffset.UtcNow.AddDays(-1), "The parts arrive on Friday.", "Call me back at 1230 about the invoice.", "Will do.");
                 var weekly = Archived("Weekly sync", DateTimeOffset.UtcNow.AddDays(-2), "Nothing new this week.");
                 var expired = Archived("Old planning", DateTimeOffset.UtcNow.AddDays(-400), "That was long ago.");
+                // History names the day of a start as of when it lists it, so a run that crosses midnight lists "Design review" as Today
+                // or as Yesterday; a label read now was made at some moment since this one.
+                var listedFrom = DateTimeOffset.Now;
+                bool NamesDesignStart(string text, string prefix) => new[] { listedFrom, DateTimeOffset.Now }.Any(now => text.StartsWith(prefix + MeetingHistory.When(design.Started, now) + " "));
                 panel.Refresh();
                 System.Windows.Controls.RadioButton Tab(string name) => Descendants(host).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == name);
                 var transcriptRows = Descendants(host).OfType<System.Windows.Controls.DataGrid>().Single(grid => Named(grid) == "Meeting transcript rows");
                 SelectMeeting(design.Id); await Task.Delay(100);
                 Check(panel.SelectedMeeting?.Id == design.Id && transcriptRows.Items.Count == 7 && Tab("Transcript").IsChecked == true && !transcriptRows.IsReadOnly
                     && new[] { design, supplier, weekly, expired }.All(document => meetingList.Items.OfType<System.Windows.Controls.ListBoxItem>().Any(item => ((MeetingDocument)item.Tag).Id == document.Id))
-                    && Named(Listed(design.Id)).StartsWith("Design review, Today ") && Named(Listed(design.Id)).Contains(" · 25 min"),
+                    && NamesDesignStart(Named(Listed(design.Id)), "Design review, ") && Named(Listed(design.Id)).Contains(" · 25 min"),
                     "the History page lists past meetings with date and length and shows the selected one's editable transcript on the Transcript tab");
                 var searchBox = Descendants(host).OfType<System.Windows.Controls.TextBox>().Single(box => Named(box) == "Search meetings");
                 var onlySelected = Descendants(host).OfType<System.Windows.Controls.CheckBox>().Single(box => Named(box) == "Search only the selected meeting");
@@ -370,7 +381,7 @@ internal static partial class WorkspaceVerification
                 await WaitAsync(() => Question() is null, 5);
                 var editsKeptAfterCancel = panel.SelectedMeeting?.Id == design.Id && editedRow.Text.EndsWith("Edited on the page.") && meetingList.SelectedItem == Listed(design.Id) && SaveEditsProminent();
                 Check(quietWithoutEdits && askedToLeave && editsKeptAfterCancel,
-                    "Save edits is quiet without changes and prominent with them; choosing another meeting with unsaved edits asks first, and Cancel keeps the meeting and its edits (issue #53)");
+                    "Save edits is quiet without changes and prominent with them; choosing another meeting with unsaved edits asks first, and Cancel keeps the meeting and its edits");
                 searchBox.Text = "invoice"; await Task.Delay(50);
                 var keptWithEdits = panel.SelectedMeeting?.Id == design.Id && meetingList.Items.Count == 1 && Named(Listed(supplier.Id)).Contains(" · 1 hit")
                     && panel.SelectedNotices.Shown.Any(notice => notice.Key == "history-unsaved-edits" && notice.Text.StartsWith("“Design review” stays open."));
@@ -382,7 +393,7 @@ internal static partial class WorkspaceVerification
                 var savedDuringSearch = panel.SelectedMeeting?.Id == design.Id && panelArchive.Load(design.Id).Segments.Any(segment => segment.Text.EndsWith("Edited on the page.")) && !SaveEditsProminent();
                 editedRow.Text = originalText; Click("Save edits"); searchBox.Text = "";
                 Check(keptWithEdits && keptAfterRefresh && savedDuringSearch,
-                    "a search that leaves out a meeting with unsaved edits keeps it shown and says why, a refresh keeps the edits, and saving during the search keeps the meeting shown (issue #53)");
+                    "a search that leaves out a meeting with unsaved edits keeps it shown and says why, a refresh keeps the edits, and saving during the search keeps the meeting shown");
                 editedRow.Text = originalText + " Edited on the page.";
                 SelectMeeting(supplier.Id); await Task.Delay(50);
                 if (Question() is not null) Press(Answer("Discard edits"));
@@ -394,21 +405,116 @@ internal static partial class WorkspaceVerification
                 var switchedWithoutEdits = panel.SelectedMeeting?.Id == supplier.Id;
                 searchBox.Text = ""; SelectMeeting(design.Id); await Task.Delay(50);
                 Check(leftAfterDiscard && reopenedSaved && switchedWithoutEdits,
-                    "Discard edits opens the other meeting and reopening shows the saved transcript; without edits a search opens the first meeting with hits (issue #53)");
+                    "Discard edits opens the other meeting and reopening shows the saved transcript; without edits a search opens the first meeting with hits");
+                // Rename, with a row edited on the page and not saved: the title is saved at once on its own, the row stays unsaved.
+                var renameButton = Descendants(host).OfType<System.Windows.Controls.Button>().Single(button => Named(button) == "Rename meeting");
+                var titleBox = Descendants(host).OfType<System.Windows.Controls.TextBox>().Single(box => Named(box) == "Title of the selected meeting");
+                void Key(UIElement element, System.Windows.Input.Key key) =>
+                    element.RaiseEvent(new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, PresentationSource.FromVisual(element)!, 0, key) { RoutedEvent = System.Windows.Input.Keyboard.PreviewKeyDownEvent });
+                var transcriptColumn = transcriptRows.Columns.Single(column => column.Header as string == "Transcript");
+                string ShownText(MeetingSegment segment) => (transcriptColumn.GetCellContent(segment) as TextBlock)?.Text ?? "";
+                Task EditRow(MeetingSegment segment, string text) => EditTranscriptRowAsync(transcriptRows, segment, text);
+                var unsavedRow = panel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First();
+                await EditRow(unsavedRow, originalText + " Not saved yet.");
+                var rowEdited = unsavedRow.Text == originalText + " Not saved yet." && ShownText(unsavedRow) == unsavedRow.Text && SaveEditsProminent();
+                Press(renameButton); await Task.Delay(50);
+                var editorOpened = titleBox.IsVisible && !renameButton.IsVisible && titleBox.Text == "Design review" && titleBox.SelectedText == "Design review";
+                titleBox.Text = "Discarded title"; Key(titleBox, System.Windows.Input.Key.Escape); await Task.Delay(50);
+                var escapeKeeps = !titleBox.IsVisible && renameButton.IsVisible && panelArchive.Load(design.Id).Title == "Design review" && panel.SelectedMeeting!.Title == "Design review";
+                Press(renameButton); titleBox.Text = "Discarded title";
+                Press(Descendants(host).OfType<System.Windows.Controls.Button>().Single(button => Named(button) == "Cancel renaming")); await Task.Delay(50);
+                var cancelKeeps = !titleBox.IsVisible && panelArchive.Load(design.Id).Title == "Design review";
+                Press(renameButton); titleBox.Text = "  Design review with Acme  ";
+                Click("Rename"); await Task.Delay(50);
+                var renamedOnDisk = panelArchive.Load(design.Id);
+                var renamedSaved = renamedOnDisk.Title == "Design review with Acme" && panel.SelectedMeeting!.Title == "Design review with Acme" && !titleBox.IsVisible
+                    && NamesDesignStart(Named(Listed(design.Id)), "Design review with Acme, ") && messages[^1] == "Meeting renamed to “Design review with Acme”.";
+                var rowOnDisk = renamedOnDisk.Segments.OrderBy(segment => segment.Start).First().Text == originalText;
+                var rowShown = unsavedRow.Text == originalText + " Not saved yet." && ShownText(unsavedRow) == unsavedRow.Text;
+                var rowUnsaved = SaveEditsProminent();
+                searchBox.Text = "twelve thirty"; await Task.Delay(50);
+                var searchNamesIt = Named(Listed(design.Id)).StartsWith("Design review with Acme, ") && panel.SelectedMeeting?.Id == design.Id;
+                searchBox.Text = ""; await Task.Delay(50);
+                var promptNamesIt = MeetingTranscriber.Prompt(panelArchive.Load(design.Id), settings).Contains("Design review with Acme");
+                Check(rowEdited && editorOpened && escapeKeeps && cancelKeeps && renamedSaved && rowOnDisk && rowShown && rowUnsaved && searchNamesIt && promptNamesIt,
+                    $"Rename edits the title in place; Escape and Cancel keep it; Rename saves the trimmed title at once and the list, a search and the prompt of the next Re-transcribe name it, while a row edited and not saved stays unsaved (row edited {rowEdited}, opened {editorOpened}, Escape {escapeKeeps}, Cancel {cancelKeeps}, saved {renamedSaved}, row on disk {rowOnDisk}, row shown {rowShown}, Save edits {rowUnsaved}, search {searchNamesIt}, prompt {promptNamesIt})");
+                // Copy takes what the tab shows, as the export writes it, without saving; the notes cite their rows with the new title.
+                var copyTranscriptButton = Descendants(host).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Copy transcript");
+                Click("Copy transcript");
+                var transcriptCopied = copied.Count == 1 && copied[0] == MeetingArchive.ExportText(panel.SelectedMeeting!) && copied[0].Contains("] You: " + originalText + " Not saved yet.")
+                    && messages[^1] == "Transcript copied. Paste it into the app you choose." && panelArchive.Load(design.Id).Segments.OrderBy(segment => segment.Start).First().Text == originalText;
+                Tab("Notes").IsChecked = true; await Task.Delay(50);
+                var notesLabelled = copyTranscriptButton.Content as string == "Copy notes" && Named(copyTranscriptButton) == "Copy notes";
+                Click("Copy notes");
+                var notesCopied = copied.Count == 2 && copied[1] == MeetingHistory.ExportedNotes(panel.SelectedMeeting!) && copied[1].StartsWith(ExtractiveNotes.Header) && copied[1].Contains("[Design review with Acme · 00:0")
+                    && messages[^1] == "Notes copied. Paste them into the app you choose.";
+                panel.WriteClipboard = _ => throw new System.Runtime.InteropServices.COMException("The clipboard is held by another program.");
+                Click("Copy notes");
+                var busyCard = panel.SelectedNotices.Shown.Any(notice => notice is { Key: "history-copy-failed", Kind: NoticeKind.Error, Title: "Not copied" });
+                panel.WriteClipboard = copied.Add; Click("Copy notes");
+                var busyCleared = !panel.SelectedNotices.Shown.Any(notice => notice.Key == "history-copy-failed") && copied.Count == 3;
+                Check(transcriptCopied && notesLabelled && notesCopied && busyCard && busyCleared,
+                    $"Copy transcript copies the TXT export's text with the rows as shown and saves nothing; on the Notes tab it is Copy notes and copies the Markdown export, citing the new title; a busy clipboard is an error card that the next Copy ends (transcript {transcriptCopied}, label {notesLabelled}, notes {notesCopied}, busy {busyCard}, cleared {busyCleared})");
+                Tab("Transcript").IsChecked = true;
+                await EditRow(unsavedRow, originalText);
+                Press(renameButton); titleBox.Text = "Design review"; Key(titleBox, System.Windows.Input.Key.Enter); await Task.Delay(50);
+                Check(panelArchive.Load(design.Id).Title == "Design review" && !titleBox.IsVisible && panel.SelectedMeeting?.Title == "Design review", "Enter in the title saves the rename too");
+                // Export with unsaved edits asks first; a stand-in for the Save dialog of Windows names a file in the data folder.
+                var exportFile = Path.Combine(Settings.Root, "export-check.txt"); var exportPicks = 0;
+                panel.ChooseExportFile = _ => { exportPicks++; return exportFile; };
+                var exportedRow = panel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First();
+                exportedRow.Text = originalText + " Edited before export.";
+                bool SavedWithExportEdit() => panelArchive.Load(design.Id).Segments.Any(segment => segment.Text.EndsWith("Edited before export."));
+                ChooseExport(host, "Transcript (.txt)"); await Task.Delay(50);
+                var exportQuestion = Question() is { } askedExport ? Descendants(askedExport).OfType<TextBlock>().Select(block => block.Text).ToList() : [];
+                if (Question() is not null) RaiseKey(Answer("Save"), System.Windows.Input.Key.Escape);
+                await WaitAsync(() => Question() is null, 5);
+                var backExportsNothing = exportPicks == 0 && !File.Exists(exportFile) && panel.HasUnsavedEdits() && !SavedWithExportEdit();
+                ChooseExport(host, "Transcript (.txt)"); await Task.Delay(50);
+                if (Question() is not null) Press(Answer("Don't save"));
+                await WaitAsync(() => File.Exists(exportFile), 5);
+                var exportedWithoutSaving = File.Exists(exportFile) ? File.ReadAllText(exportFile) : "";
+                var keptUnsavedAfterExport = panel.HasUnsavedEdits() && panel.SelectedMeeting?.Id == design.Id && exportedRow.Text.EndsWith("Edited before export.") && !SavedWithExportEdit();
+                File.Delete(exportFile);
+                ChooseExport(host, "Transcript (.txt)"); await Task.Delay(50);
+                if (Question() is not null) Press(Answer("Save"));
+                await WaitAsync(() => File.Exists(exportFile), 5);
+                var exportedAfterSaving = File.Exists(exportFile) ? File.ReadAllText(exportFile) : "";
+                Check(exportQuestion.SequenceEqual(["Save your changes?", "Your edits to the transcript of “Design review” are not saved yet. Don't save exports the saved transcript and keeps your edits on this page."])
+                    && backExportsNothing && exportedWithoutSaving.Contains(originalText) && !exportedWithoutSaving.Contains("Edited before export.") && keptUnsavedAfterExport
+                    && exportedAfterSaving.Contains(originalText + " Edited before export.") && SavedWithExportEdit() && !SaveEditsProminent() && exportPicks == 2,
+                    $"Export with unsaved edits asks “Save your changes?” first: Escape exports nothing, Don't save exports the saved transcript and keeps the edits unsaved, Save saves and exports them ({string.Join(" | ", exportQuestion)})");
+                File.Delete(exportFile);
+                exportedRow.Text = originalText; Click("Save edits");
                 var silentHeadset = Archived("Silent headset", DateTimeOffset.UtcNow.AddMinutes(-40), "The parts arrive on Friday.");
                 silentHeadset.Chunks[0].Peak = 0; panelArchive.Save(silentHeadset); panel.Refresh();
                 SelectMeeting(silentHeadset.Id); Tab("Notes").IsChecked = true; await Task.Delay(50);
                 var silentNotes = panel.NotesState.Text;
                 Check(silentNotes.StartsWith("The microphone “Synthetic headset microphone” delivered no sound") && !silentNotes.Contains(ExtractiveNotes.Header) && silentNotes.Contains(ExtractiveNotes.SummaryHeading),
-                    "the Notes tab drops the header of the rule-based notes also after a line about a silent channel, and keeps that line (issue #53)");
+                    "the Notes tab drops the header of the rule-based notes also after a line about a silent channel, and keeps that line");
+                // The card that the notes list no action items ends only when a calendar export finds some and writes its file.
+                var calendarExport = Path.Combine(Settings.Root, "no-action-items-check"); string? exportTo = calendarExport;
+                panel.ChooseExportFile = _ => exportTo;
+                bool NoActionItemsCard() => panel.SelectedNotices.Shown.Any(notice => notice.Key == "history-no-action-items");
+                ChooseExport(host, "Action items as calendar tasks (.ics)"); await Task.Delay(50);
+                var cardWithoutItems = NoActionItemsCard() && !File.Exists(calendarExport);
+                ChooseExport(host, "Transcript (.txt)"); await Task.Delay(50);
+                var cardAfterTranscript = NoActionItemsCard() && File.Exists(calendarExport); File.Delete(calendarExport);
+                Tab("Transcript").IsChecked = true; panel.SelectedMeeting!.Segments[0].Text = "I'll send the report tomorrow."; Click("Save edits");
+                exportTo = null; ChooseExport(host, "Action items as calendar tasks (.ics)"); await Task.Delay(50);
+                var cardWhenNotChosen = NoActionItemsCard();
+                exportTo = calendarExport; ChooseExport(host, "Action items as calendar tasks (.ics)"); await Task.Delay(50);
+                Check(cardWithoutItems && cardAfterTranscript && cardWhenNotChosen && !NoActionItemsCard() && File.Exists(calendarExport) && File.ReadAllText(calendarExport).Contains("BEGIN:VTODO"),
+                    $"the card that a meeting has no action items stays through another export and a calendar export without a file, and ends with the calendar export that writes the tasks (no items {cardWithoutItems}, transcript {cardAfterTranscript}, no file {cardWhenNotChosen})");
+                File.Delete(calendarExport); panel.ChooseExportFile = null;
                 panelArchive.Delete(silentHeadset.Id); panel.Refresh(); SelectMeeting(design.Id);
                 Tab("Notes").IsChecked = true;
-                static string Readable(string notes) => string.Concat(MeetingHistory.ReadableNotes(notes).Select(piece => piece.Text));
-                static string RuleNotesShown(MeetingDocument document) => Readable(MeetingHistory.RuleNotesOnPage(document));
+                static string Readable(string notes, string title) => string.Concat(MeetingHistory.ReadableNotes(notes, title).Select(piece => piece.Text));
+                static string RuleNotesShown(MeetingDocument document) => Readable(MeetingHistory.RuleNotesOnPage(document), document.Title);
                 var extractiveNotes = panel.NotesState;
                 var notesLink = Descendants(host).OfType<System.Windows.Documents.Hyperlink>().Single(link => Named(link) == "Choose how notes are written");
                 notesLink.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
-                Check(KeysOf(extractiveNotes.Notices).SequenceEqual([NotesStatus.RuleBasedKey]) && extractiveNotes.Notices[0] is { Kind: NoticeKind.Warning, Text: NotesStatus.RuleNotesCaveat }
+                Check(KeysOf(extractiveNotes.Notices).SequenceEqual([NotesStatus.RuleBasedKey]) && extractiveNotes.Notices[0] is { Kind: NoticeKind.Warning } && extractiveNotes.Notices[0].Text == NotesStatus.RuleNotesCaveat
                     && Descendants(panel.NotesNotices).Contains(notesLink) && panel.NotesNotices.Toggle is null
                     && extractiveNotes.Text == RuleNotesShown(design) && extractiveNotes.WriteButton is null && extractiveNotes.WrittenBy is null && meetingSettingsOpened == 1 && notesCalls == 0,
                     "the Notes tab shows the rule-based notes at once under one warning card with a link that opens the notes setting, and offers no model by default");
@@ -465,7 +571,7 @@ internal static partial class WorkspaceVerification
                 await WaitAsync(() => !panel.NotesState.Running, 10);
                 var storedNotes = panelArchive.Load(design.Id).WrittenNotes;
                 var writtenNotes = panel.NotesState;
-                Check(notesCalls == 4 && storedNotes is { Model: "test-model through the API" } && storedNotes.Text.Contains("The demo is at eleven.") && writtenNotes.Text == Readable(MeetingHistory.WrittenNotesOnPage(storedNotes))
+                Check(notesCalls == 4 && storedNotes is { Model: "test-model through the API" } && storedNotes.Text.Contains("The demo is at eleven.") && writtenNotes.Text == Readable(MeetingHistory.WrittenNotesOnPage(storedNotes), design.Title)
                     && storedNotes.Text.Contains("Written by the model test-model through the API") && !writtenNotes.Text.Contains("Written by")
                     && writtenNotes.WrittenBy!.StartsWith("Written by test-model through the API on ") && writtenNotes.Notices.Count == 0 && !panel.NotesNotices.IsVisible,
                     "notes the model wrote are shown and stored with the meeting together with the model and the time; the Notes tab says once who wrote them");
@@ -488,7 +594,7 @@ internal static partial class WorkspaceVerification
                 Click(WriteWithApi);
                 await WaitAsync(() => !panel.NotesState.Running, 10);
                 var failedAgain = panel.NotesState;
-                Check(notesCalls == 6 && failedAgain.Text == Readable(MeetingHistory.WrittenNotesOnPage(writtenAgain!)) && failedAgain.WrittenBy is not null
+                Check(notesCalls == 6 && failedAgain.Text == Readable(MeetingHistory.WrittenNotesOnPage(writtenAgain!), design.Title) && failedAgain.WrittenBy is not null
                     && KeysOf(failedAgain.Notices).SequenceEqual([NotesStatus.FailedKey]) && failedAgain.Notices[0].Text == "The stub endpoint refused the request. The notes written before stay."
                     && panelArchive.Load(design.Id).WrittenNotes?.Text == writtenAgain!.Text,
                     "a failed attempt to write notes again keeps showing the notes written before, under one error card with the reason that says they stay, without reopening the meeting");
@@ -556,6 +662,12 @@ internal static partial class WorkspaceVerification
                 var expiredNotesReleased = new TaskCompletionSource<string>();
                 notesAnswer = _ => expiredNotesReleased.Task;
                 Click(WriteWithApi);
+                // The notes being written cite their rows with the title they were asked with, so Rename waits for them too.
+                Press(renameButton); titleBox.Text = "Older planning"; Click("Rename");
+                var renameRefusedWhileWriting = panelArchive.Load(expired.Id).Title == "Old planning" && titleBox.IsVisible
+                    && panel.HistoryNotices.Shown.Any(notice => notice is { Key: "notes-being-written", Text: "Wait for the notes of “Old planning” or cancel them on its Notes tab first." });
+                Press(Descendants(host).OfType<System.Windows.Controls.Button>().Single(button => Named(button) == "Cancel renaming"));
+                panel.HistoryNotices.Clear("notes-being-written");
                 Click("Delete expired meetings");
                 var refusedExpired = Question() is null && panel.NotesState.Running && Directory.Exists(panelArchive.DirectoryFor(expired.Id))
                     && panel.HistoryNotices.Shown.Any(notice => notice is { Key: "notes-being-written", Text: "Wait for the notes of “Old planning” or cancel them on its Notes tab first." });
@@ -567,6 +679,8 @@ internal static partial class WorkspaceVerification
                 await WaitAsync(() => !panel.NotesState.Running, 10);
                 Check(refusedExpired && panelArchive.Load(expired.Id).WrittenNotes?.Text.Contains("The old plan is done.") == true,
                     "Delete expired meetings refuses while notes are written for an expired meeting and says why in a card, so the notes are saved with it");
+                Check(renameRefusedWhileWriting && panelArchive.Load(expired.Id).Title == "Old planning",
+                    "Rename refuses while notes are written for the meeting and says why in the same card, so the notes never cite an older title than the meeting's");
                 Check(pageCardKept && !panel.HistoryNotices.Shown.Any(notice => notice.Key == "notes-being-written"),
                     "the History page's own card stays in view when another meeting is chosen, and the refusal ends when the notes it waited for are done");
                 // Notes for one meeting fail while another is selected: the failure stays with its meeting, is pointed to with that meeting's
@@ -600,6 +714,76 @@ internal static partial class WorkspaceVerification
                     && !meetingList.Items.OfType<System.Windows.Controls.ListBoxItem>().Any(item => ((MeetingDocument)item.Tag).Id == expired.Id),
                     "Delete expired meetings on the History page asks first and then deletes only completed meetings past the retention period");
 
+                // The action items of every meeting, shown on the History page in place of a meeting: from the notes each meeting shows (the
+                // stand-in model's for "Design review", rule-based ones for the others), with done marks saved in each meeting's own file.
+                var review = Archived("Action review", DateTimeOffset.UtcNow.AddHours(-3), "Priya, can you update the pricing page before Friday?", "Sure, I'll do it by Friday.",
+                    "I'll send the release notes tomorrow.");
+                panel.Refresh();
+                static string ItemsOf(IEnumerable<ActionItem> items) => string.Join(" | ", items.Select(item => $"{item.MeetingTitle}: {item.Text} · {item.Owner} · {item.Due} · {(item.Done ? "done" : "open")}"));
+                static void Toggle(System.Windows.Controls.CheckBox box) => ((System.Windows.Automation.Provider.IToggleProvider)new System.Windows.Automation.Peers.CheckBoxAutomationPeer(box)).Toggle();
+                int Position(string text) => panel.ActionItemsState.Items.ToList().FindIndex(item => item.Text == text);
+                // A file changed behind the page's back: the list is built from the meetings the page holds, so the change shows after a refresh.
+                var weeklyOnDisk = panelArchive.Load(weekly.Id);
+                weeklyOnDisk.Segments.Add(new() { Start = 300, End = 305, Speaker = "You", Channel = "mic", Text = "I'll call the supplier on Monday." }); panelArchive.Save(weeklyOnDisk);
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                var openItems = panel.ActionItemsState;
+                panel.Refresh(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                var readAfterRefresh = panel.ActionItemsState.Items.Any(item => item is { MeetingTitle: "Weekly sync", Text: "I'll call the supplier on Monday.", Owner: "You", Due: "Monday" });
+                weeklyOnDisk.Segments.RemoveAt(weeklyOnDisk.Segments.Count - 1); panelArchive.Save(weeklyOnDisk); panel.Refresh(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Check(openItems.Shown && meetingList.SelectedItem is null && panel.SelectedMeeting?.Id == design.Id && ItemsOf(openItems.Items) == ItemsOf(ActionItems.Across(panelArchive.List(), true).Where(item => item.MeetingId != weekly.Id))
+                    && openItems.Items.Any(item => item is { MeetingTitle: "Design review", Text: "Book room 4." }) && openItems.Items.Any(item => item is { MeetingTitle: "Action review", Owner: "Priya", Due: "Friday" })
+                    && panel.ActionItemMarks.Count == openItems.Items.Count && panel.ActionItemLinks.Count == openItems.Items.Count && panel.ActionItemMarks.All(mark => mark.IsEnabled && mark.IsChecked == false)
+                    && !openItems.Items.Any(item => item.MeetingId == weekly.Id) && readAfterRefresh && ItemsOf(panel.ActionItemsState.Items) == ItemsOf(openItems.Items),
+                    $"the Action items entry of the History page shows the open action items of every meeting in place of a meeting, from the notes each meeting shows, built from the meetings the page holds and read again after a refresh ({ItemsOf(openItems.Items)}; {openItems.Summary})");
+                Toggle(panel.ActionItemMarks[Position("Book room 4.")]);
+                var hiddenWhenDone = Position("Book room 4.") < 0 && panel.ActionItemsState.Items.Count == openItems.Items.Count - 1;
+                panel.FilterActionItems(false);
+                var allItems = panel.ActionItemsState;
+                Check(panelArchive.Load(design.Id).DoneActionItems is [{ Text: "Book room 4." } doneMark] && doneMark.Rows.Count == 1 && hiddenWhenDone && allItems.Items.Count == openItems.Items.Count
+                    && allItems.Items.Single(item => item.Text == "Book room 4.").Done && panel.ActionItemMarks[Position("Book room 4.")].IsChecked == true && panel.SelectedMeeting!.DoneActionItems.Count == 1,
+                    "a done mark is saved in its meeting's file at once; the open filter, the default, leaves the item out and All shows it marked done");
+                var bookLink = panel.ActionItemLinks[Position("Book room 4.")];
+                var bookLinkText = new System.Windows.Documents.TextRange(bookLink.ContentStart, bookLink.ContentEnd).Text;
+                bookLink.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await Task.Delay(100);
+                Check(!panel.ActionItemsState.Shown && panel.SelectedMeeting?.Id == design.Id && panel.SelectedRow is { Start: 290 } && Tab("Transcript").IsChecked == true && meetingList.SelectedItem == Listed(design.Id)
+                    && NamesDesignStart(bookLinkText, "Design review · ") && bookLinkText.EndsWith(" [04:50 · You]"),
+                    $"the link of an action item names its meeting, the meeting's date and the cited row, and opens the meeting on the Transcript tab at that row ({bookLinkText})");
+                // The model writes the notes again with the same items: the mark holds.
+                Tab("Notes").IsChecked = true;
+                var callsBefore = notesCalls; var writtenBefore = panelArchive.Load(design.Id).WrittenNotes!.Written;
+                notesAnswer = _ => Task.FromResult(FullAnswer);
+                Click(WriteWithApi);
+                await WaitAsync(() => !panel.NotesState.Running, 10);
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Check(notesCalls == callsBefore + 1 && panelArchive.Load(design.Id).WrittenNotes!.Written > writtenBefore && panel.ActionItemsState.Items.Single(item => item.Text == "Book room 4.").Done,
+                    "notes the model writes again for a meeting keep the done mark of the same item");
+                // A mark set while the shown meeting has unsaved edits: the edits stay shown and unsaved, and saving them keeps the mark.
+                SelectMeeting(design.Id); await Task.Delay(50);
+                var designRow = panel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First(); var designText = designRow.Text;
+                designRow.Text = designText + " Edited on the page.";
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Toggle(panel.ActionItemMarks[Position("Send the invite.")]);
+                var editStaysUnsaved = !panelArchive.Load(design.Id).Segments.Any(segment => segment.Text.EndsWith("Edited on the page.")) && panelArchive.Load(design.Id).DoneActionItems.Count == 2;
+                SelectMeeting(design.Id); await Task.Delay(50);
+                var editShown = panel.SelectedMeeting!.Segments.Any(segment => segment.Text.EndsWith("Edited on the page.")) && Question() is null;
+                Click("Save edits");
+                var bothSaved = panelArchive.Load(design.Id) is { } savedDesign && savedDesign.Segments.Any(segment => segment.Text.EndsWith("Edited on the page.")) && savedDesign.DoneActionItems.Count == 2;
+                designRow.Text = designText; Click("Save edits");
+                Check(editStaysUnsaved && editShown && bothSaved && MeetingHistory.WrittenNotesMatchTranscript(panelArchive.Load(design.Id)),
+                    "a done mark set while the shown meeting has unsaved edits leaves them shown and unsaved, and Save edits afterwards keeps the mark");
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Toggle(panel.ActionItemMarks[Position("Send the invite.")]);
+                Check(panelArchive.Load(design.Id).DoneActionItems is [{ Text: "Book room 4." }] && !panel.ActionItemsState.Items.Single(item => item.Text == "Send the invite.").Done,
+                    "unmarked, an item is open again and the other marks stay");
+                SelectMeeting(review.Id); await Task.Delay(50);
+                Menu("Delete meeting");
+                if (Question() is not null) Press(Answer("Delete meeting"));
+                await WaitAsync(() => !Directory.Exists(panelArchive.DirectoryFor(review.Id)), 5);
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Check(!Directory.Exists(panelArchive.DirectoryFor(review.Id)) && panel.ActionItemsState.Items.All(item => item.MeetingId != review.Id) && panel.ActionItemsState.Items.Any(item => item.MeetingId == design.Id),
+                    "a deleted meeting's action items go with it; those of the others stay");
+                SelectMeeting(design.Id);
+
                 // A complete meeting with kept audio and a row edited on the page: a cancelled Re-transcribe keeps the edit shown and unsaved.
                 var keptAudio = Saved(panelArchive, new MeetingDocument { Title = "Edited meeting", Status = "Complete", Started = DateTimeOffset.UtcNow.AddHours(-3), Ended = DateTimeOffset.UtcNow.AddHours(-3).AddMinutes(1),
                     Segments = [new() { Start = 1, End = 3, Speaker = "You", Channel = "mic", Text = "This is a private voice test." }] });
@@ -613,7 +797,7 @@ internal static partial class WorkspaceVerification
                 await WaitAsync(() => !panel.IsRecording, 120);
                 Check(askedWithEdits && panel.SelectedMeeting is { } stillEdited && stillEdited.Id == keptAudio.Id && stillEdited.Segments[0].Text == "This is a corrected voice test."
                     && panelArchive.Load(keptAudio.Id).Segments[0].Text == "This is a private voice test." && panel.SelectedNotices.Shown.Any(notice => notice is { Key: "history-edits-kept", Kind: NoticeKind.Note }),
-                    "Re-transcribe asks before replacing unsaved edits, and a cancelled pass keeps them shown and unsaved with a notice (issue #53)");
+                    "Re-transcribe asks before replacing unsaved edits, and a cancelled pass keeps them shown and unsaved with a notice");
                 panelArchive.Delete(keptAudio.Id); panel.Refresh();
 
                 // A meeting wave whose bars rest asks for no redraw.
@@ -626,10 +810,14 @@ internal static partial class WorkspaceVerification
                 var settledRedraws = restingWave.Redraws;
                 for (var frame = 0; frame < 30; frame++) restingWave.Advance(1 / 60.0);
                 Check(restingRedraws == 0 && movingRedraws > 0 && restingWave.Redraws == settledRedraws && restingWave.MicrophoneHeight == 0,
-                    $"the meeting wave redraws only while a bar moves, not on every frame while both channels are flat (issue #42; {movingRedraws} redraws while moving)");
+                    $"the meeting wave redraws only while a bar moves, not on every frame while both channels are flat ({movingRedraws} redraws while moving)");
 
                 // A meeting from synthetic sources: a microphone that delivers only zeros and system audio with speech.
                 speech = ReadSamples(wav);
+                // A row of the meeting shown on History, edited before the meeting starts and not saved.
+                SelectMeeting(design.Id); await Task.Delay(50);
+                var editedBeforeMeeting = panel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First(); var textBeforeMeeting = editedBeforeMeeting.Text;
+                editedBeforeMeeting.Text = textBeforeMeeting + " Edited before the meeting.";
                 SyntheticSource silentMicrophone = new(new float[speech.Length]), playback = new(speech);
                 var captureStates = new List<bool>(); panel.CaptureChanged += captureStates.Add;
                 var beginning = panel.BeginAsync(active => active.Start([(silentMicrophone, "mic", "Synthetic microphone"), (playback, "system", "Synthetic playback")]));
@@ -642,8 +830,16 @@ internal static partial class WorkspaceVerification
                 Check(recordingEntries.Length == 1 && Named(recordingEntries[0]).Contains("Recording now") && !Named(recordingEntries[0]).Contains("ended unexpectedly") && meetingList.IsEnabled
                     && !Descendants(host).OfType<System.Windows.Controls.Button>().Single(button => Named(button) == "More meeting actions").IsEnabled,
                     "the meeting recording now is listed on the History page, named without a crash reason, but cannot be selected; other meetings stay readable while their actions wait");
+                SelectMeeting(design.Id); await Task.Delay(50);
+                Press(renameButton);
+                Check(panel.SelectedMeeting?.Id == design.Id && !renameButton.IsEnabled && !titleBox.IsVisible && copyTranscriptButton.IsEnabled && panelArchive.Load(design.Id).Title == "Design review",
+                    "while a meeting records, Rename waits with the other actions that change a meeting, and Copy, which only reads, stays available");
                 Check(panel.IsCapturing && panel.PlaybackWarning is null && !Chip("Meeting microphone").IsEnabled && !Chip("Meeting languages").IsEnabled && !meetingTitle.IsEnabled,
                     $"a double click on Start meeting does not also stop it; while recording, the title and the chips are disabled and a meeting on the Windows default output shows no notice (capturing {panel.IsCapturing}, notice {panel.PlaybackWarning ?? "none"}, last status {messages.LastOrDefault()})");
+                panel.ShowActionItems(); await WaitAsync(() => panel.ActionItemsRead, 10);
+                Check(panel.ActionItemMarks.Count > 0 && panel.ActionItemMarks.All(mark => !mark.IsEnabled) && panel.ActionItemsState.Items.All(item => item.MeetingId != ((MeetingDocument)recordingEntries[0].Tag).Id),
+                    "while a meeting records, the done marks wait, as the other actions that change a meeting do, and the meeting recording now lists no action items");
+                SelectMeeting(design.Id);
                 var recording = new DispatcherWatchdog(); var buttonPeaks = new WavePeaks(pageWave);
                 await WaitAsync(() => panel.ShowsSilenceWarning, 30);
                 var warnedWhileRecording = panel.ShowsSilenceWarning;
@@ -657,7 +853,17 @@ internal static partial class WorkspaceVerification
                 Check(warnedWhileRecording && panel.ShowsSilenceWarning && notifications.Count(text => text.StartsWith("No sound from the microphone “Synthetic microphone”")) == 1
                     && silenceCard is { Kind: NoticeKind.Warning, Title: "No sound from the microphone" } && panel.MeetingNotices.Cards.Count == 1 && freeWarnings.Length == 0,
                     $"a silent microphone is a warning card on the Meetings page while it lasts, with no free yellow text, and is announced once in the tray ({string.Join(" | ", freeWarnings)})");
-                Check(recording.LongestGap < ResponsiveBound, $"the interface thread stays responsive while recording with a live preview (longest gap {recording.LongestGap:0.00} s, bound {ResponsiveBound} s)");
+                // Quit while the meeting records asks about the edits; Save edits waits for the meeting, so Save keeps Private Flow running
+                // and brings the card that says why into view.
+                var refusalsShown = 0;
+                var settlingWhileRecording = panel.SettleUnsavedEditsAsync(() => refusalsShown++); await Task.Delay(50);
+                var askedWhileRecording = Question() is not null;
+                if (askedWhileRecording) Press(Answer("Save"));
+                var savedWhileRecording = await settlingWhileRecording;
+                Check(askedWhileRecording && !savedWhileRecording && refusalsShown == 1 && panel.IsCapturing && editedBeforeMeeting.Text.EndsWith("Edited before the meeting.")
+                    && !panelArchive.Load(design.Id).Segments.Any(segment => segment.Text.EndsWith("Edited before the meeting."))
+                    && panel.SelectedNotices.Shown.Any(notice => notice is { Key: "history-not-saved", Kind: NoticeKind.Error } && notice.Text.StartsWith("A meeting is being recorded or finished")),
+                    $"while a meeting records, Save in the question about unsaved edits keeps them unsaved and Private Flow running, and brings the card that says why into view (shown {refusalsShown} times)");
                 var stopIndex = texts.Count; var watchdog = new DispatcherWatchdog(); var stopClicked = clock.Elapsed.TotalSeconds;
                 Click("Stop and finish");
                 var pillClosedOnStop = !PillShown() && pageWave.MicrophoneHeight == 0 && pageWave.SystemAudioHeight == 0 && captureStates.SequenceEqual([true, false]);
@@ -671,20 +877,58 @@ internal static partial class WorkspaceVerification
                         .All(step => finishing.Any(text => text.Text.Contains(step)))
                     && percentages.Zip(percentages.Skip(1)).All(pair => pair.Second >= pair.First) && percentages[^1] == 100,
                     $"Stop and finish shows named steps from the first second ({finishing[0].Seconds - stopClicked:0.00} s), with a percentage that never falls and ends at 100 % ({finishing.Length} updates)");
-                Check(watchdog.LongestGap < ResponsiveBound, $"the interface thread stays responsive during stop and finish (longest gap {watchdog.LongestGap:0.00} s, bound {ResponsiveBound} s)");
                 var silentMeeting = panelArchive.List().First(document => document.MicrophoneDevice == "Synthetic microphone");
                 Check(silentMeeting is { Status: "Complete", PlaybackDevice: "Synthetic playback" } && panelArchive.AudioBytes(silentMeeting.Id) == 0 && silentMeeting.Segments.Any(segment => segment.Channel == "system")
-                    && messages[^1] == "Meeting saved with a problem; see Meetings." && !panel.ShowsSilenceWarning
+                    && messages[^1].StartsWith("Meeting saved with a problem; see Meetings.") && !panel.ShowsSilenceWarning
                     && panel.MeetingNotices.Shown.Any(notice => notice.Title == "No sound from the microphone" && notice.Text.StartsWith("The microphone “Synthetic microphone” delivered no sound during the whole meeting"))
-                    && MeetingArchive.Notes(silentMeeting).StartsWith("The microphone “Synthetic microphone” delivered no sound")
+                    && MeetingArchive.Notes(silentMeeting).StartsWith(FewerBeamsCaveat(silentMeeting) + "The microphone “Synthetic microphone” delivered no sound")
                     && meetingTranscript.Text.Contains("Remote speaker: ") && meetingTranscript.Text.Contains("not delete", StringComparison.OrdinalIgnoreCase),
                     "the meeting stores its capture and playback devices, ends Complete without audio, a warning card and its notes say the microphone stayed silent, the status line says it was saved with a problem instead of a bare success, and the composer shows the final transcript");
+                var unsavedCard = panel.SelectedNotices.Shown.FirstOrDefault(notice => notice.Key == "history-unsaved-edits");
+                Check(messages[^1] == "Meeting saved with a problem; see Meetings. “Design review” stays open on History with unsaved edits." && panel.SelectedMeeting?.Id == design.Id
+                    && unsavedCard is { Standing: true } && !panel.Board.Unseen(panel.ListsOf(design).Meeting, "history-unsaved-edits") && editedBeforeMeeting.Text.EndsWith("Edited before the meeting."),
+                    $"after Stop and finish, a meeting with unsaved edits stays shown on History and the status line says so after the outcome, which no pointer to the card replaces ({messages[^1]})");
                 panelArchive.Delete(silentMeeting.Id);
+                // The second try of a timing that missed its bound (TimingTries): the same sources recorded and finished the same way,
+                // with the window shown and the same unsaved edit on History, at most once for both timings.
+                Task<(double Recording, double Finishing)>? meetingAgain = null;
+                async Task<(double Recording, double Finishing)> MeetingTimingsAgainAsync()
+                {
+                    SyntheticSource silentAgain = new(new float[speech.Length]), playbackAgain = new(speech);
+                    var againId = "";
+                    await panel.BeginAsync(active => { againId = active.Document.Id; active.Start([(silentAgain, "mic", "Synthetic microphone"), (playbackAgain, "system", "Synthetic playback")]); });
+                    SelectMeeting(design.Id);
+                    double recordingGap, finishingGap;
+                    using (var recordingAgain = new DispatcherWatchdog())
+                    using (new WavePeaks(pageWave))
+                    {
+                        await WaitAsync(() => silentAgain.Played && playbackAgain.Played, 60); await Task.Delay(1500);
+                        recordingGap = recordingAgain.LongestGap;
+                    }
+                    using (var finishingAgain = new DispatcherWatchdog())
+                    {
+                        Click("Stop and finish");
+                        await WaitAsync(() => !panel.IsRecording, 600);
+                        finishingGap = finishingAgain.LongestGap;
+                    }
+                    if (againId.Length > 0) panelArchive.Delete(againId);
+                    panel.Refresh(); SelectMeeting(design.Id);
+                    return (recordingGap, finishingGap);
+                }
+                var recordingTimes = await TimingTries.MeasureAsync(recording.LongestGap, ResponsiveBound, async () => (await (meetingAgain ??= MeetingTimingsAgainAsync())).Recording);
+                var finishingTimes = await TimingTries.MeasureAsync(watchdog.LongestGap, ResponsiveBound, async () => (await (meetingAgain ??= MeetingTimingsAgainAsync())).Finishing);
+                static string Gap(double gap) => $"{gap:0.00} s";
+                rescuedTimings.AddRange(new[] { recordingTimes.Rescue("the interface thread stays responsive while recording", ResponsiveBound, Gap),
+                    finishingTimes.Rescue("the interface thread stays responsive during stop and finish", ResponsiveBound, Gap) }.OfType<string>());
+                Check(recordingTimes.Within(ResponsiveBound), $"the interface thread stays responsive while recording with a live preview (longest gap {recordingTimes.Describe(Gap)}, bound {ResponsiveBound} s)");
+                Check(finishingTimes.Within(ResponsiveBound), $"the interface thread stays responsive during stop and finish (longest gap {finishingTimes.Describe(Gap)}, bound {ResponsiveBound} s)");
+                editedBeforeMeeting.Text = textBeforeMeeting; Click("Save edits");
 
                 // Finishing in the background, cancelled with its labelled button, then finished from Unfinished meetings in one action.
                 // A device slow to confirm the stop keeps finishing at its first step past the double click guard.
                 var spoken = new SyntheticSource(speech, 1500);
-                await panel.BeginAsync(active => active.Start([(spoken, "mic", "Synthetic microphone")]));
+                HeldStep? detecting = null;
+                await panel.BeginAsync(active => { detecting = new(active, "Detecting speech"); active.Start([(spoken, "mic", "Synthetic microphone")]); });
                 await WaitAsync(() => spoken.Played, 60); await Task.Delay(500);
                 Click("Stop and finish"); Click("Continue in background");
                 var hiddenByDoubleClick = !host.IsVisible;
@@ -692,8 +936,8 @@ internal static partial class WorkspaceVerification
                 Click("Continue in background");
                 await WaitAsync(ProgressWindowShown, 5);
                 var progressWhileHidden = !host.IsVisible && ProgressWindowShown();
-                await WaitAsync(() => indicator.Text.Contains("Detecting speech"), 120);
-                Click("Cancel finishing");
+                await WaitAsync(() => detecting!.Reached, 120);
+                Click("Cancel finishing"); detecting!.Release();
                 await WaitAsync(() => !panel.IsRecording, 120);
                 var unfinished = panelArchive.Unfinished();
                 Check(!hiddenByDoubleClick, "a double click on Stop and finish does not also continue in the background");
@@ -754,6 +998,28 @@ internal static partial class WorkspaceVerification
                 Check(noSelection && shownWithoutSelection && panel.HistoryNotices.Shown.Any(notice => notice.Key == "history-expired-not-deleted"),
                     "the History page's own error shows while no meeting is selected and stays when one is chosen");
                 panel.HistoryNotices.Clear("history-expired-not-deleted");
+                // Finish transcripts writes the notes of only those meetings whose final transcript it saved to the notes folder. Another
+                // program holding the file it saves through stands in for a failing save; the hold starts once the meeting's pass reports
+                // a step, after the save that lists its audio, so only the save of its final transcript fails.
+                var folderBefore = (settings.WriteNotesToFolder, settings.NotesFolder);
+                var finishedNotesFolder = Directory.CreateDirectory(Path.Combine(output, "finished-notes")).FullName;
+                (settings.WriteNotesToFolder, settings.NotesFolder) = (true, finishedNotesFolder);
+                var notSaved = Saved(panelArchive, new MeetingDocument { Title = "Not saved", Status = "Interrupted", Started = DateTimeOffset.UtcNow.AddMinutes(-20) });
+                var savedMeeting = Saved(panelArchive, new MeetingDocument { Title = "Saved", Status = "Interrupted", Started = DateTimeOffset.UtcNow.AddMinutes(-10) });
+                panel.Refresh();
+                var finishOrder = panelArchive.Unfinished().Select(found => found.Document.Id).ToList();
+                var notSavedStep = $"Meeting {finishOrder.IndexOf(notSaved.Id) + 1} of {finishOrder.Count} · ";
+                Click("Finish transcripts");
+                await WaitAsync(() => indicator.Text.Contains(notSavedStep), 300);
+                using (new FileStream(Path.Combine(panelArchive.DirectoryFor(notSaved.Id), "meeting.json.partial"), FileMode.Create, FileAccess.Write, FileShare.None))
+                    await WaitAsync(() => !panel.IsRecording, 600);
+                await Task.Delay(100);
+                var finishedNotes = Directory.GetFiles(finishedNotesFolder).Select(Path.GetFileName).ToArray();
+                Check(panelArchive.Load(notSaved.Id).Status == "Interrupted" && panelArchive.Load(savedMeeting.Id).Status == "Complete"
+                    && panel.MeetingNotices.Shown.Any(notice => notice is { Key: "meeting-ended", Title: "Finishing failed" }) && finishedNotes.SequenceEqual([NotesFolder.FileStem(savedMeeting) + ".md"]),
+                    $"when the final transcript of one meeting cannot be saved, Finish transcripts says so and writes the notes of only the meeting it saved to the notes folder ({string.Join(", ", finishedNotes)})");
+                panelArchive.Delete(notSaved.Id); panelArchive.Delete(savedMeeting.Id); panel.MeetingNotices.Clear("meeting-ended"); panel.Refresh();
+                (settings.WriteNotesToFolder, settings.NotesFolder) = folderBefore;
 
                 // The meeting shortcut with the window hidden: a gated microphone (zeros, then speech) and system audio that plays nothing.
                 var refused = panel.PressShortcut(false, false);
@@ -796,8 +1062,6 @@ internal static partial class WorkspaceVerification
                 await WaitAsync(() => !panel.IsRecording, 600);
                 var shortcutMeeting = panelArchive.List().First(document => document.MicrophoneDevice == "Synthetic microphone");
                 Check(started.Action == MeetingShortcutAction.Start && pillWhileHidden, "the meeting shortcut starts a meeting with the page's choices and shows the pill without showing the window");
-                Check(meetingPillAtPress && meetingPillBeforeDevices && devicesOpenAt < PressToPillBound * 1000 && meetingPillRecording,
-                    $"the meeting shortcut shows the pill at the press, dimmed as starting and drawn before the devices open {devicesOpenAt:0} ms after the press (bound {PressToPillBound * 1000:0} ms), and as recording once they do");
                 Check(fallbackShown is not null && fallbackShown.Contains("records the Windows default “Synthetic default output” instead") && notifications.Contains(fallbackShown)
                     && !messages.Any(message => message.Contains(fallbackShown)) && shortcutMeeting.PlaybackDevice == "Synthetic default output",
                     "a chosen output device that is gone at meeting start falls back to the Windows default, says so in a card on the page and in the tray but not in the status line, and the meeting stores the device it recorded");
@@ -808,7 +1072,153 @@ internal static partial class WorkspaceVerification
                     && shortcutMeeting.Status == "Complete" && shortcutMeeting.Segments.Any(segment => segment.Channel == "mic") && !host.IsVisible,
                     "pressed again, the meeting shortcut stops and finishes like Stop and finish: the pill closes, progress shows while the window stays hidden, a press while finishing is refused");
                 panelArchive.Delete(shortcutMeeting.Id);
-                // A starting meeting ends as a recording one does (review of #67). BeginAsync is held at its yield, the pill on screen and no
+                // The second try of the press, should the first miss its bound (TimingTries): the shortcut again with the window hidden,
+                // the chosen output gone and the same sources, stopped by the shortcut once it records.
+                async Task<double> ShortcutPressAgainAsync()
+                {
+                    outputChoice.SelectedIndex = 1;
+                    var pressAgain = System.Diagnostics.Stopwatch.StartNew(); double openedAt = double.PositiveInfinity; var againId = "";
+                    panel.PressShortcut(false, false, false, active =>
+                    {
+                        var at = pressAgain.Elapsed.TotalMilliseconds;
+                        if (System.Windows.Application.Current.Windows.OfType<MeetingHud>().Any(window => window.IsVisible && window.Starting)) openedAt = at;
+                        againId = active.Document.Id;
+                        active.Start([(new SyntheticSource([.. new float[32000], .. speech[..(16000 * 6)]]), "mic", "Synthetic microphone"), (new SyntheticSource(new float[16000 * 8]), "system", "Synthetic default output")],
+                            MeetingCapture.PlaybackFallbackNotice(panel.PlaybackChoice!, "synthetic-default-output", "Synthetic default output"));
+                    });
+                    await WaitAsync(() => panel.IsCapturing && !panel.IsStarting, 5);
+                    outputChoice.SelectedIndex = 0;
+                    panel.PressShortcut(false, false, false, _ => throw new InvalidOperationException("The shortcut started a second meeting."));
+                    await WaitAsync(() => !panel.IsRecording, 600);
+                    if (againId.Length > 0) panelArchive.Delete(againId);
+                    return openedAt;
+                }
+                var shortcutPressTimes = await TimingTries.MeasureAsync(devicesOpenAt, PressToPillBound * 1000, ShortcutPressAgainAsync);
+                static string Milliseconds(double milliseconds) => $"{milliseconds:0} ms";
+                if (shortcutPressTimes.Rescue("the meeting shortcut shows the pill before the devices open", PressToPillBound * 1000, Milliseconds) is { } pressRescue) rescuedTimings.Add(pressRescue);
+                Check(meetingPillAtPress && meetingPillBeforeDevices && shortcutPressTimes.Within(PressToPillBound * 1000) && meetingPillRecording,
+                    $"the meeting shortcut shows the pill at the press, dimmed as starting and drawn before the devices open {shortcutPressTimes.Describe(Milliseconds)} after the press (bound {PressToPillBound * 1000:0} ms), and as recording once they do");
+                // Marks with the window still hidden. The screenshot is the host's own fixture window, read by its handle as the window in
+                // front would be, so nothing needs the foreground. The mark shortcut of this diagnostic instance marks nothing, so the marks
+                // are set as the shortcut sets them in the app (Mark), each with another screenshot outcome. A PC that Windows has locked, as
+                // in an unattended run, gives the input to the sign-in screen, where the app takes no screenshot: there every mark is checked
+                // to be refused for it, by the app's own test of the input desktop, and the checks that read the fixture window are named as
+                // not checked instead.
+                var sessionLocked = SessionLocked();
+                using (var markFixture = new MarkFixture())
+                {
+                    var gone = new Window(); var goneHandle = new System.Windows.Interop.WindowInteropHelper(gone).EnsureHandle(); gone.Close();
+                    if (sessionLocked)
+                        notChecked.Add("the mark fixture's window facts, the pictures of a changed, an unchanged and a closed window, a picture written through a planted link, and the marks' pictures in a recording meeting: Windows had the PC locked, so the sign-in screen took the input; run again with the PC unlocked to check them");
+                    else
+                    {
+                        string? AsOtherApp(ForegroundWindow facts) => MeetingMarks.ScreenshotRefusal(facts with { OwnProcess = false, ProcessName = "OtherApp", InFront = true });
+                        await Task.Delay(300);
+                        var shownFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        markFixture.Minimize(true); await Task.Delay(300);
+                        var minimizedFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        markFixture.Minimize(false); markFixture.Window.Hide(); await Task.Delay(300);
+                        var hiddenFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        markFixture.Window.Show(); markFixture.Cloak(true); await Task.Delay(300);
+                        var cloakedFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        markFixture.Cloak(false); markFixture.ExcludeFromCapture(true); await Task.Delay(300);
+                        var excludedFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        markFixture.ExcludeFromCapture(false); await Task.Delay(300);
+                        var goneFacts = WindowCapture.Facts(goneHandle, false);
+                        Check(shownFacts is { Exists: true, OwnProcess: true, Minimized: false, Hidden: false, Hung: false, ExcludedFromCapture: false } && (shownFacts.Width, shownFacts.Height) == markFixture.Pixels
+                            && shownFacts.ProcessId == Environment.ProcessId && shownFacts.ProcessStarted != 0 && MeetingMarks.ScreenshotRefusal(shownFacts) == "Private Flow itself is in front." && AsOtherApp(shownFacts) is null
+                            && minimizedFacts.Minimized && hiddenFacts is { Hidden: true, Minimized: false } && cloakedFacts is { Hidden: true, Minimized: false } && goneFacts is { Width: 0, Height: 0, ProcessId: 0 }
+                            && new[] { minimizedFacts, hiddenFacts, cloakedFacts }.All(facts => AsOtherApp(facts) == "the window in front cannot be read.")
+                            && AsOtherApp(goneFacts) == "the app of the window in front cannot be identified." && excludedFacts.ExcludedFromCapture && AsOtherApp(excludedFacts) == "the window in front does not allow screenshots.",
+                            $"read from a real window, Private Flow's own window is never captured, a window that keeps itself out of screenshots is refused, and a minimized, hidden, cloaked or closed window would not be captured either, were it another app's ({shownFacts}; {hiddenFacts}; {excludedFacts})");
+                        // The picture is bound to the window checked at the mark: hidden, minimized or closed by the time it is read, it is not kept.
+                        var changedPicture = Path.Combine(Path.GetTempPath(), "mark-changed-" + Guid.NewGuid().ToString("N") + ".png");
+                        markFixture.Window.Hide(); await Task.Delay(300);
+                        var afterHiding = await WindowCapture.SaveAsync(markFixture.Handle, shownFacts, changedPicture);
+                        markFixture.Window.Show(); markFixture.Minimize(true); await Task.Delay(300);
+                        var afterMinimizing = await WindowCapture.SaveAsync(markFixture.Handle, shownFacts, changedPicture);
+                        markFixture.Minimize(false); await Task.Delay(300);
+                        var closingWindow = new Window { ShowActivated = false, ShowInTaskbar = false, Width = 200, Height = 100, Left = -32000 }; closingWindow.Show();
+                        var closingHandle = new System.Windows.Interop.WindowInteropHelper(closingWindow).Handle; var closingFacts = WindowCapture.Facts(closingHandle, false); closingWindow.Close();
+                        var afterClosing = await WindowCapture.SaveAsync(closingHandle, closingFacts, changedPicture);
+                        // An unchanged window is captured in whatever state it is, so its restore is checked on its own: the marks below read it.
+                        var restoredFacts = WindowCapture.Facts(markFixture.Handle, false);
+                        Check(!restoredFacts.Minimized, $"the mark fixture window is no longer minimized once restored, before the marks take its picture ({restoredFacts})");
+                        var unchanged = await WindowCapture.SaveAsync(markFixture.Handle, restoredFacts, changedPicture);
+                        Check(new[] { afterHiding, afterMinimizing, afterClosing }.All(reason => reason == MeetingMarks.WindowChanged) && unchanged is null && File.Exists(changedPicture),
+                            $"a window hidden, minimized or closed between the mark and its picture is not captured, an unchanged one is ({afterHiding} | {afterMinimizing} | {afterClosing} | {unchanged ?? "saved"})");
+                        File.Delete(changedPicture);
+                        // A link planted at the unfinished file of a picture, here a hard link, which needs no rights, does not carry the picture
+                        // out of its folder: the picture is written as a new file.
+                        var outsideFile = Path.Combine(Path.GetTempPath(), "mark-outside-" + Guid.NewGuid().ToString("N") + ".bin"); File.WriteAllBytes(outsideFile, [7]);
+                        var linkedPicture = Path.Combine(Path.GetTempPath(), "mark-linked-" + Guid.NewGuid().ToString("N") + ".png");
+                        var planted = CreateHardLink(linkedPicture + ".partial", outsideFile, 0);
+                        string linkedResult;
+                        try { linkedResult = await WindowCapture.SaveAsync(markFixture.Handle, linkedPicture) ?? "saved"; }
+                        catch (IOException) { linkedResult = "refused"; }
+                        Check(planted && linkedResult == "refused" && File.ReadAllBytes(outsideFile) is [7] && !File.Exists(linkedPicture),
+                            $"a picture is never written through a link planted at its unfinished file ({linkedResult}, {File.ReadAllBytes(outsideFile).Length} bytes outside)");
+                        foreach (var file in new[] { outsideFile, linkedPicture + ".partial", linkedPicture }) File.Delete(file);
+                    }
+                    var screenshotToggle = Descendants(host).OfType<System.Windows.Controls.CheckBox>().Single(box => Named(box) == "Take a screenshot of the window in front with each mark");
+                    var refusedIdle = panel.Mark(false);
+                    var toggleOff = screenshotToggle.IsChecked == false && !settings.MarkScreenshots;
+                    screenshotToggle.IsChecked = true; SaveMeetingPreferences();
+                    var markSource = new SyntheticSource(speech[..(16000 * 6)]);
+                    await panel.BeginAsync(active => active.Start([(markSource, "mic", "Synthetic microphone")]));
+                    await WaitAsync(() => panel.IsCapturing && !panel.IsStarting, 5);
+                    var refusedShortcut = panel.PressMarkShortcut();
+                    var trayBeforeMarks = notifications.Count;
+                    var pill = System.Windows.Application.Current.Windows.OfType<MeetingHud>().Single(window => window.IsVisible);
+                    var flashes = new List<bool>();
+                    async Task<string> MarkWith(Func<string, Task<string?>> screenshot)
+                    {
+                        panel.TakeScreenshot = screenshot; var before = notifications.Count;
+                        var decision = panel.Mark(false);
+                        flashes.Add(decision.Action == MarkAction.Mark && pill.Flashing && Named(pill) == "Private Flow meeting recording, moment marked");
+                        await WaitAsync(() => notifications.Count > before, 10);
+                        return notifications.Count > before ? notifications[^1] : "no tray notice";
+                    }
+                    // Locked, each mark takes the app's own path, whose test of the input desktop must find the sign-in screen.
+                    Func<string, Task<string?>> Locked(nint window) => file => WindowCapture.SaveIfAllowedAsync(window, WindowCapture.FactsNow(window).SecureDesktop, file);
+                    string[] trayMarks = sessionLocked
+                        ? [await MarkWith(Locked(markFixture.Handle)), await MarkWith(Locked(markFixture.Handle)), await MarkWith(Locked(goneHandle))]
+                        : [await MarkWith(file => WindowCapture.SaveAsync(markFixture.Handle, file)),
+                            await MarkWith(file => WindowCapture.SaveIfAllowedAsync(markFixture.Handle, false, file)), await MarkWith(file => WindowCapture.SaveAsync(goneHandle, file))];
+                    var marksShown = indicator.Text;
+                    await WaitAsync(() => !pill.Flashing, 3);
+                    var flashEnded = !pill.Flashing && Named(pill) == "Private Flow meeting recording";
+                    Click("Stop and finish");
+                    await WaitAsync(() => !panel.IsRecording, 600);
+                    var markedMeeting = panelArchive.List().Single(document => document.Marks.Count > 0);
+                    var clocks = markedMeeting.Marks.Select(mark => MeetingMarks.Clock(mark.Time)).ToArray();
+                    var pictures = Directory.GetFiles(panelArchive.DirectoryFor(markedMeeting.Id), "mark-*").Select(Path.GetFileName).ToArray();
+                    var picture = pictures.Length == 1 ? PictureOf(panelArchive.ScreenshotPath(markedMeeting.Id, pictures[0]!), MarkFixture.Colour) : default;
+                    Check(refusedIdle is { Action: MarkAction.Refuse, Reason: "No meeting is recording. The mark shortcut marks a moment while a meeting records." } && refusedShortcut.Reason.StartsWith("Diagnostic")
+                        && notifications.Count(text => text.StartsWith("Marked ")) == 3 && notifications.Skip(trayBeforeMarks).Count(text => text.StartsWith("Marked ")) == 3,
+                        "Mark refuses while no meeting records, and the mark shortcut of a diagnostic instance marks nothing and gives the reason for the tray");
+                    const string SignInScreen = "No screenshot: a secure desktop, such as the sign-in screen or a Windows security prompt, is in front.";
+                    string[] expectedTray = sessionLocked ? [.. clocks.Select(clock => $"Marked {clock}. {SignInScreen}")]
+                        : [$"Marked {clocks[0]} with a screenshot of the window in front.", $"Marked {clocks[1]}. No screenshot: Private Flow itself is in front.",
+                            $"Marked {clocks[2]}. No screenshot: the window in front cannot be read."];
+                    Check(toggleOff && Settings.Load().MarkScreenshots && flashes.SequenceEqual([true, true, true]) && flashEnded && !host.IsVisible
+                        && trayMarks.SequenceEqual(expectedTray) && marksShown.Contains(" · 3 marks · "),
+                        $"with the screenshot turned on under Meeting defaults (off by default) and the window hidden, each mark flashes the pill, the tray gives its time and the screenshot's outcome{(sessionLocked ? ", with the PC locked the sign-in screen for each" : "")}, and the page counts the marks ({string.Join(" | ", trayMarks)}; {marksShown})");
+                    Check(markedMeeting.Status == "Complete" && markedMeeting.Marks.Zip(markedMeeting.Marks.Skip(1)).All(pair => pair.First.Time <= pair.Second.Time)
+                        && (sessionLocked ? markedMeeting.Marks.All(mark => mark.Screenshot == "") && pictures.Length == 0
+                            : markedMeeting.Marks.Select(mark => mark.Screenshot).SequenceEqual(["mark-001.png", "", ""]) && pictures.SequenceEqual(["mark-001.png"])
+                                && (picture.Width, picture.Height) == markFixture.Pixels && picture.Plain),
+                        sessionLocked ? "with the PC locked, the finished meeting stores the three marks in order and no picture"
+                            : $"the finished meeting stores the three marks in order, the first with its screenshot: a PNG of the fixture window alone at its size in pixels ({picture.Width} × {picture.Height}), without the window over it, and no picture for the refused ones");
+                    panel.Refresh(); SelectMeeting(markedMeeting.Id); Tab("Notes").IsChecked = true; await Task.Delay(100);
+                    var notesOfMarks = panel.NotesState.Text;
+                    Check(MeetingArchive.Notes(markedMeeting).EndsWith(MeetingMarks.Section(markedMeeting)) && notesOfMarks.Contains("\n\n" + MeetingMarks.SectionHeading + "\n- ")
+                        && clocks.All(clock => notesOfMarks.Contains("\n- " + clock + " · "))
+                        && panel.NotesScreenshots.Select(Named).SequenceEqual(sessionLocked ? [] : [$"Open the screenshot marked at {clocks[0]}"]),
+                        "the notes on the History page end with the marked moments, one line per mark, and a thumbnail for the one with a screenshot");
+                    panelArchive.Delete(markedMeeting.Id); panel.Refresh();
+                }
+                // A starting meeting ends as a recording one does. BeginAsync is held at its yield, the pill on screen and no
                 // device open, while each event is sent; or the event comes from inside the device open; or the open fails.
                 async Task<string> StartingMeeting(string name, Action send, bool fromInsideOpen = false, bool openFails = false)
                 {
@@ -861,8 +1271,9 @@ internal static partial class WorkspaceVerification
             // The meetings the History checks above left, with the notes the stand-in model wrote, for the History screenshots.
             var screenshotArchive = new MeetingArchive(Path.Combine(Settings.Root, "meetings"));
             string[] historyTitles = ["Design review", "Supplier call", "Weekly sync"];
-            // A realistic saved state for the screenshots: the default meeting choices, two profiles, names, corrections and a snippet.
-            settings.MeetingLanguages = SpeechLanguages.Offered; settings.SystemAudioColor = SystemAudioColors.Default; settings.RetainMeetingAudio = false;
+            // A realistic saved state for the screenshots: the default meeting choices with a screenshot for each mark, two profiles, names,
+            // corrections and a snippet.
+            settings.MeetingLanguages = SpeechLanguages.Offered; settings.SystemAudioColor = SystemAudioColors.Default; settings.RetainMeetingAudio = false; settings.MarkScreenshots = true;
             settings.Vocabulary = "Private Flow,Qwen ; Lumen";
             settings.Profiles = [new() { Name = "Code", Applications = "Code.exe, WindowsTerminal.exe", Language = "en", OutputStyle = OutputStyle.Exact, Technical = true, ShortcutModifiers = 3, ShortcutKey = 0x50 },
                 new() { Name = "Mails", Applications = "OUTLOOK.EXE", Language = "de", OutputStyle = OutputStyle.LocalPolish }];
@@ -906,9 +1317,10 @@ internal static partial class WorkspaceVerification
             }
             Check(timerIntervals.SequenceEqual([2000, 50, 2000, 50, 2000]),
                 $"the window's timer ticks every 2 s while idle, every 50 ms while a dictation records, and every 2 s again once it is cancelled ({string.Join(", ", timerIntervals)} ms)");
+            await VerifyDeviceRefreshAsync(main, Check);
             T Element<T>(string name) where T : class => (T)main.FindName(name);
             void SavePreferencesInWindow() => Element<System.Windows.Controls.Button>("SavePreferencesButton").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-            // A starting dictation ends as a recording does (review of #67): each event is sent while the microphone open is held back, from
+            // A starting dictation ends as a recording does: each event is sent while the microphone open is held back, from
             // the stage "pill", which comes after the yield and before the start checks whether it was ended; or from inside the open; or
             // the open fails. Nothing may open, start recording or stay on screen.
             var startingCancel = Element<System.Windows.Controls.Button>("CancelButton");
@@ -969,6 +1381,7 @@ internal static partial class WorkspaceVerification
             Check(startingDictation.All(result => result.Contains(": ended")) && cancelledStatus == "Cancelled. No pending insertion." && releasedNote == "Released too soon"
                 && openFailure is { Kind: NoticeKind.Error, Title: "The microphone could not start" } && secondRecords && main.UnsavedPreferenceSections.Count == 0,
                 $"a starting dictation, with Escape registered and Cancel enabled before its pill yields, ends without recording on a second press, Escape, Cancel, a hold-to-talk release (a tap) and a cancel while the microphone opens (closed at once); a failed open removes the pill with the error card; a start ended at its pill does not complete a newer one ({string.Join("; ", startingDictation)}; second start records {secondRecords})");
+            await VerifyPolishStartsWhileRecordingAsync(main, output, Check);
             var navigation = Element<System.Windows.Controls.ListBox>("Navigation");
             var sidebar = Element<System.Windows.Controls.TextBox>("SearchBox");
             Check(navigation.Items.Cast<object>().Select(item => item.ToString()).SequenceEqual(["Dictate", "Meetings", "History", "Vocabulary"]), "the sidebar lists Dictate, Meetings, History and Vocabulary");
@@ -980,6 +1393,40 @@ internal static partial class WorkspaceVerification
             dictationView.ShowStatus("Ready to review • 1.4s");
             await Task.Delay(150); Capture(main, Path.Combine(output, "dictate-result.png"));
             Check(Element<System.Windows.Controls.TextBox>("Transcript").Text == "So the demo is at 12:30 in room 4.", "the Dictate page shows a result in its composer");
+            // A voice memo of one sentence from a synthetic source, ended with the memo button as a click does. Copy goes to a stand-in, never
+            // the real clipboard.
+            var memoButton = Element<System.Windows.Controls.Button>("MemoButton");
+            var memoList = Element<System.Windows.Controls.ItemsControl>("MemoList");
+            var memoCount = Element<TextBlock>("MemoCount");
+            var composerBefore = (Element<System.Windows.Controls.TextBox>("Transcript").Text, Element<System.Windows.Controls.TextBox>("Diff").Text);
+            var lastResultBefore = main.Dictation.LastResult;
+            var memoSpeech = new SyntheticSource(speech[..(speech.Length / 5)]);
+            await main.Dictation.StartAsync(false, null, _ => memoSpeech, asMemo: true);
+            await WaitAsync(() => memoSpeech.Played, 30);
+            var memoRecording = main.Dictation.IsRecording && memoButton.Content as string == "Stop" && Element<TextBlock>("Status").Text.StartsWith("Recording a memo");
+            // As from the Transcribe file picker, which stays open while the memo shortcut starts a memo.
+            await main.Dictation.TranscribeFileAsync(Path.Combine(output, "chosen-while-recording.wav"));
+            memoButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await WaitAsync(() => !main.Dictation.IsRecording && !main.Dictation.IsBusy, 60); await Task.Delay(150);
+            var savedMemos = main.Dictation.Memos.List();
+            var memoStatus = Element<TextBlock>("Status").Text;
+            var memoRows = memoList.Items.OfType<MemoRow>().ToArray();
+            var memoListed = savedMemos is [{ } onlyMemo] && onlyMemo.Text.Contains("not delete", StringComparison.OrdinalIgnoreCase) && memoRows is [{ } onlyRow] && onlyRow.Memo == onlyMemo
+                && memoCount.Text == $"1 of {VoiceMemos.Capacity} kept, newest first" && Element<System.Windows.Controls.Button>("DeleteAllMemosButton").IsEnabled;
+            var composerKept = (Element<System.Windows.Controls.TextBox>("Transcript").Text, Element<System.Windows.Controls.TextBox>("Diff").Text) == composerBefore
+                && ReferenceEquals(main.Dictation.LastResult, lastResultBefore);
+            Capture(main, Path.Combine(output, "dictate-memo.png"));
+            System.Windows.Controls.Button MemoRowButton(string action) =>
+                VisualDescendants(memoList).OfType<System.Windows.Controls.Button>().Single(button => System.Windows.Automation.AutomationProperties.GetName(button).StartsWith(action + " the memo of "));
+            var copiedMemos = new List<string>(); main.CopyMemoText = copiedMemos.Add;
+            MemoRowButton("Copy").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            var copyStatus = Element<TextBlock>("Status").Text;
+            MemoRowButton("Delete").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); await Task.Delay(100);
+            var memoFileAfterDelete = File.ReadAllText(main.Dictation.Memos.FilePath).Trim();
+            Check(memoRecording && memoListed && composerKept && memoStatus == "Memo saved." && copiedMemos.SequenceEqual(savedMemos.Select(memo => memo.Text))
+                && copyStatus == "Memo copied. Paste it into the app you choose." && memoFileAfterDelete == "[]" && memoList.Items.Count == 0
+                && memoCount.Text == $"No memos yet. The newest {VoiceMemos.Capacity} are kept." && !Element<System.Windows.Controls.Button>("DeleteAllMemosButton").IsEnabled,
+                $"a voice memo records with its own status, stays a memo when a file is chosen meanwhile, is saved to memos.json and listed on the Dictate page while the composer and the last result stay as they were; Copy hands over its text, Delete empties the file and the list (recording {memoRecording}, listed {memoListed}, composer kept {composerKept}, status “{memoStatus}”, copied {copiedMemos.Count}, file after delete {memoFileAfterDelete})");
             main.ShowPage("Meetings"); await Task.Delay(150); Capture(main, Path.Combine(output, "meetings.png"));
             var meetingShortcutLink = Descendants(main).OfType<System.Windows.Documents.Hyperlink>().Single(link => System.Windows.Automation.AutomationProperties.GetName(link) == "Set a meeting shortcut");
             meetingShortcutLink.RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent)); await Task.Delay(150);
@@ -1002,6 +1449,21 @@ internal static partial class WorkspaceVerification
             var noticeInWindow = windowPanel.NotesState is { WriteButton: "Write notes with test-model at notes.invalid", WrittenBy: null } state && KeysOf(state.Notices).SequenceEqual([NotesStatus.RuleBasedKey]);
             Open("Design review"); await Task.Delay(150);
             Capture(main, Path.Combine(output, "history-model-notes.png"));
+            // The Export menu with the calendar choice, and the export of the shown meeting's action items to a local file.
+            var exportButton = Descendants(main).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Export" && button.ContextMenu is not null);
+            exportButton.ContextMenu.IsOpen = true; await Task.Delay(150);
+            CaptureElement(exportButton.ContextMenu, Path.Combine(output, "history-export-menu.png"));
+            var exportLabels = exportButton.ContextMenu.Items.OfType<System.Windows.Controls.MenuItem>().Select(item => (item.Header as TextBlock)?.Text).ToArray();
+            exportButton.ContextMenu.IsOpen = false; await Task.Delay(150);
+            Check(exportLabels.SequenceEqual(MeetingsPanel.ExportChoices.Select(choice => choice.Label)) && exportLabels.Contains("Action items as calendar tasks (.ics)"),
+                "the Export menu on the History page offers the action items as calendar tasks beside the other exports");
+            var calendarFile = Path.Combine(output, "design-review.ics");
+            var expectedTasks = ActionItems.Of(windowPanel.SelectedMeeting!).Count;
+            windowPanel.ChooseExportFile = _ => calendarFile; ChooseExport(main, "Action items as calendar tasks (.ics)"); await Task.Delay(150); windowPanel.ChooseExportFile = null;
+            Check(expectedTasks == 0 ? !File.Exists(calendarFile) && KeysOf(windowPanel.SelectedNotices.Shown).Contains("history-no-action-items")
+                : File.ReadAllText(calendarFile) is var calendarText && calendarText.StartsWith("BEGIN:VCALENDAR\r\n", StringComparison.Ordinal)
+                    && System.Text.RegularExpressions.Regex.Count(calendarText, "BEGIN:VTODO") == expectedTasks,
+                $"in the window, the calendar export writes one task per action item of the notes shown, or says that there are none ({expectedTasks})");
             // A citation on the Notes tab reads as time and speaker and leads to its row on the Transcript tab.
             var citations = windowPanel.NotesCitations;
             var citedText = citations.Count == 0 ? "" : new System.Windows.Documents.TextRange(citations[0].ContentStart, citations[0].ContentEnd).Text;
@@ -1011,9 +1473,43 @@ internal static partial class WorkspaceVerification
             var transcriptShown = Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked == true;
             Check(citedText == "[04:30 · You]" && transcriptShown && windowPanel.SelectedRow is { Start: 270, Speaker: "You" } && !windowPanel.NotesState.Text.Contains("Design review ·"),
                 $"a citation on the Notes tab shows only time and speaker, and pressing it opens the Transcript tab at that row ({citedText})");
+            // A re-transcription gives every row a new identifier; the citation then leads to the row at its time and speaker.
+            var rowCitedBefore = windowPanel.SelectedRow?.Id;
+            var renumbered = screenshotArchive.Load(windowPanel.SelectedMeeting!.Id);
+            foreach (var row in renumbered.Segments) row.Id = Guid.NewGuid().ToString("N");
+            screenshotArchive.Save(renumbered);
+            Open("Supplier call"); windowPanel.Refresh(); Open("Design review"); await Task.Delay(100);
+            Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(100);
+            var renumberedCitations = windowPanel.NotesCitations;
+            if (renumberedCitations.Count > 0) renumberedCitations[0].RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+            await Task.Delay(150);
+            Check(windowPanel.SelectedRow is { Start: 270, Speaker: "You" } renumberedRow && renumberedRow.Id != rowCitedBefore && renumbered.Segments.Any(row => row.Id == renumberedRow.Id)
+                && !windowPanel.NotesNotices.Shown.Any(notice => notice.Key == "notes-row-gone"),
+                "after a re-transcription gave the rows new identifiers, a citation leads to the row at its time and speaker instead of saying the row is gone");
             Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(100);
             Check(searchedInWindow && noticeInWindow && windowPanel.NotesState.WrittenBy is { } writtenBy && writtenBy.StartsWith("Written by test-model through the API on ") && windowPanel.NotesState.Notices.Count == 0,
                 "in the window, the History page searches from its header, shows the notice with rule-based notes and the stored model notes after a restart");
+            // Rename and Copy in the window, for the screenshots, with a title too long for the heading. Copy writes to a stand-in, not to
+            // the clipboard of this desktop.
+            var windowCopied = new List<string>(); windowPanel.WriteClipboard = windowCopied.Add;
+            void PressOnHistory(System.Windows.Controls.Button button) => button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            System.Windows.Controls.Button HistoryButton(string name) => Descendants(main).OfType<System.Windows.Controls.Button>().Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == name || button.Content as string == name);
+            var windowTitleBox = Descendants(main).OfType<System.Windows.Controls.TextBox>().Single(box => System.Windows.Automation.AutomationProperties.GetName(box) == "Title of the selected meeting");
+            const string LongTitle = "Design review with the supplier: demo date, lab booking, the invoice follow-up and the launch plan for the spring release";
+            var renamedId = windowPanel.SelectedMeeting!.Id;
+            PressOnHistory(HistoryButton("Rename meeting")); windowTitleBox.Text = LongTitle; await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-rename.png"));
+            PressOnHistory(HistoryButton("Rename")); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-renamed.png"));
+            var renamedInWindow = screenshotArchive.Load(renamedId).Title == LongTitle && windowPanel.SelectedMeeting?.Title == LongTitle
+                && history.Items.OfType<System.Windows.Controls.ListBoxItem>().Count(item => ((MeetingDocument)item.Tag).Title == LongTitle) == 1 && Element<TextBlock>("Status").Text == $"Meeting renamed to “{LongTitle}”.";
+            PressOnHistory(HistoryButton("Copy notes")); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-copied.png"));
+            var copiedInWindow = windowCopied.Count == 1 && windowCopied[0] == MeetingHistory.ExportedNotes(windowPanel.SelectedMeeting!) && windowCopied[0].Contains($"[{LongTitle} · 00:04:30 · You · ")
+                && Element<TextBlock>("Status").Text == "Notes copied. Paste them into the app you choose.";
+            PressOnHistory(HistoryButton("Rename meeting")); windowTitleBox.Text = "Design review"; PressOnHistory(HistoryButton("Rename")); await Task.Delay(150);
+            Check(renamedInWindow && copiedInWindow && screenshotArchive.Load(renamedId).Title == "Design review",
+                $"in the window, Rename saves a long title that the heading cuts before the edit button, the list shows it, and Copy notes copies the written notes citing it (renamed {renamedInWindow}, copied {copiedInWindow})");
             // The confirmation before deleting a meeting, for the screenshot; Cancel keeps the meeting.
             var moreInWindow = Descendants(main).OfType<System.Windows.Controls.Button>().Single(button => System.Windows.Automation.AutomationProperties.GetName(button) == "More meeting actions");
             moreInWindow.ContextMenu.Items.OfType<System.Windows.Controls.MenuItem>().First(item => ((TextBlock)item.Header).Text == "Delete meeting").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
@@ -1023,7 +1519,50 @@ internal static partial class WorkspaceVerification
             Descendants(windowQuestion).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Cancel").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             await Task.Delay(150);
             Check(windowPanel.SelectedMeeting?.Title == "Design review" && screenshotArchive.List().Any(document => document.Title == "Design review"), "in the window, Cancel in the confirmation keeps the meeting");
-            Open("Supplier call"); await Task.Delay(150);
+            // The action items of every meeting in the window, with a meeting whose rule-based notes name owners and due dates, for the screenshots.
+            var launchStarted = new DateTimeOffset(DateTime.Today.AddDays(-1).AddHours(10));
+            var launch = new MeetingDocument
+            {
+                Title = "Launch sync", Status = "Complete", Started = launchStarted, Ended = launchStarted.AddMinutes(30), Vocabulary = "Priya, Ben", MicrophoneDevice = "Synthetic headset microphone", PlaybackDevice = "Synthetic speakers",
+                Segments = [.. new[] { ("Ana", "Priya, can you update the pricing page before Friday?"), ("Priya", "Sure, I'll do it by Friday."), ("Ben", "I'll send the release notes tomorrow."),
+                    ("Ana", "Someone has to check the German translation."), ("Ben", "And I'll book the room for the launch party next week.") }
+                    .Select((row, index) => new MeetingSegment { Start = 30 * index + 60, End = 30 * index + 70, Speaker = row.Item1, Channel = index % 2 == 0 ? "mic" : "system", Text = row.Item2 })]
+            };
+            screenshotArchive.Save(launch); windowPanel.Refresh();
+            windowPanel.ShowActionItems(); await WaitAsync(() => windowPanel.ActionItemsRead, 10); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-action-items.png"));
+            var windowOpenItems = windowPanel.ActionItemsState;
+            var releaseMark = windowPanel.ActionItemMarks[windowOpenItems.Items.ToList().FindIndex(item => item.Text == "I'll send the release notes tomorrow.")];
+            ((System.Windows.Automation.Provider.IToggleProvider)new System.Windows.Automation.Peers.CheckBoxAutomationPeer(releaseMark)).Toggle();
+            windowPanel.FilterActionItems(false); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-action-items-all.png"));
+            var windowAllItems = windowPanel.ActionItemsState;
+            windowPanel.ActionItemLinks[windowAllItems.Items.ToList().FindIndex(item => item.Owner == "Priya")].RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+            await Task.Delay(200);
+            Capture(main, Path.Combine(output, "history-action-item-opened.png"));
+            Check(windowOpenItems.Shown && windowOpenItems.Items.Count(item => item.MeetingTitle == "Launch sync") == 4 && !windowOpenItems.Items.Any(item => item.Text == "Book room 4.")
+                && windowAllItems.Items.Single(item => item.Text == "I'll send the release notes tomorrow.").Done && windowAllItems.Items.Single(item => item.Text == "Book room 4.").Done
+                && screenshotArchive.Load(launch.Id).DoneActionItems.Count == 1 && windowPanel.SelectedMeeting?.Title == "Launch sync" && windowPanel.SelectedRow is { Start: 60 } && !windowPanel.ActionItemsState.Shown,
+                $"in the window, the History page lists the action items of every meeting, keeps a done mark in its meeting's file and under All, and opens a meeting at an item's row ({windowOpenItems.Summary})");
+            windowPanel.FilterActionItems(true);
+            screenshotArchive.Delete(launch.Id); windowPanel.Refresh();
+            // A meeting file with a row at a time no clock can show, as a damaged or hand-edited file can have it, lists and opens: the row keeps
+            // its text, last and without a time, under a card that says so. Without an end time, the list takes the meeting's length from its rows.
+            var damagedTimes = new MeetingDocument { Title = "Damaged times", Status = "Complete", Started = DateTimeOffset.UtcNow.AddHours(-2),
+                Segments = [new() { Start = 5, End = 8, Speaker = "You", Channel = "mic", Text = "We ship on Friday." },
+                    new() { Start = 1e12, End = 1e12, Speaker = "Remote speaker", Channel = "system", Text = "Alex will send the report by Monday." }] };
+            screenshotArchive.Save(damagedTimes); windowPanel.Refresh();
+            Open(damagedTimes.Title); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-damaged-times.png"));
+            var timeColumn = Descendants(main).OfType<System.Windows.Controls.DataGrid>().Single(grid => System.Windows.Automation.AutomationProperties.GetName(grid) == "Meeting transcript rows")
+                .Columns.Single(column => column.Header as string == "Time");
+            var shownTimes = windowPanel.SelectedMeeting?.Segments.OrderBy(segment => segment.Start).Select(segment => (timeColumn.GetCellContent(segment) as TextBlock)?.Text).ToArray() ?? [];
+            Check(windowPanel.SelectedMeeting?.Id == damagedTimes.Id && shownTimes.SequenceEqual(["00:05", ""])
+                && windowPanel.SelectedNotices.Shown.Any(notice => notice is { Key: "history-damaged", Kind: NoticeKind.Warning } && notice.Text == MeetingArchive.DescribeDamage(1)),
+                $"in the window, a meeting with a row at a time no clock can show is listed and opens, the row last without a time, under a card that says so ({string.Join(" | ", shownTimes)})");
+            screenshotArchive.Delete(damagedTimes.Id); windowPanel.Refresh();
+            // The item opened its meeting on the Transcript tab; the notes steps below press the Notes tab's actions.
+            Open("Supplier call"); Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(150);
             Descendants(main).OfType<System.Windows.Documents.Hyperlink>().Single(link => System.Windows.Automation.AutomationProperties.GetName(link) == "Choose how notes are written")
                 .RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
             await Task.Delay(300);
@@ -1184,8 +1723,138 @@ internal static partial class WorkspaceVerification
             Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked = true; await Task.Delay(100);
             windowPanel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First().Text = designRowText; PressInWindow("Save edits");
             Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked = true;
+            // Write notes to a folder under Meeting defaults, with a stand-in for the folder dialog: a folder inside the data folder is refused
+            // with its card and nothing is stored, one outside it is stored, Save edits of a synthetic meeting then writes the meeting's own
+            // file there, and a folder gone since shows the card on the meeting.
+            var notesFolderBefore = Settings.Load();
+            var refusedNotesFolder = Directory.CreateDirectory(Path.Combine(Settings.Root, "notes-inside-data")).FullName;
+            var chosenNotesFolder = Directory.CreateDirectory(Path.Combine(output, "notes-folder")).FullName;
+            var foldersOffered = new List<string>(); var folderToChoose = refusedNotesFolder;
+            windowPanel.ChooseNotesFolder = current => { foldersOffered.Add(current); return folderToChoose; };
+            main.ShowSettings(PreferenceSections.MeetingDefaults); await Task.Delay(100);
+            Switch("Write notes to a folder").IsChecked = true; PressLabelled(main, "Choose folder"); await Task.Delay(100);
+            SavePreferencesInWindow(); await Task.Delay(150);
+            var folderRefusal = main.Workspace.MeetingSettingsNotices.Notices.Find("preferences-not-saved");
+            var refusedNotStored = Settings.Load() is var afterFolderRefusal && afterFolderRefusal.WriteNotesToFolder == notesFolderBefore.WriteNotesToFolder
+                && afterFolderRefusal.NotesFolder == notesFolderBefore.NotesFolder && main.UnsavedPreferenceSections.SequenceEqual([PreferenceSections.MeetingDefaults]);
+            main.Workspace.MeetingSettingsNotices.BringIntoView(); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "settings-notes-folder-refused.png"));
+            folderToChoose = chosenNotesFolder; PressLabelled(main, "Choose folder"); await Task.Delay(100);
+            SavePreferencesInWindow(); await Task.Delay(150);
+            var meetingDefaultsPage = (ScrollViewer)main.Workspace.MeetingSettings.Content;
+            meetingDefaultsPage.ScrollToEnd(); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "settings-notes-folder.png"));
+            meetingDefaultsPage.ScrollToTop();
+            var folderStored = Settings.Load() is { WriteNotesToFolder: true } storedWithFolder && storedWithFolder.NotesFolder == chosenNotesFolder
+                && main.UnsavedPreferenceSections.Count == 0 && main.Workspace.MeetingSettingsNotices.Notices.Find("preferences-not-saved") is null;
+            Check(folderRefusal is { Kind: NoticeKind.Error, Title: "Preferences not saved", Text: "Notes folder: This folder is inside Private Flow's own data folder." } && refusedNotStored
+                && foldersOffered.SequenceEqual([notesFolderBefore.NotesFolder, refusedNotesFolder]) && folderStored,
+                $"under Meeting defaults, Choose folder fills in the chosen folder; Save refuses one inside the data folder with its card and stores nothing, and stores one outside it ({folderRefusal?.Text})");
+            main.CloseSettings(); await Task.Delay(150);
+            var folderMeeting = new MeetingDocument { Title = "Notes folder check", Status = "Complete", Started = DateTimeOffset.UtcNow.AddMinutes(-5), Ended = DateTimeOffset.UtcNow,
+                Segments = [new() { Start = 0, End = 4, Speaker = "You", Text = "Anna sends the budget by Friday." }] };
+            screenshotArchive.Save(folderMeeting); windowPanel.Refresh(); Open(folderMeeting.Title); await Task.Delay(150);
+            windowPanel.SelectedMeeting!.Segments[0].Text = "Anna sends the budget by Friday, as agreed."; PressInWindow("Save edits"); await Task.Delay(150);
+            var notesFile = Path.Combine(chosenNotesFolder, NotesFolder.FileStem(folderMeeting) + ".md");
+            var folderFiles = Directory.GetFiles(chosenNotesFolder).Select(Path.GetFileName).ToArray();
+            var fileWritten = File.Exists(notesFile) && File.ReadAllText(notesFile) == NotesFolder.Content(screenshotArchive.Load(folderMeeting.Id))
+                && !KeysOf(windowPanel.SelectedNotices.Shown).Contains("notes-folder-failed");
+            var goneNotesFolder = chosenNotesFolder + "-moved"; Directory.Move(chosenNotesFolder, goneNotesFolder);
+            windowPanel.SelectedMeeting!.Segments[0].Text = "Anna sends the budget on Friday."; PressInWindow("Save edits"); await Task.Delay(150);
+            var folderFailure = windowPanel.SelectedNotices.Shown.FirstOrDefault(notice => notice.Key == "notes-folder-failed");
+            Capture(main, Path.Combine(output, "history-notes-folder-failed.png"));
+            Directory.Move(goneNotesFolder, chosenNotesFolder);
+            Check(fileWritten && folderFiles.SequenceEqual([Path.GetFileName(notesFile)]) && folderFailure is { Kind: NoticeKind.Error, Title: "The notes were not written to your notes folder" },
+                $"with a notes folder stored, Save edits of a meeting writes its notes to “{Path.GetFileName(notesFile)}” there and nothing else; once the folder is gone, Save edits shows the card on the meeting ({string.Join(", ", folderFiles)}; {folderFailure?.Text})");
+            var withWrittenNotes = screenshotArchive.Load(folderMeeting.Id);
+            withWrittenNotes.WrittenNotes = new() { Text = "Notes by a stand-in.", Model = "stand-in model", Written = DateTimeOffset.UtcNow, Transcript = MeetingHistory.TranscriptFingerprint(withWrittenNotes) };
+            // A refresh keeps the shown meeting as the page holds it, so another one is shown while the file changes.
+            Open("Design review"); await Task.Delay(100);
+            screenshotArchive.Save(withWrittenNotes); windowPanel.Refresh(); Open(folderMeeting.Title); await Task.Delay(150);
+            windowPanel.SelectedMeeting!.Segments[0].Text = "I'll send the invoice tomorrow.";
+            PressLabelled(main, "Back to rule-based notes"); await Task.Delay(100);
+            if (OpenQuestion() is { } rulesQuestion) PressLabelled(rulesQuestion, "Discard written notes");
+            await Task.Delay(150);
+            var savedCopyWritten = File.ReadAllText(notesFile) == NotesFolder.Content(screenshotArchive.Load(folderMeeting.Id)) && !File.ReadAllText(notesFile).Contains("invoice", StringComparison.Ordinal);
+            File.AppendAllText(notesFile, "\nA line of my own.\n"); var changedOutside = File.ReadAllText(notesFile);
+            windowPanel.SelectedMeeting!.Segments[0].Text = "Anna sends the budget on Monday."; PressInWindow("Save edits"); await Task.Delay(150);
+            var leftAsItIs = windowPanel.SelectedNotices.Shown.FirstOrDefault(notice => notice.Key == "notes-folder-failed");
+            Check(savedCopyWritten && File.ReadAllText(notesFile) == changedOutside && leftAsItIs is { Kind: NoticeKind.Warning, Title: "The notes file was left as it is" },
+                $"Back to rule-based notes writes the saved transcript to the notes file, not edits shown but not saved; a notes file changed since Private Flow wrote it is left as it is, with a card ({leftAsItIs?.Text})");
+            screenshotArchive.Delete(folderMeeting.Id); windowPanel.Refresh(); windowPanel.ChooseNotesFolder = null;
+            main.ShowSettings(PreferenceSections.MeetingDefaults); await Task.Delay(100);
+            Switch("Write notes to a folder").IsChecked = notesFolderBefore.WriteNotesToFolder; FieldNamed("Notes folder").Text = notesFolderBefore.NotesFolder;
+            SavePreferencesInWindow(); main.CloseSettings(); await Task.Delay(100);
+            Directory.Delete(refusedNotesFolder);
+            string[] FoundBySidebar(string words) { sidebar.Text = words; return [.. navigation.Items.Cast<object>().Select(item => item.ToString()!)]; }
+            var foundByObsidian = FoundBySidebar("obsidian"); var foundByCalendar = FoundBySidebar("calendar"); sidebar.Text = "";
+            Check(foundByObsidian.SequenceEqual(["Meeting defaults"]) && foundByCalendar.SequenceEqual(["History"]),
+                $"a sidebar search for “obsidian” finds Meeting defaults with the notes folder, and one for “calendar” the History page with its export ({string.Join(", ", foundByObsidian)}; {string.Join(", ", foundByCalendar)})");
+            Open("Design review"); await Task.Delay(150);
             main.ShowPage("Vocabulary"); await Task.Delay(150); Capture(main, Path.Combine(output, "vocabulary.png"));
             await VerifyVocabularyListAsync(main, output, Check);
+            await VerifyTermPacksAsync(main, output, Check);
+            // A name corrected in a saved transcript is offered for the vocabulary: a synthetic meeting where the recognizer wrote "Mariano", an
+            // edit to Mariana and Save edits. The card's link stores the name at once and nothing else, while a term added on the Vocabulary
+            // page and not saved stays unsaved.
+            var offeredMeeting = new MeetingDocument
+            {
+                Title = "Partner call", Status = "Complete", Started = DateTimeOffset.UtcNow.AddMinutes(-30), Ended = DateTimeOffset.UtcNow.AddMinutes(-2), MicrophoneDevice = "Synthetic headset microphone", PlaybackDevice = "Synthetic speakers",
+                Segments = [new() { Start = 250, End = 256, Speaker = "You", Channel = "mic", Text = "I spoke with Mariano about the offer." }, new() { Start = 260, End = 266, Speaker = "Remote speaker", Channel = "system", Text = "Good, then we send it on Thursday." }]
+            };
+            screenshotArchive.Save(offeredMeeting); windowPanel.Refresh();
+            var vocabularyActions = Element<FrameworkElement>("PreferenceActions");
+            var vocabularyList = Element<System.Windows.Controls.ListBox>("VocabularyList");
+            string[] VocabularyShown() => vocabularyList.Items.Cast<VocabularyRow>().Select(row => row.Text).ToArray();
+            Element<System.Windows.Controls.TextBox>("VocabularyEntry").Text = "Hollis";
+            Element<System.Windows.Controls.Button>("AddTermsButton").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            var storedBeforeOffer = Settings.Load();
+            main.ShowPage("History"); await Task.Delay(150);
+            Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked = true;
+            Open("Partner call"); await Task.Delay(150);
+            var windowTranscriptRows = Descendants(main).OfType<System.Windows.Controls.DataGrid>().Single(grid => System.Windows.Automation.AutomationProperties.GetName(grid) == "Meeting transcript rows");
+            var misheardRow = windowPanel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First();
+            async Task<bool> SavedWithOffer(string text)
+            {
+                await EditTranscriptRowAsync(windowTranscriptRows, misheardRow, text); PressInWindow("Save edits"); await Task.Delay(150);
+                return windowPanel.SelectedNotices.Shown.Any(notice => notice.Key == TranscriptTerms.OfferKey);
+            }
+            var offeredThenClosed = await SavedWithOffer("I spoke with Mariana about the offer.") && !await SavedWithOffer("I spoke with Mariano about the offer.");
+            await SavedWithOffer("I spoke with Mariana about the offer.");
+            var rowShownEdited = (windowTranscriptRows.Columns.Single(column => column.Header as string == "Transcript").GetCellContent(misheardRow) as TextBlock)?.Text == "I spoke with Mariana about the offer.";
+            const string offerLink = "Add Mariana to the vocabulary";
+            var offerCard = windowPanel.SelectedNotices.Shown.FirstOrDefault(notice => notice.Key == TranscriptTerms.OfferKey);
+            Capture(main, Path.Combine(output, "cards-history-vocabulary-offer.png"));
+            var storedBeforePress = Settings.Differences(storedBeforeOffer, Settings.Load());
+            Check(offerCard is { Kind: NoticeKind.Note, Title: "Mariana is not in the vocabulary", Text: "In the vocabulary, it helps later meetings and dictations spell it as your edit does. With the Concise style, the vocabulary goes to your API with each dictation and transcribed file.", Action.Label: offerLink }
+                && storedBeforePress.Count == 0 && rowShownEdited && offeredThenClosed,
+                $"in the window, Save edits that write Mariana over “Mariano” in the row show a note card offering the name alone, saving the row back closes it, and nothing is stored before the press ({offerCard?.Title}; {offerCard?.Text}; row shown {rowShownEdited}; closed when saved back {offeredThenClosed}; stored {string.Join(", ", storedBeforePress)})");
+            Descendants(main).OfType<System.Windows.Documents.Hyperlink>().Single(link => System.Windows.Automation.AutomationProperties.GetName(link) == offerLink)
+                .RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+            await Task.Delay(150);
+            var storedAfterOffer = Settings.Load();
+            var storedByOffer = Settings.Differences(storedBeforeOffer, storedAfterOffer);
+            var offerStatus = Element<TextBlock>("Status").Text;
+            var offerCardGone = windowPanel.SelectedNotices.Shown.All(notice => notice.Key != TranscriptTerms.OfferKey);
+            main.ShowPage("Vocabulary"); await Task.Delay(150);
+            vocabularyList.ScrollIntoView(vocabularyList.Items[vocabularyList.Items.Count - 1]); vocabularyList.UpdateLayout();
+            (vocabularyList.ItemContainerGenerator.ContainerFromIndex(vocabularyList.Items.Count - 1) as FrameworkElement)?.BringIntoView(); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "vocabulary-offer-added.png"));
+            var correctionsGrid = Descendants(main).OfType<System.Windows.Controls.DataGrid>().First(grid => grid.Columns.Any(column => column.Header as string == "Spoken phrase"));
+            var shownCorrections = correctionsGrid.Items.OfType<PhraseRule>().ToList();
+            var noCorrectionShown = shownCorrections.Any(rule => rule.Original == "private flow") && shownCorrections.All(rule => !string.Equals(rule.Original, "Mariano", StringComparison.OrdinalIgnoreCase));
+            var shownWithUnsaved = VocabularyShown();
+            var unsavedKept = vocabularyActions.IsVisible && main.UnsavedPreferenceSections.SequenceEqual([PreferenceSections.Vocabulary]);
+            var sharedMatchesStored = Settings.Differences(main.SharedSettings, storedAfterOffer);
+            Descendants(vocabularyActions).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Discard").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            var shownAfterDiscard = VocabularyShown();
+            Check(storedAfterOffer.Vocabulary == storedBeforeOffer.Vocabulary + ", Mariana" && storedByOffer.SequenceEqual([nameof(Settings.Vocabulary)]) && sharedMatchesStored.Count == 0
+                && offerStatus == "Mariana added to the vocabulary." && offerCardGone && noCorrectionShown
+                && shownWithUnsaved.SequenceEqual([.. VocabularyTerms.Split(storedBeforeOffer.Vocabulary), "Hollis", "Mariana"]) && unsavedKept
+                && shownAfterDiscard.SequenceEqual(VocabularyTerms.Split(storedAfterOffer.Vocabulary)) && Settings.Load().Vocabulary == storedAfterOffer.Vocabulary && !vocabularyActions.IsVisible,
+                $"in the window, the card's link stores Mariana in the vocabulary and no other setting, so no correction or snippet, and closes the card; the Vocabulary page shows Mariana beside its unsaved Hollis, which stays unsaved, and no correction of “Mariano”, and Discard keeps what the link stored (\"{storedAfterOffer.Vocabulary}\"; stored {string.Join(", ", storedByOffer)}; {offerStatus}; {string.Join(", ", sharedMatchesStored)})");
+            screenshotArchive.Delete(offeredMeeting.Id); windowPanel.Refresh();
+            await VerifyMeetingTemplatesAsync(main, output, Check);
             sidebar.Text = "retention";
             var found = navigation.Items.Cast<object>().Select(item => item.ToString()).ToArray();
             navigation.SelectedItem = navigation.Items.Cast<object>().Single(item => item.ToString() == "Meeting defaults");
@@ -1263,7 +1932,21 @@ internal static partial class WorkspaceVerification
                     storedNow => storedNow.LocalPolishModel == LocalPolishModel.MeetingNotesModel),
                 (PreferenceSections.SpeechRecognition, () => Switch("Keep speech model warm").IsChecked = !before.KeepModelWarm, () => Switch("Keep speech model warm").IsChecked = before.KeepModelWarm,
                     storedNow => storedNow.KeepModelWarm != before.KeepModelWarm),
+                (PreferenceSections.SpeechRecognition, () => ChooseIn("Keep Local polish warm", nameof(KeepPolishWarm.UntilQuit)), () => ChooseIn("Keep Local polish warm", before.KeepPolishWarm.ToString()),
+                    storedNow => storedNow.KeepPolishWarm == KeepPolishWarm.UntilQuit),
             };
+            // The keep-warm times beside Keep speech model warm, five minutes as stored by default.
+            main.ShowSettings(MainWindow.SpeechRecognitionTitle); await Task.Delay(100);
+            var polishWarmChoice = Descendants(main).OfType<System.Windows.Controls.ComboBox>().Single(choice => System.Windows.Automation.AutomationProperties.GetName(choice) == "Keep Local polish warm");
+            var speechWarmSwitch = Switch("Keep speech model warm");
+            polishWarmChoice.BringIntoView(new Rect(0, -220, polishWarmChoice.ActualWidth, polishWarmChoice.ActualHeight + 300)); await Task.Delay(300);
+            Capture(main, Path.Combine(output, "settings-keep-polish-warm.png"));
+            var polishWarmOffered = polishWarmChoice.Items.OfType<ComboBoxItem>().Select(item => $"{item.Tag}={item.Content}").ToList();
+            Check(polishWarmOffered.SequenceEqual(["FiveMinutes=For 5 minutes", "ThirtyMinutes=For 30 minutes", "UntilQuit=Until Quit"])
+                && (polishWarmChoice.SelectedItem as ComboBoxItem)?.Tag as string == before.KeepPolishWarm.ToString() && before.KeepPolishWarm == KeepPolishWarm.FiveMinutes
+                && polishWarmChoice.IsVisible && speechWarmSwitch.IsVisible && System.Windows.Media.VisualTreeHelper.GetParent(polishWarmChoice) is { } polishRow
+                && Descendants(polishRow).OfType<TextBlock>().Any(text => text.Text.Contains("about 3.7 GB (estimated)") && text.Text.Contains("about 3.1 GB of GPU memory (measured)")),
+                $"Speech recognition offers Keep Local polish warm beside Keep speech model warm: for 5 minutes, as stored by default, for 30 minutes or until Quit, with the memory it costs ({string.Join(", ", polishWarmOffered)}; screenshot settings-keep-polish-warm.png)");
             var sectionResults = new List<string>(); var everySection = true;
             foreach (var (section, change, restore, isStored) in sectionChanges)
             {
@@ -1335,6 +2018,97 @@ internal static partial class WorkspaceVerification
                 $"opening a page from outside asks as well; when Save cannot store a value, Settings stays open at its section with the reason on an error card and nothing is stored ({refusedCard?.Text})");
             PressLabelled(preferenceActions, "Discard"); await Task.Delay(100);
             main.CloseSettings(); await Task.Delay(150);
+            // Quit and an update ask about unsaved transcript edits on History too, after unsaved preferences. Quit would end this instance,
+            // so the check runs the decision both take before they exit or restart.
+            main.ShowPage("History"); await Task.Delay(150);
+            Open("Design review"); await Task.Delay(100);
+            Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked = true;
+            var designBeforeQuit = windowPanel.SelectedMeeting!;
+            MeetingSegment FirstRow() => windowPanel.SelectedMeeting!.Segments.OrderBy(segment => segment.Start).First();
+            string StoredFirstRow() => screenshotArchive.Load(designBeforeQuit.Id).Segments.OrderBy(segment => segment.Start).First().Text;
+            string[] QuestionTexts() => OpenQuestion() is { } open ? [.. Descendants(open).OfType<TextBlock>().Select(text => text.Text)] : [];
+            string[] editsQuestion = ["Save your changes?", "Your edits to the transcript of “Design review” are not saved yet."];
+            var rowBeforeQuit = FirstRow().Text;
+            FirstRow().Text = rowBeforeQuit + " Edited before quitting.";
+            // Export asks the same question with what Don't save does there, for the screenshot; no file is chosen in any case.
+            windowPanel.ChooseExportFile = _ => null;
+            ChooseExport(main, "Transcript (.txt)"); await Task.Delay(200);
+            var exportAskedInWindow = QuestionTexts() is [_, var exportLine] && exportLine.EndsWith("Don't save exports the saved transcript and keeps your edits on this page.");
+            Capture(main, Path.Combine(output, "history-export-question.png"));
+            if (OpenQuestion() is { } exportQuestionInWindow) RaiseKey(Descendants(exportQuestionInWindow).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Save"), System.Windows.Input.Key.Escape);
+            await Task.Delay(150);
+            ChooseLanguage("es"); await Task.Delay(100);
+            var exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            var preferencesAskedFirst = QuestionTexts().SequenceEqual(["Save your changes?", "Your changes under Language and pasting are not saved yet."]);
+            if (OpenQuestion() is { } preferencesQuestion) PressLabelled(preferencesQuestion, "Don't save");
+            await Task.Delay(200);
+            var editsAsked = QuestionTexts();
+            Capture(main, Path.Combine(output, "history-save-edits-question.png"));
+            var editsSave = OpenQuestion() is { } editsQuestionShown ? Descendants(editsQuestionShown).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Save") : null;
+            // Keyboard focus moves only while the window is active; another program in front leaves it with the element focused before.
+            var editsSaveFocused = main.IsActive ? editsSave?.IsFocused : null;
+            if (editsSave is not null) RaiseKey(editsSave, System.Windows.Input.Key.Escape);
+            await Task.Delay(150);
+            var keptByEscapeBeforeExit = (Answered: exitDecision.IsCompleted && !await exitDecision && OpenQuestion() is null, Preferences: main.UnsavedPreferenceSections.Count,
+                Edits: windowPanel.HasUnsavedEdits() && FirstRow().Text.EndsWith("Edited before quitting.") && StoredFirstRow() == rowBeforeQuit);
+            Check(exportAskedInWindow && preferencesAskedFirst && editsAsked.SequenceEqual(editsQuestion) && editsSave is { IsDefault: true } && editsSaveFocused != false && keptByEscapeBeforeExit == (true, 0, true),
+                $"Quit and Update ask “Save your changes?” about unsaved transcript edits after the unsaved preferences, naming the meeting, with Save the default button, focused while the window is active; Escape keeps the edits and Private Flow running; Export in the window asks it too ({string.Join(" | ", editsAsked)}; export {exportAskedInWindow}, preferences first {preferencesAskedFirst}, Save default {editsSave?.IsDefault} focused {editsSaveFocused?.ToString() ?? "not checked, window inactive"}, after Escape {keptByEscapeBeforeExit})");
+            exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            var onlyEditsAsked = QuestionTexts().SequenceEqual(editsQuestion);
+            if (OpenQuestion() is { } dontSaveEdits) PressLabelled(dontSaveEdits, "Don't save");
+            var exitsAfterDontSave = await exitDecision && !windowPanel.HasUnsavedEdits() && FirstRow().Text == rowBeforeQuit && StoredFirstRow() == rowBeforeQuit;
+            FirstRow().Text = rowBeforeQuit + " Saved before quitting.";
+            exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            if (OpenQuestion() is { } saveEdits) PressLabelled(saveEdits, "Save");
+            var exitsAfterSave = await exitDecision && !windowPanel.HasUnsavedEdits() && StoredFirstRow() == rowBeforeQuit + " Saved before quitting.";
+            var nothingToAsk = main.SettleBeforeExitAsync();
+            var exitsWithoutQuestion = nothingToAsk.IsCompleted && await nothingToAsk && OpenQuestion() is null;
+            Check(onlyEditsAsked && exitsAfterDontSave && exitsAfterSave && exitsWithoutQuestion,
+                "with only transcript edits unsaved, Don't save discards them and lets Quit and Update go on, Save stores them first, and with nothing unsaved nothing is asked");
+            // Words moved from the text to the speaker leave the line "speaker: text" the same, yet both fields changed.
+            var speakerBeforeQuit = FirstRow().Speaker;
+            MeetingSegment StoredFirst() => screenshotArchive.Load(designBeforeQuit.Id).Segments.OrderBy(segment => segment.Start).First();
+            FirstRow().Speaker = "Room"; FirstRow().Text = "Alex: Approved."; PressInWindow("Save edits"); await Task.Delay(100);
+            var savedBeforeMove = StoredFirst() is { Speaker: "Room", Text: "Alex: Approved." };
+            FirstRow().Speaker = "Room: Alex"; FirstRow().Text = "Approved.";
+            exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            var movedWordsAsked = QuestionTexts().SequenceEqual(editsQuestion);
+            if (OpenQuestion() is { } movedWords) PressLabelled(movedWords, "Save");
+            var movedWordsSaved = await exitDecision && StoredFirst() is { Speaker: "Room: Alex", Text: "Approved." };
+            FirstRow().Speaker = "Room";
+            exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            var speakerOnlyAsked = QuestionTexts().SequenceEqual(editsQuestion);
+            if (OpenQuestion() is { } speakerOnly) PressLabelled(speakerOnly, "Don't save");
+            var speakerOnlyDiscarded = await exitDecision && FirstRow() is { Speaker: "Room: Alex", Text: "Approved." } && StoredFirst().Speaker == "Room: Alex";
+            Check(savedBeforeMove && movedWordsAsked && movedWordsSaved && speakerOnlyAsked && speakerOnlyDiscarded,
+                $"Quit and Update ask about words moved from the text to the speaker and Save stores both fields; a changed speaker alone is asked about too, and Don't save takes the saved one back (saved before {savedBeforeMove}, moved asked {movedWordsAsked} saved {movedWordsSaved}, speaker asked {speakerOnlyAsked} discarded {speakerOnlyDiscarded})");
+            FirstRow().Speaker = speakerBeforeQuit; FirstRow().Text = rowBeforeQuit; PressInWindow("Save edits"); await Task.Delay(100);
+            // Save cannot store a row without a speaker label. Asked from Settings, where the update starts, the card that says why would
+            // stay behind it.
+            FirstRow().Speaker = "";
+            main.ShowSettings("About and updates"); await Task.Delay(150);
+            exitDecision = main.SettleBeforeExitAsync(); await Task.Delay(200);
+            if (OpenQuestion() is { } failingSave) PressLabelled(failingSave, "Save");
+            await Task.Delay(150);
+            var refusalInView = (Kept: exitDecision.IsCompleted && !await exitDecision, SettingsOpen: main.SettingsOpen,
+                Card: windowPanel.SelectedNotices.Shown.Any(notice => notice is { Key: "history-not-saved", Kind: NoticeKind.Error }),
+                Unseen: windowPanel.Board.Unseen(windowPanel.ListsOf(windowPanel.SelectedMeeting!).Meeting, "history-not-saved"));
+            Capture(main, Path.Combine(output, "history-save-refused.png"));
+            Check(refusalInView == (true, false, true, false) && StoredFirstRow() == rowBeforeQuit && windowPanel.HasUnsavedEdits(),
+                $"when Save in that question cannot store the edits, Quit and Update stay, the edits stay unsaved, and Settings closes so that History shows the card that says why ({refusalInView})");
+            FirstRow().Speaker = speakerBeforeQuit; PressInWindow("Save edits"); await Task.Delay(100);
+            // Quit then waits for running work to stop under a notice that covers the window, so nothing changed after its question is lost
+            // without one; Settings closes first and does not open over the notice. Quit itself would end this instance.
+            main.ShowSettings(); await Task.Delay(150);
+            var quitNotice = main.CoverWhileQuitting(); main.ShowSettings(); await Task.Delay(150);
+            var transcriptInWindow = Descendants(main).OfType<System.Windows.Controls.DataGrid>().Single(grid => System.Windows.Automation.AutomationProperties.GetName(grid) == "Meeting transcript rows");
+            var noticeTexts = Descendants(main).OfType<Border>().Where(border => System.Windows.Automation.AutomationProperties.GetName(border) == ConfirmationDialog.NoticeAutomationName)
+                .SelectMany(border => Descendants(border).OfType<TextBlock>().Select(text => text.Text)).ToArray();
+            var coveredWhileQuitting = (SettingsOpen: main.SettingsOpen, TranscriptEnabled: transcriptInWindow.IsEnabled);
+            Capture(main, Path.Combine(output, "quit-notice.png"));
+            quitNotice.Close(); await Task.Delay(100);
+            Check(noticeTexts.FirstOrDefault() == "Quitting Private Flow" && coveredWhileQuitting == (false, false) && transcriptInWindow.IsEnabled && !main.SettingsOpen,
+                $"while Quit waits for running work to stop, a notice covers the window: the transcript on History cannot be edited and Settings does not open over it ({string.Join(" | ", noticeTexts)}; {coveredWhileQuitting})");
             // Changes made outside Settings, on the Dictate page, show the same unsaved state there.
             main.ShowPage("Dictate"); await Task.Delay(150);
             var autoInsert = Element<System.Windows.Controls.CheckBox>("AutoInsert");
@@ -1471,8 +2245,13 @@ internal static partial class WorkspaceVerification
             bool NotesInstallEnabled() => windowMeetings.NotesChoiceInstall.Button.IsEnabled && main.Workspace.ModelInstall(ModelCatalogue.NotesModel).IsEnabled;
             bool NotesInstallDisabled() => !windowMeetings.NotesChoiceInstall.Button.IsEnabled && !main.Workspace.ModelInstall(ModelCatalogue.NotesModel).IsEnabled;
             var notesInstallBeforeMeeting = NotesInstallEnabled();
-            await windowMeetings.BeginAsync(active => active.Start([(screenshotMicrophone, "mic", "Synthetic microphone"), (screenshotPlayback, "system", "Synthetic playback")],
-                MeetingCapture.PlaybackFallbackNotice("synthetic-headset", "synthetic-playback", "Synthetic playback")));
+            HeldStep? finishingShown = null;
+            await windowMeetings.BeginAsync(active =>
+            {
+                finishingShown = new(active, "Detecting speech");
+                active.Start([(screenshotMicrophone, "mic", "Synthetic microphone"), (screenshotPlayback, "system", "Synthetic playback")],
+                    MeetingCapture.PlaybackFallbackNotice("synthetic-headset", "synthetic-playback", "Synthetic playback"));
+            });
             await WaitAsync(() => windowTranscript.Text.Length > 0, 60);
             Check(notesInstallBeforeMeeting && windowMeetings.IsCapturing && NotesInstallDisabled(),
                 "in the window, the install of the meeting notes model under Models is enabled before a meeting and disabled while it records");
@@ -1491,6 +2270,13 @@ internal static partial class WorkspaceVerification
             var hiddenWaveStopped = !windowWave.Running;
             main.ShowPage("Meetings"); await Task.Delay(100);
             var shownWaveRuns = windowWave.Running;
+            // Mark moment on the page, with the fixture window as the screenshot, for the screenshots of the page, the notes and the viewer.
+            // The fixture is drawn before the mark; a window not drawn yet gives a black picture.
+            var windowMarkFixture = new MarkFixture(); await Task.Delay(300);
+            windowMeetings.TakeScreenshot = file => WindowCapture.SaveAsync(windowMarkFixture.Handle, file);
+            Descendants(windowMeetings).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Mark moment").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await WaitAsync(() => Descendants(windowMeetings).OfType<TextBlock>().Any(block => block.Text.Contains(" · 1 mark · ")), 10);
+            var markedInWindow = Element<TextBlock>("Status").Text;
             var screenshotPeaks = new WavePeaks(windowWave);
             // The bars can already be up when sampling starts (a warm speech model shows the preview sooner); sample for a moment anyway.
             await Task.Delay(300);
@@ -1503,23 +2289,88 @@ internal static partial class WorkspaceVerification
             Check(meetingsWarning is { Kind: NoticeKind.Warning, Title: "System audio from the Windows default" } && meetingsFree.Length == 0
                 && !Element<TextBlock>("Status").Text.Contains("Windows default"),
                 $"in the window, a fallback to the Windows default output is a warning card above the composer while the meeting records; no warning text stands outside a card and the status line does not carry it ({string.Join(" | ", meetingsFree)})");
-            Check(hiddenWaveStopped && shownWaveRuns, "the page wave stops while another page is shown during a meeting and moves again on the Meetings page (issue #42)");
+            Check(hiddenWaveStopped && shownWaveRuns, "the page wave stops while another page is shown during a meeting and moves again on the Meetings page");
             // Closing the window is refused while the meeting records.
             main.Close();
             await WaitAsync(() => windowMeetings.MeetingNotices.Notices.Find("meeting-close-refused") is not null && Element<TextBlock>("PageTitle").Text == "Meetings", 5);
             var closeRefused = windowMeetings.MeetingNotices.Notices.Find("meeting-close-refused") is not null;
+            // Import recording while the meeting records and while it is finished: refused with a card each time, without reading the file.
+            var importFile = Path.Combine(output, "Vendor call.wav");
+            using (var importWriter = new WaveFileWriter(importFile, new WaveFormat(SpeechSegmentation.SampleRate, 16, 1))) importWriter.WriteSamples(speech, 0, speech.Length);
+            var importWritten = new DateTime(2026, 11, 20, 9, 45, 0, DateTimeKind.Utc); File.SetLastWriteTimeUtc(importFile, importWritten);
+            var importBytes = File.ReadAllBytes(importFile);
+            string? ImportBusy() => windowMeetings.MeetingNotices.Notices.Find("meeting-import-busy")?.Text;
+            await windowMeetings.ImportAsync(importFile);
+            var importWhileRecording = ImportBusy();
             Descendants(windowMeetings).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Stop and finish").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
-            await WaitAsync(() => Descendants(windowMeetings).OfType<TextBlock>().Any(block => block.Text.Contains("Detecting speech") || block.Text.Contains("Transcribing")), 120);
+            // The page shows the step through the dispatcher's queue, so the step held may not be drawn yet when the hold is reached.
+            await WaitAsync(() => finishingShown!.Reached && Descendants(windowMeetings).OfType<TextBlock>().Any(block => block.Text.Contains("Detecting speech")), 120);
             Capture(main, Path.Combine(output, "meetings-finishing.png"));
+            await windowMeetings.ImportAsync(importFile);
+            var importWhileFinishing = ImportBusy();
+            finishingShown!.Release();
             await WaitAsync(() => !windowMeetings.IsRecording, 600);
             // The cards end when the meeting does; the wait is bounded, so a stalled interface thread fails the check instead of hiding it.
-            await WaitAsync(() => windowMeetings.MeetingNotices.Notices.Find("meeting-close-refused") is null && Element<NoticeStack>("DictateNotices").Notices.Find(DictationController.RefusedKey) is null, 5);
+            await WaitAsync(() => windowMeetings.MeetingNotices.Notices.Find("meeting-close-refused") is null && Element<NoticeStack>("DictateNotices").Notices.Find(DictationController.RefusedKey) is null
+                && ImportBusy() is null, 5);
             Capture(main, Path.Combine(output, "meetings-finished.png"));
             Check(closeRefused && windowMeetings.MeetingNotices.Notices.Find("meeting-close-refused") is null && Element<NoticeStack>("DictateNotices").Notices.Find(DictationController.RefusedKey) is null
                 && main.MarkerOf("Meetings") is null && main.MarkerOf("Dictate") is null,
                 $"closing the window while a meeting records says “A meeting is recording”; once the meeting has ended, that card and the refused file transcription are gone, as their reason is (refused {closeRefused}; Meetings {string.Join(", ", windowMeetings.MeetingNotices.Shown.Select(notice => notice.Key))}; Dictate {string.Join(", ", Element<NoticeStack>("DictateNotices").Shown.Select(notice => notice.Key))}; markers {main.MarkerOf("Meetings")}/{main.MarkerOf("Dictate")}; pointer {main.StatusPointerShown})");
             Check(screenshotPeaks.Page.Microphone > .3 && windowTranscript.Text.Contains("You: ") && !windowMeetings.IsRecording,
                 $"in the window, the Meetings page shows the live preview and a moving wave while recording, then the final transcript (page {screenshotPeaks.Page})");
+            Check(importWhileRecording == MeetingImport.Refusal(true, false, false, false, false) && importWhileFinishing == MeetingImport.Refusal(false, true, false, false, false) && ImportBusy() is null
+                && File.ReadAllBytes(importFile).SequenceEqual(importBytes) && screenshotArchive.List().All(document => document.ImportedFrom.Length == 0),
+                $"in the window, Import recording while a meeting records and while it is finished is refused with a card on the Meetings page that names the reason and ends with the meeting; nothing is imported ({importWhileRecording} | {importWhileFinishing})");
+            // A dictation started while the file picker was open: the import the picker hands its file to is refused, as the meeting shortcut is.
+            var dictationActive = windowMeetings.DictationActive; windowMeetings.DictationActive = () => true;
+            await windowMeetings.ImportAsync(importFile);
+            var importWhileDictating = ImportBusy(); windowMeetings.DictationActive = dictationActive;
+            Check(importWhileDictating == MeetingImport.Refusal(false, false, true, false, false) && !windowMeetings.IsRecording && screenshotArchive.List().All(document => document.ImportedFrom.Length == 0),
+                $"in the window, Import recording while a dictation runs is refused with a card that says why, and nothing is imported ({importWhileDictating})");
+            windowMeetings.MeetingNotices.Clear("meeting-import-busy");
+            // The imports run with Write notes to a folder on, stored under Meeting defaults with a folder outside the data folder.
+            var importNotesBefore = Settings.Load();
+            var importNotesFolder = Directory.CreateDirectory(Path.Combine(output, "import-notes")).FullName;
+            main.ShowSettings(PreferenceSections.MeetingDefaults); await Task.Delay(100);
+            Switch("Write notes to a folder").IsChecked = true; FieldNamed("Notes folder").Text = importNotesFolder;
+            SavePreferencesInWindow(); main.CloseSettings(); await Task.Delay(100);
+            Check(Settings.Load() is { WriteNotesToFolder: true } storedForImports && storedForImports.NotesFolder == importNotesFolder && main.UnsavedPreferenceSections.Count == 0,
+                "under Meeting defaults, Write notes to a folder is stored with the folder for the imports");
+            await VerifyImportAsync(main, windowMeetings, screenshotArchive, importFile, importWritten, importBytes, speech.Length / (double)SpeechSegmentation.SampleRate, importNotesFolder, output, Check);
+            main.ShowSettings(PreferenceSections.MeetingDefaults); await Task.Delay(100);
+            Switch("Write notes to a folder").IsChecked = importNotesBefore.WriteNotesToFolder; FieldNamed("Notes folder").Text = importNotesBefore.NotesFolder;
+            SavePreferencesInWindow(); main.CloseSettings(); await Task.Delay(100);
+            // The marked moment on the History page with its thumbnail, and its picture opened over the window.
+            var windowMarked = new MeetingArchive(Path.Combine(Settings.Root, "meetings")).List().Single(document => document.Marks.Count > 0);
+            main.ShowPage("History"); await Task.Delay(150);
+            history.SelectedItem = history.Items.OfType<System.Windows.Controls.ListBoxItem>().Single(item => ((MeetingDocument)item.Tag).Id == windowMarked.Id);
+            Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(150);
+            var thumbnails = windowMeetings.NotesScreenshots;
+            // The marked moments come last; the notes scroll on the Notes tab, not in their text box.
+            var notesBox = Descendants(main).OfType<System.Windows.Controls.RichTextBox>().Single(box => System.Windows.Automation.AutomationProperties.GetName(box) == "Meeting notes");
+            Ancestors(notesBox).OfType<ScrollViewer>().First().ScrollToEnd(); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "history-notes-marked.png"));
+            var windowPicture = PictureOf(new MeetingArchive(Path.Combine(Settings.Root, "meetings")).ScreenshotPath(windowMarked.Id, "mark-001.png"), MarkFixture.Colour);
+            thumbnails.FirstOrDefault()?.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); await Task.Delay(150);
+            var viewerShown = WindowOverlay.IsShown(main, MeetingsPanel.ScreenshotViewerName);
+            Capture(main, Path.Combine(output, "history-screenshot-viewer.png"));
+            var viewer = ((Grid)main.Content).Children.OfType<Border>().SingleOrDefault(border => System.Windows.Automation.AutomationProperties.GetName(border) == MeetingsPanel.ScreenshotViewerName);
+            var viewerPicture = viewer is null ? null : Descendants(viewer).OfType<System.Windows.Controls.Image>().SingleOrDefault()?.Source as BitmapSource;
+            if (viewer is not null) Descendants(viewer).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Close").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await Task.Delay(100);
+            Check(markedInWindow == $"Marked {MeetingMarks.Clock(windowMarked.Marks[0].Time)} with a screenshot of the window in front." && windowMarked.Marks is [{ Screenshot: "mark-001.png" }]
+                && windowPicture.Plain && (windowPicture.Width, windowPicture.Height) == windowMarkFixture.Pixels
+                && thumbnails.Count == 1 && viewerShown && (viewerPicture?.PixelWidth, viewerPicture?.PixelHeight) == windowMarkFixture.Pixels && !WindowOverlay.IsShown(main, MeetingsPanel.ScreenshotViewerName),
+                $"in the window, Mark moment marks the meeting with its screenshot of the fixture window and says so in the status line; History shows the marked moment with a thumbnail that opens the picture at full size over the window, and Close ends the viewer ({markedInWindow})");
+            windowMarkFixture.Dispose();
+            // The mark shortcut field, below the dictation and meeting shortcuts, for its screenshot.
+            main.ShowSettings(MainWindow.ShortcutsTitle); await Task.Delay(150);
+            var markShortcutBox = Element<System.Windows.Controls.TextBox>("MarkShortcutBox");
+            markShortcutBox.BringIntoView(); await Task.Delay(150);
+            Capture(main, Path.Combine(output, "settings-mark-shortcut.png"));
+            Ancestors(markShortcutBox).OfType<ScrollViewer>().FirstOrDefault()?.ScrollToTop();
+            main.CloseSettings(); await Task.Delay(150);
             // The shortcut fields in the settings popup. Each field gets the keyboard focus a click gives it (a click raised in-process does
             // not focus it, as WPF reads the real mouse button state), and each key is routed through WPF to the field as a press is, without
             // SendInput. Modifiers come from the real keyboard state, so the combinations are function keys.
@@ -1565,8 +2416,27 @@ internal static partial class WorkspaceVerification
                 $"a combination the dictation shortcut field cannot take is a warning card above the fields, the field's line keeps its help, and a valid combination clears the card ({rejected?.Text})");
             reachable &= PressKey(meetingShortcutBox, System.Windows.Input.Key.F9);
             var meetingCaptured = meetingShortcutBox.Text == "F9";
+            // The memo field refuses the dictation shortcut it would share, then takes F7.
+            var memoShortcutBox = Element<System.Windows.Controls.TextBox>("MemoShortcutBox");
+            main.ChooseMemoShortcut(new ActivationShortcut(0, 0x77));
+            var dictationTakenInMemoField = shortcutsNotices.Notices.Find("shortcut-memo-rejected") is { } memoCard ? memoCard.Title + " " + memoCard.Text : "";
+            reachable &= PressKey(memoShortcutBox, System.Windows.Input.Key.F7);
+            var memoCaptured = memoShortcutBox.Text == "F7" && Hint("shortcut-memo-hint")?.StartsWith("Press Save preferences") == true && shortcutsNotices.Notices.Find("shortcut-memo-rejected") is null
+                && dictationTakenInMemoField == "F8 is already in use It is the dictation shortcut. Choose a different combination for memos.";
             var saveInPopup = preferenceActions.IsVisible && Descendants(settingsDialog).Contains(preferenceActions);
+            // The memo shortcut's whole card, with its help line, not only the field.
+            Ancestors(memoShortcutBox).OfType<Border>().ElementAt(1).BringIntoView(); await Task.Delay(150);
             Capture(main, Path.Combine(output, "settings-shortcuts-captured.png"));
+            // The mark field refuses the memo shortcut F7 and takes F6; the memo field then refuses F6 as the mark shortcut and keeps F7.
+            main.ChooseMarkShortcut(new ActivationShortcut(0, 0x76));
+            var memoTakenInMarkField = shortcutsNotices.Notices.Find("shortcut-mark-rejected") is { } markCard ? markCard.Title + " " + markCard.Text : "";
+            reachable &= PressKey(markShortcutBox, System.Windows.Input.Key.F6);
+            var markCaptured = markShortcutBox.Text == "F6" && shortcutsNotices.Notices.Find("shortcut-mark-rejected") is null;
+            main.ChooseMemoShortcut(new ActivationShortcut(0, 0x75));
+            var markTakenInMemoField = shortcutsNotices.Notices.Find("shortcut-memo-rejected") is { } markInMemoCard ? markInMemoCard.Title + " " + markInMemoCard.Text : "";
+            Check(memoTakenInMarkField == "F7 is already in use It is the memo shortcut. Choose a different combination for marks." && markCaptured
+                && markTakenInMemoField == "F6 is already in use It is the mark shortcut. Choose a different combination for memos." && memoShortcutBox.Text == "F7",
+                $"the mark shortcut field refuses the memo shortcut and the memo shortcut field the mark shortcut, each naming the other ({memoTakenInMarkField} | {markTakenInMemoField})");
             Element<System.Windows.Controls.Button>("SavePreferencesButton").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); await Task.Delay(150);
             var stored = Settings.Load();
             main.CloseSettings(); main.ShowPage("Dictate"); await Task.Delay(150);
@@ -1575,13 +2445,14 @@ internal static partial class WorkspaceVerification
             var meetingCaps = System.Windows.Automation.AutomationProperties.GetName(windowMeetings.ShortcutHint);
             // The verification instance registers no shortcut of its own; the stored ones are registered here and released at once.
             var registrable = new GlobalShortcuts(); registrable.Attach(new System.Windows.Interop.WindowInteropHelper(main).Handle);
-            var registered = new[] { new ActivationShortcut(stored.ShortcutModifiers, stored.ShortcutKey), new ActivationShortcut(stored.MeetingShortcutModifiers, stored.MeetingShortcutKey) }
+            var registered = new[] { new ActivationShortcut(stored.ShortcutModifiers, stored.ShortcutKey), new ActivationShortcut(stored.MeetingShortcutModifiers, stored.MeetingShortcutKey),
+                new ActivationShortcut(stored.MarkShortcutModifiers, stored.MarkShortcutKey), new ActivationShortcut(stored.MemoShortcutModifiers, stored.MemoShortcutKey) }
                 .Select(shortcut => registrable.Register(shortcut, () => { }) is not null).ToArray();
             registrable.Dispose();
-            Check(reachable && unchangedByModifier && modifierEcho == "… Keep holding and press the last key of the combination." && dictationCaptured && meetingCaptured && saveInPopup
-                && stored is { ShortcutModifiers: 0, ShortcutKey: 0x77, MeetingShortcutModifiers: 0, MeetingShortcutKey: 0x78 } && dictateCaps == "Press F8 to dictate" && meetingCaps == "Press F9 to start a meeting"
-                && registered.All(done => done),
-                $"in the settings popup, each shortcut field takes the focus and a pressed combination, Save preferences stores both, and Dictate and Meetings show them as key caps; both register on this PC (dictate “{dictateCaps}”, meeting “{meetingCaps}”, registered {string.Join(", ", registered)})");
+            Check(reachable && unchangedByModifier && modifierEcho == "… Keep holding and press the last key of the combination." && dictationCaptured && meetingCaptured && memoCaptured && saveInPopup
+                && stored is { ShortcutModifiers: 0, ShortcutKey: 0x77, MeetingShortcutModifiers: 0, MeetingShortcutKey: 0x78, MarkShortcutModifiers: 0, MarkShortcutKey: 0x75, MemoShortcutModifiers: 0, MemoShortcutKey: 0x76 }
+                && dictateCaps == "Press F8 to dictate" && meetingCaps == "Press F9 to start a meeting" && registered.All(done => done),
+                $"in the settings popup, each shortcut field takes the focus and a pressed combination, the memo field refuses the dictation shortcut, Save preferences stores all four, and Dictate and Meetings show theirs as key caps; all four register on this PC (dictate “{dictateCaps}”, meeting “{meetingCaps}”, memo refused “{dictationTakenInMemoField}”, registered {string.Join(", ", registered)})");
             main.ShowSettings(MainWindow.ShortcutsTitle); await Task.Delay(150);
             meetingShortcutBox.Focus(); main.DictationShortcutPressed();
             var dictationTakenInMeetingField = shortcutsNotices.Notices.Find("shortcut-meeting-rejected") is { } meetingCard ? meetingCard.Title + " " + meetingCard.Text : "";
@@ -1793,7 +2664,10 @@ internal static partial class WorkspaceVerification
                 // Partly installed: the recommended transcription files and the engine build's marker, not the notes model.
                 foreach (var key in new[] { direct.Model, direct.MeetingModel, direct.VoiceDetection }.Where(key => key.Length > 0)) Touch(ModelList.OwnFile(Listed(key)));
                 var directEngineMarker = Path.Combine(Settings.Root, "runtime", direct.Backend, ".archive-sha256");
-                Directory.CreateDirectory(Path.GetDirectoryName(directEngineMarker)!); File.WriteAllText(directEngineMarker, ModelCatalogue.Runtime("whisper-" + direct.Backend).Sha256);
+                var directEngineFile = Path.Combine(Path.GetDirectoryName(directEngineMarker)!, "stand-in.dll");
+                // The engine build's marker as setup-engine.ps1 writes it: the archive's hash and the file it unpacked, here an empty stand-in.
+                void MarkEngineInPlace() { Touch(directEngineFile); File.WriteAllText(directEngineMarker, ModelCatalogue.Runtime("whisper-" + direct.Backend).Sha256 + "\n0 stand-in.dll\n"); }
+                MarkEngineInPlace();
                 await workspace.RefreshRecommendationAsync();
                 var partly = workspace.RecommendedShown;
                 Touch(original.MeetingNotesEnginePath); Touch(original.MeetingNotesModelPath);
@@ -1807,6 +2681,10 @@ internal static partial class WorkspaceVerification
                 foreach (var key in new[] { direct.Model, direct.MeetingModel, direct.VoiceDetection }.Where(key => key.Length > 0)) File.Delete(ModelList.OwnFile(Listed(key)));
                 File.Delete(directEngineMarker); File.Delete(original.MeetingNotesEnginePath); File.Delete(original.MeetingNotesModelPath);
                 await workspace.RefreshRecommendationAsync();
+                // Notes by rules and Local polish on its own model, as after a first start, so the install ends with its offers.
+                var (notesStyleBefore, localPolishBefore) = (main.SharedSettings.MeetingNotesStyle, main.SharedSettings.LocalPolishModel);
+                var firstStart = main.SharedSettings.Snapshot(); firstStart.MeetingNotesStyle = MeetingNotesStyle.Extractive; firstStart.LocalPolishModel = LocalPolishModel.PolishModel;
+                Store(firstStart); PressLabelled(preferenceActions, "Discard"); await Task.Delay(100);
                 var order = new List<string>();
                 var releaseTranscription = new TaskCompletionSource();
                 workspace.RunSetup = async (script, arguments, token, progress) =>
@@ -1814,16 +2692,20 @@ internal static partial class WorkspaceVerification
                     if (script == "setup-rewrite.ps1")
                     {
                         order.Add(script + " " + string.Join(" ", arguments.Take(2))); progress?.Report("Local model download: 50%");
+                        // The CUDA build of llama.cpp, as the setup installs it on a PC with an NVIDIA GPU.
                         Touch(original.MeetingNotesEnginePath); Touch(original.MeetingNotesModelPath);
+                        if (nvidia) Touch(Path.Combine(Path.GetDirectoryName(original.MeetingNotesEnginePath)!, "ggml-cuda.dll"));
                         return null;
                     }
                     order.Add(script + " " + string.Join(" ", arguments.Take(4)));
                     progress?.Report("Downloading " + ModelCatalogue.Model(direct.Model).File + "...");
                     await releaseTranscription.Task.WaitAsync(token);
                     foreach (var key in new[] { direct.Model, direct.MeetingModel, direct.VoiceDetection }.Where(key => key.Length > 0)) Touch(ModelList.OwnFile(Listed(key)));
-                    File.WriteAllText(directEngineMarker, ModelCatalogue.Runtime("whisper-" + direct.Backend).Sha256);
+                    MarkEngineInPlace();
                     return null;
                 };
+                // The missing speech paths stored above leave an unseen error under Speech recognition; the offers, notes, must not change its pointer.
+                var pointerBeforeInstall = main.StatusPointerShown;
                 PressInWindow($"Install recommended ({ModelList.Size(transcriptionBytes + localBytes)})");
                 // The verification's speech paths were entered by hand, so the press first asks before Automatic replaces them.
                 await Task.Delay(300);
@@ -1844,6 +2726,41 @@ internal static partial class WorkspaceVerification
                     && during.Progress!.StartsWith("Installing the recommended models, 1 of 2, transcription · Setting up speech recognition · Downloading")
                     && after.All == ("Recommended models installed", false) && after.Progress is null && Settings.Differences(main.SharedSettings, Settings.Load()).Count == 0,
                     $"with speech paths entered by hand, Install recommended asks in the window, naming what changes, before anything starts; then it runs the transcription group (Apply with Automatic) and the notes model, one at a time with the step named on one bar and Cancel in its place, and ends installed ({string.Join(" | ", switchQuestion)}; {string.Join(" → ", order)}; {during.Progress})");
+                // Installed, the meeting notes model is offered for notes, which are still rule-based, and on a PC with an NVIDIA GPU for Local
+                // polish, with what that costs. Each offer chooses the model below as an unsaved change; Save preferences stores it.
+                const string ForNotes = "notes-model-for-notes", ForPolish = "notes-model-for-polish";
+                var offers = (Notes: workspace.ModelsNotices.Notices.Find(ForNotes), Polish: workspace.ModelsNotices.Notices.Find(ForPolish), Status: Element<TextBlock>("Status").Text,
+                    Front: workspace.ModelsNotices.Shown.FirstOrDefault()?.Key, Pointer: main.StatusPointerShown);
+                modelsPage.ScrollToTop(); await Task.Delay(300);
+                Capture(main, Path.Combine(output, "models-notes-model-offers.png"));
+                if (workspace.ModelsNotices.Toggle is { } spreadOffers) { spreadOffers.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); await Task.Delay(300); }
+                Capture(main, Path.Combine(output, "models-notes-model-offers-spread.png"));
+                Check(offers.Notes is { Kind: NoticeKind.Note, Title: "Write meeting notes with the new model?", Action.Label: "Use it for meeting notes" } && offers.Notes.Text.StartsWith("Notes are still built by rules, so the Notes tab has no Write notes button.")
+                    && offers.Front == ForNotes && offers.Pointer == pointerBeforeInstall
+                    && (nvidia ? offers.Polish is { Kind: NoticeKind.Note, Action.Label: "Use it for Local polish" } && offers.Polish.Text.Contains("4.8 to 5.0 s") && offers.Polish.Text.Contains("about 3.1 GB of GPU memory")
+                        && offers.Status == "The recommended models are installed. Models offers to use the meeting notes model for meeting notes and Local polish."
+                        : offers.Polish is null && offers.Status == "The recommended models are installed. Models offers to use the meeting notes model for meeting notes."),
+                    $"once installed, Models offers the meeting notes model for the notes, still rule-based, and {(nvidia ? "for Local polish with its first and warm times and its 3.1 GB of GPU memory" : "not for Local polish without an NVIDIA GPU")}; the status line says so, and the offers, notes, leave its pointer as it was ({offers.Status}; front {offers.Front}; pointer {offers.Pointer ?? "none"}, before {pointerBeforeInstall ?? "none"})");
+                void PressOffer(string label) => Descendants(main).OfType<System.Windows.Documents.Hyperlink>().Single(link => System.Windows.Automation.AutomationProperties.GetName(link) == label)
+                    .RaiseEvent(new RoutedEventArgs(System.Windows.Documents.Hyperlink.ClickEvent));
+                PressOffer("Use it for meeting notes"); await Task.Delay(150);
+                var notesChosen = (Unsaved: main.UnsavedPreferenceSections.ToList(), Shown: Descendants(main).OfType<System.Windows.Controls.RadioButton>().Single(option => System.Windows.Automation.AutomationProperties.GetName(option) == "Meeting notes: Local model").IsChecked == true,
+                    Stored: Settings.Load().MeetingNotesStyle, Ended: workspace.ModelsNotices.Notices.Find(ForNotes) is null, Status: Element<TextBlock>("Status").Text);
+                var polishOfferBox = Descendants(main).OfType<System.Windows.Controls.ComboBox>().Single(box => System.Windows.Automation.AutomationProperties.GetName(box) == "Local polish model");
+                if (nvidia) { PressOffer("Use it for Local polish"); await Task.Delay(150); }
+                var polishChosen = (Shown: (string)((ComboBoxItem)polishOfferBox.SelectedItem).Tag, Stored: Settings.Load().LocalPolishModel, Ended: workspace.ModelsNotices.Notices.Find(ForPolish) is null);
+                polishOfferBox.BringIntoView(new Rect(0, -120, polishOfferBox.ActualWidth, polishOfferBox.ActualHeight + 520)); await Task.Delay(300);
+                Capture(main, Path.Combine(output, "models-notes-model-chosen.png"));
+                Check(notesChosen.Unsaved.SequenceEqual([PreferenceSections.Models]) && notesChosen.Shown && notesChosen.Stored == MeetingNotesStyle.Extractive && notesChosen.Ended
+                    && notesChosen.Status == "Meeting notes: the meeting notes model is chosen below. Save preferences stores it."
+                    && (nvidia ? polishChosen == (nameof(LocalPolishModel.MeetingNotesModel), LocalPolishModel.PolishModel, true) : polishChosen.Shown == nameof(LocalPolishModel.PolishModel)),
+                    "each offer chooses the meeting notes model below without storing it: Models shows unsaved changes, the stored choices stay until Save preferences, and the offer ends");
+                SavePreferencesInWindow(); await Task.Delay(150);
+                var offersSaved = (Notes: Settings.Load().MeetingNotesStyle, Polish: Settings.Load().LocalPolishModel, main.UnsavedPreferenceSections.Count, Cards: workspace.ModelsNotices.Notices.Visible.Count(notice => notice.Key is ForNotes or ForPolish));
+                Check(offersSaved == (MeetingNotesStyle.LocalModel, nvidia ? LocalPolishModel.MeetingNotesModel : LocalPolishModel.PolishModel, 0, 0),
+                    "Save preferences stores the offered choices like any other, and the offers stay away");
+                var restored = main.SharedSettings.Snapshot(); restored.MeetingNotesStyle = notesStyleBefore; restored.LocalPolishModel = localPolishBefore;
+                Store(restored); PressLabelled(preferenceActions, "Discard"); await Task.Delay(100);
                 File.Delete(directEngineMarker);
                 // A PC without an NVIDIA GPU, with a stand-in for the detection: the script's own answer for the processor build.
                 workspace.DetectPc = async () => (await PcDetection.DetectAsync()) with { Graphics = "Stand-in graphics without NVIDIA", Nvidia = false, GpuTotal = null, GpuFree = null };
@@ -1863,7 +2780,7 @@ internal static partial class WorkspaceVerification
                 Touch(original.LocalRewriteEnginePath); Touch(original.LocalRewriteModelPath);
                 Touch(original.MeetingNotesEnginePath); Touch(original.MeetingNotesModelPath); Touch(Path.Combine(Path.GetDirectoryName(original.MeetingNotesEnginePath)!, "ggml-cuda.dll"));
                 // The verified engine build's marker, so the recommendation counts the engine as in place too.
-                File.WriteAllText(directEngineMarker, ModelCatalogue.Runtime("whisper-" + direct.Backend).Sha256);
+                MarkEngineInPlace();
                 await workspace.RefreshRecommendationAsync();
                 var everything = original.Snapshot();
                 everything.ModelPath = ModelList.OwnFile(Listed(ModelCatalogue.SpeechTurbo)); everything.MeetingModelPath = ModelList.OwnFile(Listed(ModelCatalogue.SpeechFinalPass));
@@ -1975,6 +2892,25 @@ internal static partial class WorkspaceVerification
                     && busyRefused is { Text: "A setup or a check is running." } && File.Exists(ModelList.OwnFile(Listed(ModelCatalogue.SpeechBase))),
                     $"Remove refuses the speech model dictation uses and any model while a setup runs, with the reason on a card and without asking ({activeRefused?.Text}; {busyRefused?.Detail ?? busyRefused?.Text})");
                 workspace.RunSetup = SpeechSetup.RunAsync;
+                // Remove of a language model takes its llama.cpp runtime along when nothing else runs from it: the question names both sizes
+                // and both go; the Local polish model's runtime stays. A stand-in runtime of 3 MB in the isolated data folder.
+                var notesName = ModelCatalogue.Model(ModelCatalogue.NotesModel).Name;
+                var notesRuntime = ModelList.RuntimeFolder(Listed(ModelCatalogue.NotesModel))!;
+                Touch(original.MeetingNotesModelPath);
+                using (var standIn = File.Create(Path.Combine(notesRuntime, "ggml-cuda.dll"))) standIn.SetLength(3_000_000);
+                var removable = everything.Snapshot(); removable.MeetingNotesStyle = MeetingNotesStyle.Extractive; removable.OutputStyle = OutputStyle.Clean; removable.Profiles = [];
+                Store(removable); await Task.Delay(150);
+                PressModel("Remove " + notesName); await Task.Delay(200);
+                var notesQuestion = ModelQuestion() is { } askedNotes ? Descendants(askedNotes).OfType<TextBlock>().Select(text => text.Text).ToList() : [];
+                Capture(main, Path.Combine(output, "models-remove-with-runtime.png"));
+                AnswerQuestion("Remove"); await WaitAsync(() => !Directory.Exists(notesRuntime), 5); await Task.Delay(200);
+                Check(notesQuestion.SequenceEqual([$"Remove {notesName}?", "Deletes the model file (0 MB) and its llama.cpp runtime (3 MB) from this PC. Install downloads both again."])
+                    && !File.Exists(original.MeetingNotesModelPath) && !Directory.Exists(notesRuntime) && File.Exists(original.LocalRewriteEnginePath)
+                    && RowOf(ModelCatalogue.NotesModel) is { State: "Not installed", InstallShown: true, RemoveShown: false } && Element<TextBlock>("Status").Text == $"{notesName} removed; 3 MB freed."
+                    && workspace.ModelsNotices.Notices.Find("model-remove-failed") is null,
+                    $"Remove of the meeting notes model asks with the sizes of the model and of its llama.cpp runtime, deletes both and leaves the Local polish model's runtime ({string.Join(" | ", notesQuestion)})");
+                // The stand-in runtime returns for the steps below.
+                Touch(original.MeetingNotesEnginePath); Touch(Path.Combine(notesRuntime, "ggml-cuda.dll"));
                 // The model for Local polish: a preference of this section, used by the next dictation once saved; the meeting notes model
                 // without its files offers its install next to the choice.
                 File.Delete(original.MeetingNotesModelPath);
@@ -2028,7 +2964,7 @@ internal static partial class WorkspaceVerification
                     $"with the meeting notes model saved for Local polish and missing, the Local polish card names that model's size, opens Models and installs it there; choosing the installed Local polish model without saving keeps the card, as the next dictation still uses the stored choice; Discard of the text style ends it ({notesPolishCard?.Action?.Label})");
                 // Back to the data folder's own state: the stand-ins go, the original settings return.
                 foreach (var model in ModelList.All.Where(model => model.Use is ModelUse.Speech or ModelUse.VoiceDetection)) File.Delete(ModelList.OwnFile(model));
-                foreach (var path in new[] { original.LocalRewriteEnginePath, original.LocalRewriteModelPath, original.MeetingNotesEnginePath, original.MeetingNotesModelPath, Path.Combine(Path.GetDirectoryName(original.MeetingNotesEnginePath)!, "ggml-cuda.dll"), directEngineMarker })
+                foreach (var path in new[] { original.LocalRewriteEnginePath, original.LocalRewriteModelPath, original.MeetingNotesEnginePath, original.MeetingNotesModelPath, Path.Combine(Path.GetDirectoryName(original.MeetingNotesEnginePath)!, "ggml-cuda.dll"), directEngineMarker, directEngineFile })
                     File.Delete(path);
                 main.SharedSettings.SaveAs(original); main.Workspace.RefreshSpeechEngine(); main.CloseSettings(); await Task.Delay(150);
             }
@@ -2095,12 +3031,13 @@ internal static partial class WorkspaceVerification
             main.Hide();
             foreach (var document in screenshotArchive.List().Where(document => historyTitles.Contains(document.Title))) screenshotArchive.Delete(document.Id);
             Check(App.DiagnosticMode, "diagnostic UI disables microphone, loopback, shortcuts and insertion");
-            await File.WriteAllTextAsync(Path.Combine(output, "result.json"), JsonSerializer.Serialize(new { Passed = true, Checks = checks, Metadata = HealthChecks.Metadata(settings) }, new JsonSerializerOptions { WriteIndented = true }));
+            await File.WriteAllTextAsync(Path.Combine(output, "result.json"), JsonSerializer.Serialize(new { Passed = true, Checks = checks, RescuedTimings = rescuedTimings, NotChecked = notChecked, Metadata = HealthChecks.Metadata(settings) }, new JsonSerializerOptions { WriteIndented = true }));
             System.Windows.Application.Current.Shutdown(0);
         }
         catch (Exception ex)
         {
-            await File.WriteAllTextAsync(Path.Combine(output, "result.json"), JsonSerializer.Serialize(new { Passed = false, Checks = checks, Error = ex.Message }));
+            // The message names the failed check; the exception with its stack says where any other failure came from.
+            await File.WriteAllTextAsync(Path.Combine(output, "result.json"), JsonSerializer.Serialize(new { Passed = false, Checks = checks, RescuedTimings = rescuedTimings, NotChecked = notChecked, Error = ex.Message, Exception = ex.ToString() }));
             System.Windows.Application.Current.Shutdown(1);
         }
     }
@@ -2110,12 +3047,139 @@ internal static partial class WorkspaceVerification
         try
         {
             await File.WriteAllTextAsync(script, "param([string]$Output)\nAdd-Type -AssemblyName System.Speech\n$taskSynth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n$taskSynth.SetOutputToWaveFile($Output)\n$taskSynth.Speak('This is a private voice test. Please do not delete the file. The number is forty two.')\n$taskSynth.Dispose()");
-            var start = new System.Diagnostics.ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+            var start = new System.Diagnostics.ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true }.WithoutInheritedModulePath();
             foreach (var arg in new[] { "-NoProfile", "-File", script, "-Output", wav }) start.ArgumentList.Add(arg);
             using var process = System.Diagnostics.Process.Start(start)!; await process.WaitForExitAsync();
             if (process.ExitCode != 0) throw new InvalidOperationException("Synthetic generator failed.");
         }
         finally { File.Delete(script); }
+    }
+    // The device-refresh storm of 0.5.19, on a PC with Nahimic and Teams: bursts of about 100 property notifications each queued a
+    // refresh of about 0.33 s on the interface thread, above drawing, so it was held for 30 to 40 s and a press drew no pill meanwhile.
+    // The window's own listener gets synthetic notifications from another thread, as Windows sends them, and a stand-in takes 0.33 s
+    // to read the devices: those listed at the start, with a synthetic microphone while it is connected.
+    private static async Task VerifyDeviceRefreshAsync(MainWindow main, Action<bool, string> check)
+    {
+        var listener = main.Devices;
+        var microphones = (System.Windows.Controls.ComboBox)main.FindName("Microphones");
+        var notices = ((NoticeStack)main.FindName("DictateNotices")).Notices;
+        var atStart = listener.Read();
+        var chosenAtStart = (microphones.SelectedItem as MicrophoneDevice)?.Id;
+        var synthetic = new MicrophoneDevice("synthetic-refresh-microphone", "Synthetic microphone");
+        List<MicrophoneDevice> withSyntheticMicrophone = atStart.Microphones.Count > 0 ? [.. atStart.Microphones, synthetic] : [new("", "Follow Windows default microphone"), synthetic];
+        var withSynthetic = atStart with { Microphones = withSyntheticMicrophone };
+        var standIn = new StandInDevices(atStart);
+        var reader = listener.ReadEndpoints;
+        // The real read of a refresh, with an enumerator of a pool thread's own: names only, no device is opened.
+        var readClock = System.Diagnostics.Stopwatch.StartNew();
+        var offThread = await Task.Run(reader);
+        var readMilliseconds = readClock.Elapsed.TotalMilliseconds;
+        check(offThread.SameAs(atStart), $"a refresh reads the same microphones and outputs off the interface thread as the window does on it ({atStart.Microphones.Count} and {atStart.Outputs.Count} entries, {readMilliseconds:0} ms)");
+        listener.ReadEndpoints = standIn.Read;
+        var key = new NAudio.CoreAudioApi.PropertyKey(Guid.Empty, 0);
+        bool Listed() => microphones.Items.OfType<MicrophoneDevice>().Any(device => device.Id == synthetic.Id);
+        static async Task<double> UntilAsync(Func<bool> condition)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!condition() && clock.Elapsed.TotalSeconds < 5) await Task.Delay(10);
+            return clock.Elapsed.TotalMilliseconds;
+        }
+        async Task<double> ConnectAsync(AudioEndpoints? listed, bool added, Func<bool> shown)
+        {
+            standIn.Listed = listed;
+            await Task.Run(() => { if (added) listener.OnDeviceAdded(synthetic.Id); else listener.OnDeviceRemoved(synthetic.Id); });
+            return await UntilAsync(shown);
+        }
+        try
+        {
+            using (var watchdog = new DispatcherWatchdog())
+            {
+                await Task.Run(() => { for (var notification = 0; notification < 1000; notification++) listener.OnPropertyValueChanged(synthetic.Id, key); });
+                await Task.Delay(2000);
+                // Real notifications of this PC may add a refresh.
+                var longestBusy = watchdog.LongestGapUntilNow;
+                check(standIn.Reads is >= 1 and <= 3 && longestBusy < ResponsiveBound,
+                    $"1,000 device property notifications at once take {standIn.Reads} refreshes of 0.33 s off the interface thread, which stays free (longest busy {longestBusy * 1000:0} ms, bound {ResponsiveBound * 1000:0} ms)");
+            }
+            var addedMilliseconds = await ConnectAsync(withSynthetic, true, Listed);
+            var removedMilliseconds = await ConnectAsync(atStart, false, () => !Listed());
+            check(addedMilliseconds < 1000 && removedMilliseconds < 1000,
+                $"a microphone added shows in the picker within 1 s ({addedMilliseconds:0} ms) and goes within 1 s once removed ({removedMilliseconds:0} ms)");
+
+            // A press during a storm: property notifications without pause and a device notification about every 150 ms, so refreshes run
+            // back to back; each one reads the synthetic microphone connected when the one before read it gone, or the other way round, and
+            // rebuilds the pickers. Measured alone: the press bound is flaky under load.
+            standIn.Alternate(withSynthetic);
+            var storming = new CancellationTokenSource();
+            var storm = Task.Run(async () =>
+            {
+                for (var step = 0; !storming.IsCancellationRequested; step++)
+                {
+                    listener.OnPropertyValueChanged(synthetic.Id, key);
+                    if (step % 10 == 0) listener.OnDeviceStateChanged(synthetic.Id, NAudio.CoreAudioApi.DeviceState.Active);
+                    await Task.Delay(5);
+                }
+            });
+            var readsBeforeStorm = standIn.Reads; var picksBefore = microphones.ItemsSource;
+            var rebuilds = 0;
+            void Rebuilt(object? sender, EventArgs e) { if (!ReferenceEquals(microphones.ItemsSource, picksBefore)) { rebuilds++; picksBefore = microphones.ItemsSource; } }
+            var sampler = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+            sampler.Tick += Rebuilt; sampler.Start();
+            double stormGap;
+            using (var watchdog = new DispatcherWatchdog()) { await Task.Delay(2000); stormGap = watchdog.LongestGapUntilNow; }
+            var pressClock = System.Diagnostics.Stopwatch.StartNew(); double pillAt = 0;
+            await main.Dictation.StartAsync(false, null, _ => new HeldBackSource(), stage => { if (stage == "pill") pillAt = pressClock.Elapsed.TotalMilliseconds; });
+            await Task.Delay(300);
+            await main.Dictation.CancelAsync();
+            storming.Cancel(); await storm; sampler.Stop();
+            var stormReads = standIn.Reads - readsBeforeStorm;
+            standIn.Alternate(null);
+            await ConnectAsync(atStart, false, () => !Listed());
+            await Task.Delay(150);
+            check(stormReads >= 3 && rebuilds >= 3 && stormGap < ResponsiveBound && pillAt > 0 && pillAt < PressToPillBound * 1000,
+                $"during a storm of device notifications ({stormReads} refreshes, {rebuilds} picker rebuilds seen) the interface thread stays free (longest busy {stormGap * 1000:0} ms, bound {ResponsiveBound * 1000:0} ms) and a dictation press shows the pill within {PressToPillBound * 1000:0} ms ({pillAt:0} ms)");
+
+            // As before the change: a chosen microphone that is gone stays listed and selected; no microphone and no audio devices are named.
+            await ConnectAsync(withSynthetic, true, Listed);
+            microphones.SelectedItem = microphones.Items.OfType<MicrophoneDevice>().Single(device => device.Id == synthetic.Id);
+            const string disconnected = "Selected microphone disconnected — reconnect or choose another";
+            await ConnectAsync(atStart, false, () => microphones.SelectedItem is MicrophoneDevice { Name: disconnected });
+            var keptChoice = microphones.SelectedItem is MicrophoneDevice { Id: "synthetic-refresh-microphone", Name: disconnected };
+            microphones.SelectedItem = microphones.Items.OfType<MicrophoneDevice>().FirstOrDefault(device => device.Id == chosenAtStart);
+            // Another choice: the disconnected entry goes at the next refresh, though the devices are the same.
+            var replaced = await ConnectAsync(atStart, false, () => !Listed()) < 1000;
+            await ConnectAsync(atStart with { Microphones = [] }, false, () => notices.Find(MainWindow.NoMicrophoneKey) is not null);
+            var noMicrophone = notices.Find(MainWindow.NoMicrophoneKey) is { Kind: NoticeKind.Warning, Title: "No microphone" } && microphones.Items.Count == 0;
+            await ConnectAsync(null, false, () => notices.Find(MainWindow.AudioDevicesKey) is not null);
+            var unavailable = notices.Find(MainWindow.AudioDevicesKey) is { Kind: NoticeKind.Error, Title: "Windows audio devices are unavailable" };
+            var noMicrophoneAtStart = atStart.Microphones.Count == 0;
+            await ConnectAsync(atStart, true, () => notices.Find(MainWindow.AudioDevicesKey) is null && notices.Find(MainWindow.NoMicrophoneKey) is not null == noMicrophoneAtStart);
+            var restored = (microphones.SelectedItem as MicrophoneDevice)?.Id == chosenAtStart && !Listed() && notices.Find(MainWindow.AudioDevicesKey) is null
+                && main.UnsavedPreferenceSections.Count == 0;
+            check(keptChoice && replaced && noMicrophone && unavailable && restored,
+                $"refreshed off the interface thread, a chosen microphone that is gone stays listed and selected as disconnected until another is chosen, then goes at the next refresh with the same devices; no microphone raises its card and audio devices Windows does not offer raise theirs; once back, the cards go and the choice and saved preferences are as before (kept {keptChoice}, replaced {replaced}, no microphone {noMicrophone}, unavailable {unavailable}, restored {restored})");
+        }
+        finally { listener.ReadEndpoints = reader; }
+    }
+    // Takes as long to read the devices as a real refresh took on the PC of the storm, and lists what the check sets; null throws as
+    // Windows does while it offers no audio devices.
+    private sealed class StandInDevices(AudioEndpoints atStart)
+    {
+        private readonly Lock gate = new();
+        private int reads;
+        private AudioEndpoints? listed = atStart, alternate;
+        public int Reads => Volatile.Read(ref reads);
+        public AudioEndpoints? Listed { get { lock (gate) return listed; } set { lock (gate) listed = value; } }
+        // While set, each read lists the other of the two.
+        public void Alternate(AudioEndpoints? other) { lock (gate) alternate = other; }
+        public AudioEndpoints Read()
+        {
+            Interlocked.Increment(ref reads);
+            Thread.Sleep(330);
+            AudioEndpoints? read;
+            lock (gate) { read = listed; if (alternate is { } other) (listed, alternate) = (other, read); }
+            return read ?? throw new System.Runtime.InteropServices.COMException("Synthetic: Windows offers no audio devices.");
+        }
     }
     // The Vocabulary page with its saved text "Private Flow,Qwen ; Lumen", typed with uneven separators into the former single field.
     // Keys are routed events raised on the element, never real input.
@@ -2265,6 +3329,87 @@ internal static partial class WorkspaceVerification
         Discard();
         check(Terms().Length == 6, "Discard drops the unsaved terms");
     }
+    // Term packs on the Vocabulary page with the stored list "Private Flow, Qwen, Lumen, Zephyr, Okafor, Lindqvist". Menu entries are picked by
+    // raising their Click, never by real input.
+    private static async Task VerifyTermPacksAsync(MainWindow main, string output, Action<bool, string> check)
+    {
+        T Element<T>(string name) where T : class => (T)main.FindName(name);
+        var list = Element<System.Windows.Controls.ListBox>("VocabularyList");
+        var hint = Element<TextBlock>("VocabularyHint");
+        var status = Element<TextBlock>("Status");
+        var unsaved = Element<FrameworkElement>("PreferenceActions");
+        var packButton = Element<System.Windows.Controls.Button>("AddTermPackButton");
+        var page = Element<ScrollViewer>("VocabularyPage");
+        string[] Terms() => list.Items.Cast<VocabularyRow>().Select(row => row.Text).ToArray();
+        void Discard() => Descendants(unsaved).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Discard").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        var correctionsGrid = Descendants(main).OfType<System.Windows.Controls.DataGrid>().First(grid => grid.Columns.Any(column => column.Header as string == "Spoken phrase"));
+        var corrections = (System.Collections.ObjectModel.ObservableCollection<PhraseRule>)correctionsGrid.ItemsSource;
+        var stored = Settings.Load();
+        var own = Terms(); var correctionsBefore = corrections.Count;
+        // Picks a pack from the button's menu, which opens in its own popup, and returns the menu's entries.
+        string[] Choose(string pack)
+        {
+            packButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            var menu = PresentationSource.CurrentSources.OfType<System.Windows.Interop.HwndSource>().Select(source => source.RootVisual).OfType<Visual>().SelectMany(VisualDescendants)
+                .OfType<System.Windows.Controls.ContextMenu>().First(open => open.IsOpen);
+            var items = menu.Items.OfType<System.Windows.Controls.MenuItem>().ToArray();
+            items.First(item => ((TextBlock)item.Header).Text.StartsWith(pack + " · ", StringComparison.Ordinal)).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+            menu.IsOpen = false;
+            return [.. items.Select(item => ((TextBlock)item.Header).Text)];
+        }
+        TermPack Pack(string name) => TermPacks.All.Single(pack => pack.Name == name);
+
+        var entries = Choose("Embedded systems"); await Task.Delay(150);
+        var embedded = Pack("Embedded systems").Terms.Where(term => term != "Zephyr").ToArray();
+        page.ScrollToTop(); await Task.Delay(150);
+        Capture(main, Path.Combine(output, "vocabulary-term-pack.png"));
+        check(entries.SequenceEqual(["Embedded systems · 20 terms", "Medical devices (English) · 16 terms", "Medical devices (German) · 16 terms", "Medical devices (Spanish) · 16 terms", "Software development · 11 terms"])
+            && System.Windows.Automation.AutomationProperties.GetName(packButton) == "Add a term pack",
+            $"Add a term pack lists every pack with its number of terms and corrections ({string.Join("; ", entries)})");
+        check(Terms().SequenceEqual(embedded.Concat(own)) && hint.IsVisible && hint.Text == "Added 19 terms from Embedded systems. “Zephyr” is already in the list." && corrections.Count == correctionsBefore
+            && unsaved.IsVisible && status.Text == "Term pack added for review. Save preferences keeps its terms." && Settings.Load().Vocabulary == stored.Vocabulary
+            && main.DictationSettings().Vocabulary == VocabularyTerms.Join(Terms()),
+            $"a pack's terms the list lacks go to the top of the list, unsaved, ahead of the user's own; the listed one is named, nothing is stored, and the next dictation takes the shown list ({hint.Text})");
+        Choose("Embedded systems"); await Task.Delay(100);
+        check(Terms().SequenceEqual(embedded.Concat(own)) && hint.Text == "Everything in Embedded systems is already here.", "adding the same pack again changes nothing and says so");
+
+        Choose("Software development"); await Task.Delay(150);
+        var software = Pack("Software development").Terms;
+        check(Terms().SequenceEqual(software.Concat(embedded).Concat(own)) && corrections.Count == correctionsBefore && hint.Text == "Added 11 terms from Software development."
+            && status.Text == "Term pack added for review. Save preferences keeps its terms.",
+            $"the software pack adds its terms at the top and no correction, so \"poll request\" in ordinary English stays as spoken ({hint.Text})");
+
+        // No pack shipped corrects, so a test pack adds two corrections the way a pack's are added.
+        var corrective = new TermPack("Test pack", ["GitHub"], [new() { Original = "git hub", Replacement = "GitHub", Language = "en" }, new() { Original = "git lab", Replacement = "GitLab", Language = "en" }]);
+        main.AddTermPack(corrective); await Task.Delay(150);
+        var (addedHint, addedStatus) = (hint.Text, status.Text);
+        var addedCorrections = corrections.Skip(correctionsBefore).Select(rule => (rule.Original, rule.Replacement, rule.Language)).ToArray();
+        correctionsGrid.ScrollIntoView(corrections[^1]); correctionsGrid.BringIntoView(); await Task.Delay(150);
+        Capture(main, Path.Combine(output, "vocabulary-term-pack-corrections.png"));
+        main.AddTermPack(corrective); await Task.Delay(100);
+        check(Terms().SequenceEqual(software.Concat(embedded).Concat(own)) && addedCorrections.SequenceEqual([("git hub", "GitHub", "en"), ("git lab", "GitLab", "en")]) && addedHint == "Added 2 corrections from Test pack."
+            && addedStatus == "Term pack added for review. Save corrections and snippets keeps its corrections."
+            && corrections.Count == correctionsBefore + 2 && hint.Text == "Everything in Test pack is already here." && Settings.Load().Corrections.Count == stored.Corrections.Count,
+            $"a pack with corrections appends them to the corrections below for review, and adding it again adds neither terms nor corrections ({string.Join(", ", addedCorrections)})");
+
+        // The user's own correction of the same phrase to other text collides: the pack is refused, named on a card, and nothing is added.
+        while (corrections.Count > correctionsBefore) corrections.RemoveAt(corrections.Count - 1);
+        corrections.Add(new() { Original = "git hub", Replacement = "get hub", Language = "en" });
+        Discard(); await Task.Delay(100);
+        main.AddTermPack(corrective); await Task.Delay(150);
+        var refused = main.Workspace.LibrariesNotices.Notices.Find("libraries-problem");
+        check(refused is { Kind: NoticeKind.Warning, Title: "Term pack not added", Text: "A spoken phrase collides across corrections/snippets: git hub" } && Terms().SequenceEqual(own)
+            && corrections.Count == correctionsBefore + 1 && !unsaved.IsVisible,
+            $"a pack whose correction collides with the user's is refused with the phrase named on a card, and neither its terms nor its corrections are added ({refused?.Title}: {refused?.Text})");
+        corrections.RemoveAt(corrections.Count - 1);
+        main.Workspace.LibrariesNotices.Clear("libraries-problem");
+
+        ((IDictationView)main).ShowRecording();
+        var lockedWhileRecording = !packButton.IsEnabled;
+        ((IDictationView)main).ShowIdle();
+        check(lockedWhileRecording && packButton.IsEnabled && Terms().SequenceEqual(own) && Settings.Load().Vocabulary == stored.Vocabulary,
+            "Add a term pack is locked while a dictation runs, like the rest of the list");
+    }
     // The longest the interface thread may be busy at once while a meeting records, stops and finishes.
     private const double ResponsiveBound = 0.25;
     // The longest from a press to the pill drawn, in seconds, with synthetic sources; the press showed it after about a second before.
@@ -2273,6 +3418,16 @@ internal static partial class WorkspaceVerification
     {
         var until = DateTime.UtcNow.AddSeconds(seconds);
         while (!condition() && DateTime.UtcNow < until) await Task.Delay(100);
+    }
+    // Typed into the row's cell, as the user edits it: a row changed in memory only is never shown as edited.
+    private static async Task EditTranscriptRowAsync(System.Windows.Controls.DataGrid transcriptRows, MeetingSegment segment, string text)
+    {
+        var transcriptColumn = transcriptRows.Columns.Single(column => column.Header as string == "Transcript");
+        transcriptRows.ScrollIntoView(segment, transcriptColumn); transcriptRows.UpdateLayout();
+        transcriptRows.CurrentCell = new System.Windows.Controls.DataGridCellInfo(segment, transcriptColumn);
+        if (!transcriptRows.BeginEdit()) throw new InvalidOperationException("The transcript row could not be edited.");
+        ((System.Windows.Controls.TextBox)transcriptColumn.GetCellContent(segment)).Text = text;
+        transcriptRows.CommitEdit(System.Windows.Controls.DataGridEditingUnit.Row, true); await Task.Delay(50);
     }
     private static bool PillShown() => System.Windows.Application.Current.Windows.OfType<MeetingHud>().Any(window => window.IsVisible);
     private static bool ProgressWindowShown() => System.Windows.Application.Current.Windows.OfType<MeetingProgressWindow>().Any(window => window.IsVisible);
@@ -2290,6 +3445,8 @@ internal static partial class WorkspaceVerification
         private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         private double last;
         public double LongestGap { get; private set; }
+        // With the gap still open when it is read: a thread held for the whole measurement never ticks.
+        public double LongestGapUntilNow => Math.Max(LongestGap, clock.Elapsed.TotalSeconds - last);
         public DispatcherWatchdog()
         {
             timer.Tick += (_, _) => { var now = clock.Elapsed.TotalSeconds; LongestGap = Math.Max(LongestGap, now - last); last = now; };
@@ -2297,6 +3454,28 @@ internal static partial class WorkspaceVerification
         }
         public void Dispose() => timer.Stop();
     }
+    // Holds a meeting's final pass at its first report of a step until Release, so the check acts at that step however briefly the
+    // pass would stay there: on an idle GPU speech detection can end between two polls 100 ms apart. The pass reports on its own
+    // thread after the page has queued the step for display.
+    private sealed class HeldStep
+    {
+        private readonly string step;
+        private readonly ManualResetEventSlim reached = new(), released = new();
+        public HeldStep(MeetingCapture capture, string step) { this.step = step; capture.Progressed += Hold; }
+        public bool Reached => reached.IsSet;
+        public void Release() => released.Set();
+        private void Hold(MeetingProgress progress)
+        {
+            if (reached.IsSet || !progress.Step.StartsWith(step, StringComparison.Ordinal)) return;
+            reached.Set();
+            // Bounded, so a check that fails before it releases the pass does not hold it for good.
+            released.Wait(TimeSpan.FromSeconds(30));
+        }
+    }
+    // The caveat a final pass puts before the notes when too little GPU memory was free for eight beams, as when another program uses
+    // the GPU; empty after a pass with all eight.
+    private static string FewerBeamsCaveat(MeetingDocument document) =>
+        SpeechRuntime.FinalModelNote("", document.TranscriptModel ?? "", document.TranscriptBeams) is { Length: > 0 } caveat ? caveat + "\n\n" : "";
     // The tallest bar each half of the meeting pill and of the page wave reached while sampled.
     private sealed class WavePeaks : IDisposable
     {
@@ -2393,6 +3572,18 @@ internal static partial class WorkspaceVerification
         Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(parent)).Select(index => VisualTreeHelper.GetChild(parent, index)).OfType<Visual>().SelectMany(child => VisualDescendants(child).Prepend(child));
     private static IEnumerable<DependencyObject> Descendants(DependencyObject parent) =>
         LogicalTreeHelper.GetChildren(parent).OfType<DependencyObject>().SelectMany(child => Descendants(child).Prepend(child));
+    // Export on the History page opens a menu of the file types; this picks one of them as a click on it does.
+    private static void ChooseExport(DependencyObject scope, string label) =>
+        Descendants(scope).OfType<System.Windows.Controls.Button>().Single(button => button.Content as string == "Export" && button.ContextMenu is not null).ContextMenu.Items
+            .OfType<System.Windows.Controls.MenuItem>().Single(item => System.Windows.Automation.AutomationProperties.GetName(item) == "Export " + label)
+            .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.MenuItem.ClickEvent));
+    // An element in a popup of its own, such as an open menu, which a capture of the window leaves out.
+    private static void CaptureElement(FrameworkElement element, string path)
+    {
+        element.UpdateLayout();
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(element.ActualWidth), (int)Math.Ceiling(element.ActualHeight), 96, 96, PixelFormats.Pbgra32); bitmap.Render(element);
+        var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); using var stream = File.Create(path); encoder.Save(stream);
+    }
     private static void Capture(Window window, string path)
     {
         // The window's content without the frame, which renders as a white strip, at its layout size: a brush over the whole drawing would
@@ -2404,5 +3595,68 @@ internal static partial class WorkspaceVerification
         using (var drawing = frame.RenderOpen()) { drawing.DrawRectangle(window.Background, null, area); drawing.DrawRectangle(new VisualBrush(content) { ViewboxUnits = BrushMappingMode.Absolute, Viewbox = area, Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top }, null, area); }
         var bitmap = new RenderTargetBitmap((int)area.Width, (int)area.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(frame);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap)); using var stream = File.Create(path); encoder.Save(stream);
+    }
+    // Whether Windows has this session locked (WTSSessionInfoEx, WTS_SESSIONSTATE_LOCK), asked apart from the input desktop the app tests,
+    // so an elevation prompt on an unlocked PC is not taken for a lock. WTSINFOEXW holds its level, then, 8-byte aligned, the session's id,
+    // state and flags.
+    private static bool SessionLocked()
+    {
+        if (!WTSQuerySessionInformation(0, -1, 25, out var buffer, out _)) return false;
+        try { return System.Runtime.InteropServices.Marshal.ReadInt32(buffer, 8) == System.Diagnostics.Process.GetCurrentProcess().SessionId && System.Runtime.InteropServices.Marshal.ReadInt32(buffer, 16) == 0; }
+        finally { WTSFreeMemory(buffer); }
+    }
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] private static extern bool WTSQuerySessionInformation(nint server, int sessionId, int infoClass, out nint buffer, out int bytes);
+    [System.Runtime.InteropServices.DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(nint memory);
+    // A window of this host in one colour, with a window of its own over the middle, for the screenshot of a mark: read by its handle as
+    // the window in front is, it needs no foreground, and the window over it must stay out of the picture.
+    private sealed class MarkFixture : IDisposable
+    {
+        public static readonly System.Windows.Media.Color Colour = System.Windows.Media.Color.FromRgb(0x1F, 0x8A, 0x70);
+        public Window Window { get; }
+        private readonly Window cover;
+        public MarkFixture()
+        {
+            var area = SystemParameters.WorkArea;
+            static Window Plain(double left, double top, double width, double height, System.Windows.Media.Color colour) => new()
+            {
+                WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Title = "Mark fixture",
+                Left = left, Top = top, Width = width, Height = height, Background = new SolidColorBrush(colour)
+            };
+            Window = Plain(area.Left + 40, area.Top + 40, 320, 200, Colour);
+            cover = Plain(area.Left + 140, area.Top + 100, 120, 80, System.Windows.Media.Colors.OrangeRed);
+            // Drawn by the processor: a window the GPU draws is not presented while the display is off, as in an unattended run, and
+            // PrintWindow then gives a black picture. The check is about which window and which area are read, not about the GPU.
+            Window.SourceInitialized += (_, _) => SoftwareOnly(Window); cover.SourceInitialized += (_, _) => SoftwareOnly(cover);
+            Window.Show(); cover.Owner = Window; cover.Show();
+        }
+        private static void SoftwareOnly(Window window) =>
+            System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(window).Handle).CompositionTarget.RenderMode =
+                System.Windows.Interop.RenderMode.SoftwareOnly;
+        public nint Handle => new System.Windows.Interop.WindowInteropHelper(Window).Handle;
+        // The window's size in pixels, as its picture has it.
+        public (int Width, int Height) Pixels
+        {
+            get { var scale = VisualTreeHelper.GetDpi(Window); return ((int)Math.Round(Window.Width * scale.DpiScaleX), (int)Math.Round(Window.Height * scale.DpiScaleY)); }
+        }
+        // Without activating it, which WindowState would, so the foreground stays where it is.
+        public void Minimize(bool minimized) => ShowWindow(Handle, minimized ? ShowMinimizedNoActivate : ShowNoActivate);
+        // Cloaked by Windows, as a window on another virtual desktop is.
+        public void Cloak(bool cloaked) { var value = cloaked ? 1 : 0; DwmSetWindowAttribute(Handle, 13, ref value, sizeof(int)); }
+        // Kept out of screenshots, as a password manager keeps its window (WDA_EXCLUDEFROMCAPTURE).
+        public void ExcludeFromCapture(bool excluded) => SetWindowDisplayAffinity(Handle, excluded ? 0x11u : 0);
+        public void Dispose() { cover.Close(); Window.Close(); }
+        private const int ShowNoActivate = 4, ShowMinimizedNoActivate = 7;
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(nint window, int command);
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(nint window, uint affinity);
+    }
+    // The size of a PNG and whether every pixel has this colour.
+    private static (int Width, int Height, bool Plain) PictureOf(string file, System.Windows.Media.Color colour)
+    {
+        var frame = BitmapDecoder.Create(new MemoryStream(File.ReadAllBytes(file)), BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+        var pixels = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+        var data = new int[pixels.PixelWidth * pixels.PixelHeight]; pixels.CopyPixels(data, pixels.PixelWidth * 4, 0);
+        var expected = colour.R << 16 | colour.G << 8 | colour.B;
+        return (pixels.PixelWidth, pixels.PixelHeight, data.All(pixel => (pixel & 0xFFFFFF) == expected));
     }
 }

@@ -4,7 +4,7 @@ using static PrivateFlow.Core.DictationActions;
 using static PrivateFlow.Core.DictationEvent;
 using static PrivateFlow.Core.DictationState;
 
-// The dictation's transition table (DictationTable): each line the insertion-safety rules and the council named, as a check on the table.
+// The dictation's transition table (DictationTable): each line the insertion-safety rules and the reviews named, as a check on the table.
 static class DictationStateChecks
 {
     static readonly DictationFacts Toggle = new(), Hold = new(HoldToTalk: true);

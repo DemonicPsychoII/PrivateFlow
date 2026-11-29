@@ -47,14 +47,16 @@ public static class MeetingNotesWriter
             if (length > maximum)
                 throw new InvalidOperationException($"The transcript is too long for {(local ? "the local model" : "one request")} ({length:N0} characters, at most {maximum:N0}).");
             var model = local ? Path.GetFileNameWithoutExtension(settings.MeetingNotesModelPath) + " on this PC" : settings.RewriteModel + " through the API";
-            var answer = complete is not null ? await complete(ModelNotes.System, ModelNotes.Request(document), cancellation)
-                : local ? await LocalRewriter.WriteNotesAsync(settings, ModelNotes.System, ModelNotes.Request(document), ModelNotes.MaximumLocalAnswerTokens,
-                    TimeSpan.FromSeconds(Math.Clamp(300 + length / 10.0, 600, 1800)), ModelNotes.AnswerSchema, cancellation)
-                : await ChatEndpoint.CompleteAsync(settings, ModelNotes.System, ModelNotes.Request(document), 8192,
+            // The template changes only the instructions of the prompt; the request carries what it carried before.
+            var template = NotesTemplates.Of(document);
+            var answer = complete is not null ? await complete(ModelNotes.SystemFor(template), ModelNotes.Request(document), cancellation)
+                : local ? await LocalRewriter.WriteNotesAsync(settings, ModelNotes.SystemFor(template), ModelNotes.Request(document), ModelNotes.MaximumLocalAnswerTokens,
+                    TimeSpan.FromSeconds(Math.Clamp(300 + length / 10.0, 600, 1800)), ModelNotes.AnswerSchemaFor(template), cancellation)
+                : await ChatEndpoint.CompleteAsync(settings, ModelNotes.SystemFor(template), ModelNotes.Request(document), 8192,
                     TimeSpan.FromSeconds(Math.Clamp(30 + length / 500.0, 60, 240)), cancellation);
-            var notes = ModelNotes.Read(answer, document, model);
-            if (notes.NothingFound) return new(MeetingArchive.Notes(document), false, 0, null, MeetingArchive.ExtractiveNotice(document), model, new(NotesRunOutcome.NothingFound, model));
-            return new(notes.Text, true, notes.Dropped + notes.NotTimes, null, null, model);
+            var notes = ModelNotes.Read(answer, document, model, template);
+            if (notes.NothingFound) return new(MeetingArchive.Notes(document), false, 0, null, MeetingArchive.ExtractiveNotice(document), model, new(NotesRunOutcome.NothingFound, model, template));
+            return new(notes.Text, true, notes.Dropped + notes.NotTimes + notes.DueDatesLeftOut, null, null, model);
         }
         catch (Exception ex)
         {

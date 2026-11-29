@@ -45,18 +45,38 @@ internal sealed class DictationSuite
 {
     // "auto" lets Whisper detect each recording's language; "fixed" selects the language the case is spoken in.
     public string LanguageMode { get; set; } = "auto";
+    // How often each recording is transcribed and each case polished, for timing; the first result is scored.
+    public int Repeat { get; set; } = 1;
     public List<DictationCase> Cases { get; set; } = [];
 }
 
 internal sealed record CheckReport(string Description, string Style, bool Passed);
 internal sealed record StyleReport(string Style, string Final, string? Notice, ErrorReport Words, int CriticalItems, int CriticalRecalled, int CriticalFormattingOnly, IReadOnlyList<string> Missed);
+// ProcessingSeconds is the median when the recording was transcribed more than once; ProcessingRepetitions then holds every time.
 internal sealed record CaseReport(string Name, string Language, string Detected, bool WrongLanguage, string Source, IReadOnlyList<string> Tags, double Seconds, double ProcessingSeconds,
-    string Raw, IReadOnlyList<StyleReport> Styles, IReadOnlyList<CheckReport> Checks);
+    string Raw, IReadOnlyList<StyleReport> Styles, IReadOnlyList<CheckReport> Checks)
+{
+    public IReadOnlyList<double>? ProcessingRepetitions { get; init; }
+    public PolishReport? Polish { get; init; }
+}
 internal sealed record DictationGroup(string Style, string Language, string Source, ErrorReport Words, int CriticalItems, int CriticalRecalled, int CriticalFormattingOnly, int Cases, int WrongLanguage);
+// One case of Local polish with a model installed: polished, fell back to Clean (Reason says why) or not run, as in Literal mode or
+// for an empty dictation, which the pipeline never sends to the model. Calls are the times of the whole style, the model's answer
+// included, once per repetition; WarmSeconds is their median without the run's first call to the model, which starts it.
+internal sealed record PolishReport(string Outcome, string? Reason, double? WarmSeconds, IReadOnlyList<double> Calls)
+{
+    public const string Polished = "polished", FellBack = "fell back", NotRun = "not run";
+}
+// The cases the model ran on, per source, with the critical items Local polish and Clean kept on them. The warm times are the median,
+// lowest and highest of the cases' own warm medians.
+internal sealed record PolishSourceReport(string Source, int Cases, int Polished, int FellBack, int CriticalItems, int CriticalKept, int CleanCriticalKept,
+    double? WarmMedianSeconds, double? WarmMinimumSeconds, double? WarmMaximumSeconds);
+internal sealed record LocalPolishReport(string Model, string Kind, double? FirstSeconds, IReadOnlyList<PolishSourceReport> Sources);
 
 internal static class DictationEvaluation
 {
     private static readonly OutputStyle[] Styles = [OutputStyle.Exact, OutputStyle.Clean, OutputStyle.Concise, OutputStyle.LocalPolish];
+    private const string UsedClean = "Used Clean: ";
 
     public static async Task RunAsync(string suiteFile, string reportFile)
     {
@@ -65,41 +85,87 @@ internal static class DictationEvaluation
         {
             var suite = JsonSerializer.Deserialize<DictationSuite>(await File.ReadAllTextAsync(suiteFile)) ?? throw new InvalidDataException(suiteFile);
             await using var stub = new RewriteStub();
+            using var gpu = GpuMemorySampler.Start();
             var settings = Settings.Load().Snapshot();
             settings.RewriteEndpoint = stub.Endpoint; settings.RewriteKeyVariable = stub.KeyVariable; settings.RewriteModel = "evaluation-echo";
-            var localPolishInstalled = File.Exists(settings.LocalRewriteEnginePath) && File.Exists(settings.LocalRewriteModelPath);
+            var localPolishInstalled = ModelList.IsInstalled(settings, ModelList.PolishModel(settings));
+            var polishModelPath = settings.LocalPolishModel == LocalPolishModel.MeetingNotesModel ? settings.MeetingNotesModelPath : settings.LocalRewriteModelPath;
+            await gpu.IdleAsync();
             var loading = Stopwatch.StartNew();
             await WhisperEngine.TranscribeChunkAsync(new float[16000], settings, CancellationToken.None);
             var modelLoadSeconds = loading.Elapsed.TotalSeconds;
             var folder = Path.Combine(Settings.Root, "evaluation-dictation"); Directory.CreateDirectory(folder);
-            var cases = new List<CaseReport>(); var conciseSent = 0;
-            foreach (var entry in suite.Cases)
-            {
-                var session = settings.Snapshot();
-                session.Language = suite.LanguageMode == "fixed" && SpeechLanguages.IsSpoken(entry.Language) ? entry.Language : "auto";
-                session.Vocabulary = entry.Vocabulary; session.SpokenFormatting = entry.SpokenFormatting; session.LiteralMode = entry.LiteralMode; session.TechnicalMode = entry.TechnicalMode;
-                session.Corrections = entry.Corrections; session.Snippets = entry.Snippets;
-                var clip = entry.Clip.StartsWith("noise:", StringComparison.Ordinal) ? Noise(folder, double.Parse(entry.Clip[6..], System.Globalization.CultureInfo.InvariantCulture)) : entry.Clip;
-                var watch = Stopwatch.StartNew();
-                var speech = await WhisperEngine.TranscribeRecordingAsync(clip, session, CancellationToken.None);
-                var processing = watch.Elapsed.TotalSeconds;
-                // The same language resolution as a live dictation: libraries then use the detected language.
-                if (session.Language == "auto" && SpeechLanguages.IsSpoken(speech.Language)) session.Language = speech.Language;
-                var styles = new List<StyleReport>(); var finals = new Dictionary<OutputStyle, string>();
-                foreach (var style in Styles)
+            var repeat = Math.Max(1, suite.Repeat);
+            // Every recording is transcribed before any style runs, so the speech model's GPU memory is measured without a Local polish server beside it.
+            var transcribed = new List<(DictationCase Entry, Settings Session, SpeechResult Speech, List<double> Calls)>();
+            using (gpu.Measure("dictation", "greedy", SpeechSetup.ModelName(settings.ModelPath)))
+                foreach (var entry in suite.Cases)
                 {
-                    var styled = session.Snapshot(); styled.OutputStyle = style;
-                    var result = await DictationPipeline.ProcessAsync(speech.Text, styled, CancellationToken.None);
-                    finals[style] = result.Final;
-                    if (style == OutputStyle.Concise && !session.LiteralMode && !string.IsNullOrWhiteSpace(result.Final)) conciseSent++;
-                    var reference = style == OutputStyle.Exact || entry.Edited is null ? entry.Reference : entry.Edited;
-                    var score = TranscriptScoring.Score(reference.Length == 0 ? [] : [reference], result.Final);
-                    styles.Add(new(style.ToString(), result.Final, result.Notice, ErrorReport.From(score.Errors()), score.CriticalItems.Count, score.CriticalItems.Count(item => item.Recalled),
-                        score.CriticalItems.Count(item => item.FormattingOnly), score.CriticalItems.Where(item => !item.Recalled).Select(item => $"'{item.Text}' heard '{item.Heard}'").ToArray()));
+                    var session = settings.Snapshot();
+                    session.Language = suite.LanguageMode == "fixed" && SpeechLanguages.IsSpoken(entry.Language) ? entry.Language : "auto";
+                    session.Vocabulary = entry.Vocabulary; session.SpokenFormatting = entry.SpokenFormatting; session.LiteralMode = entry.LiteralMode; session.TechnicalMode = entry.TechnicalMode;
+                    session.Corrections = entry.Corrections; session.Snippets = entry.Snippets;
+                    var clip = entry.Clip.StartsWith("noise:", StringComparison.Ordinal) ? Noise(folder, double.Parse(entry.Clip[6..], System.Globalization.CultureInfo.InvariantCulture)) : entry.Clip;
+                    var calls = new List<double>(); SpeechResult? speech = null;
+                    for (var repetition = 0; repetition < repeat; repetition++)
+                    {
+                        var watch = Stopwatch.StartNew();
+                        var heard = await WhisperEngine.TranscribeRecordingAsync(clip, session, CancellationToken.None);
+                        calls.Add(Math.Round(watch.Elapsed.TotalSeconds, 3)); speech ??= heard;
+                    }
+                    // The same language resolution as a live dictation: libraries then use the detected language.
+                    if (session.Language == "auto" && SpeechLanguages.IsSpoken(speech!.Language)) session.Language = speech.Language;
+                    transcribed.Add((entry, session, speech!, calls));
                 }
-                var checks = entry.Checks.Select(check => new CheckReport(check.Description, check.Style, Holds(check, finals[Enum.Parse<OutputStyle>(check.Style)]))).ToList();
-                cases.Add(new(entry.Name, entry.Language, speech.Language, SpeechLanguages.IsSpoken(entry.Language) && speech.Language != entry.Language, entry.Source, entry.Tags,
-                    Math.Round(speech.Seconds, 2), Math.Round(processing, 3), speech.Text, styles, checks));
+            var cases = new List<CaseReport>(); var conciseSent = 0; double? firstPolishSeconds = null;
+            using (localPolishInstalled ? gpu.Measure("Local polish", "polish", Path.GetFileNameWithoutExtension(polishModelPath)) : null)
+                foreach (var (entry, session, speech, transcriptionCalls) in transcribed)
+                {
+                    var styles = new List<StyleReport>(); var finals = new Dictionary<OutputStyle, string>(); PolishReport? polish = null;
+                    foreach (var style in Styles)
+                    {
+                        var styled = session.Snapshot(); styled.OutputStyle = style;
+                        var timed = style == OutputStyle.LocalPolish && localPolishInstalled;
+                        var calls = new List<double>(); DictationResult? first = null;
+                        for (var repetition = 0; repetition < (timed ? repeat : 1); repetition++)
+                        {
+                            var watch = Stopwatch.StartNew();
+                            var processed = await DictationPipeline.ProcessAsync(speech.Text, styled, CancellationToken.None);
+                            calls.Add(Math.Round(watch.Elapsed.TotalSeconds, 3)); first ??= processed;
+                        }
+                        var result = first!;
+                        if (timed)
+                        {
+                            var outcome = result.Notice is not null ? PolishReport.FellBack : session.LiteralMode || string.IsNullOrWhiteSpace(finals[OutputStyle.Clean]) ? PolishReport.NotRun : PolishReport.Polished;
+                            var starts = outcome != PolishReport.NotRun && firstPolishSeconds is null;
+                            if (starts) firstPolishSeconds = calls[0];
+                            polish = new(outcome, result.Notice is { } notice && notice.StartsWith(UsedClean, StringComparison.Ordinal) ? notice[UsedClean.Length..] : result.Notice,
+                                Timing.Median(calls.Skip(starts ? 1 : 0).ToArray()), calls);
+                        }
+                        finals[style] = result.Final;
+                        if (style == OutputStyle.Concise && !session.LiteralMode && !string.IsNullOrWhiteSpace(result.Final)) conciseSent++;
+                        var reference = style == OutputStyle.Exact || entry.Edited is null ? entry.Reference : entry.Edited;
+                        var score = TranscriptScoring.Score(reference.Length == 0 ? [] : [reference], result.Final);
+                        styles.Add(new(style.ToString(), result.Final, result.Notice, ErrorReport.From(score.Errors()), score.CriticalItems.Count, score.CriticalItems.Count(item => item.Recalled),
+                            score.CriticalItems.Count(item => item.FormattingOnly), score.CriticalItems.Where(item => !item.Recalled).Select(item => $"'{item.Text}' heard '{item.Heard}'").ToArray()));
+                    }
+                    var checks = entry.Checks.Select(check => new CheckReport(check.Description, check.Style, Holds(check, finals[Enum.Parse<OutputStyle>(check.Style)]))).ToList();
+                    cases.Add(new(entry.Name, entry.Language, speech.Language, SpeechLanguages.IsSpoken(entry.Language) && speech.Language != entry.Language, entry.Source, entry.Tags,
+                        Math.Round(speech.Seconds, 2), Math.Round(Timing.Median(transcriptionCalls) ?? 0, 3), speech.Text, styles, checks)
+                        { ProcessingRepetitions = transcriptionCalls.Count > 1 ? transcriptionCalls : null, Polish = polish });
+                }
+            LocalPolishReport? localPolish = null;
+            if (localPolishInstalled)
+            {
+                static StyleReport ScoreOf(CaseReport entry, OutputStyle style) => entry.Styles.Single(each => each.Style == style.ToString());
+                localPolish = new(Path.GetFileNameWithoutExtension(polishModelPath), settings.LocalPolishModel.ToString(), firstPolishSeconds, cases.Where(entry => entry.Polish!.Outcome != PolishReport.NotRun)
+                    .GroupBy(entry => entry.Source).Select(group =>
+                    {
+                        var warm = group.Select(entry => entry.Polish!.WarmSeconds).OfType<double>().ToArray();
+                        return new PolishSourceReport(group.Key, group.Count(), group.Count(entry => entry.Polish!.Outcome == PolishReport.Polished), group.Count(entry => entry.Polish!.Outcome == PolishReport.FellBack),
+                            group.Sum(entry => ScoreOf(entry, OutputStyle.LocalPolish).CriticalItems), group.Sum(entry => ScoreOf(entry, OutputStyle.LocalPolish).CriticalRecalled),
+                            group.Sum(entry => ScoreOf(entry, OutputStyle.Clean).CriticalRecalled), Timing.Median(warm), warm.Length == 0 ? null : warm.Min(), warm.Length == 0 ? null : warm.Max());
+                    }).ToArray());
             }
             var functional = new List<CheckReport>();
             void Functional(string description, bool passed) => functional.Add(new(description, "", passed));
@@ -117,7 +183,13 @@ internal static class DictationEvaluation
             var longest = suite.Cases.Where(entry => !entry.Clip.StartsWith("noise:", StringComparison.Ordinal)).MaxBy(entry => new FileInfo(entry.Clip).Length);
             if (longest is not null)
             {
-                var (file, _) = await WhisperEngine.TranscribeSegmentsAsync(longest.Clip, flipped, CancellationToken.None);
+                (SpeechResult Result, FinalModel Model) transcription;
+                using (var window = gpu.Measure("file transcription", $"{SpeechRuntime.FinalPassBeams} beams"))
+                {
+                    transcription = await WhisperEngine.TranscribeSegmentsAsync(longest.Clip, flipped, CancellationToken.None);
+                    window.Model = GpuMemorySampler.PassModels(transcription.Model.Name, transcription.Model.Fallback, SpeechSetup.ModelName(flipped.MeetingModelPath));
+                }
+                var file = transcription.Result;
                 Functional($"Keep speech model warm {(flipped.KeepModelWarm ? "on keeps" : "off unloads")} the worker after a dictation", WhisperEngine.IsWarm == flipped.KeepModelWarm);
                 Functional("File transcription returns ordered segments inside the recording and exports them as subtitles",
                     file.Segments.Count > 0 && file.Segments.Zip(file.Segments.Skip(1)).All(pair => pair.First.Start <= pair.Second.Start)
@@ -135,8 +207,8 @@ internal static class DictationEvaluation
             {
                 Passed = true, Created = DateTimeOffset.Now, Model = Path.GetFileName(settings.ModelPath), Backend = SpeechSetup.Processor(settings.EnginePath) == "GPU" ? "CUDA" : "CPU",
                 suite.LanguageMode, settings.SpeechDetection, settings.KeepModelWarm, LocalPolishInstalled = localPolishInstalled, ModelLoadSeconds = Math.Round(modelLoadSeconds, 2),
-                StubRequests = stub.Requests, FailedChecks = cases.Sum(entry => entry.Checks.Count(check => !check.Passed)) + functional.Count(check => !check.Passed),
-                Functional = functional, Groups = groups, Cases = cases
+                Repeat = repeat, StubRequests = stub.Requests, FailedChecks = cases.Sum(entry => entry.Checks.Count(check => !check.Passed)) + functional.Count(check => !check.Passed),
+                LocalPolish = localPolish, GpuMemory = gpu.Report(), Functional = functional, Groups = groups, Cases = cases
             }, options));
             System.Windows.Application.Current.Shutdown(0);
         }

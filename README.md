@@ -13,9 +13,10 @@ Published as is, without a support or maintenance promise.
 - **Text styles:** Exact, Clean (removes fillers and applies spoken corrections
   such as "no wait"), Local polish (a local language model), and Concise through
   an OpenAI-compatible API you configure yourself.
-- **Meetings:** records microphone and system audio, transcribes when the
-  meeting ends, and makes it searchable, with notes that link to the transcript.
-  Exports text, subtitles or Markdown.
+- **Meetings:** records microphone and system audio, or imports a recording you
+  already have, transcribes when the meeting ends, and makes it searchable, with
+  notes that link to the transcript. The action items of every meeting are listed
+  in one place, with a done mark. Exports text, subtitles or Markdown.
 - **Languages:** English, German and Spanish.
 - **Vocabulary, snippets and per-app profiles.**
 

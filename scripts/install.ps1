@@ -552,6 +552,12 @@ try {
     }
     Get-ChildItem -LiteralPath $Destination -Recurse -File | Unblock-File
     Write-Host "Installed to $Destination"
+    # Earlier versions kept the runtime archives after unpacking them; they go once the previous app is stopped, so no setup of it
+    # uses one. The package being installed knows which archives are pinned.
+    try {
+        . (Join-Path $Source 'scripts\runtime-archives.ps1')
+        Remove-RuntimeArchives $taskDataRoot (Get-Content -LiteralPath (Join-Path $Source 'scripts\models.json') -Raw -Encoding UTF8 | ConvertFrom-Json).Runtimes
+    } catch { Write-Warning "Installed, but runtime archives earlier versions kept in the downloads folder were not removed: $($_.Exception.Message)" }
     if (-not (Test-VisualCppRuntime)) {
         Write-Warning 'Speech recognition needs the Microsoft Visual C++ Redistributable 2015-2022 (x64), which this PC does not have. Install it from Microsoft, https://aka.ms/vs/17/release/vc_redist.x64.exe, then start Private Flow again.'
     }

@@ -12,7 +12,10 @@ param(
     [string[]]$Backends = @('cuda12', 'cpu'),
     [string]$App = '',
     # Your own recordings, finished with the recommended setup and scored with counts only.
-    [string]$Recordings = $env:PRIVATE_FLOW_EVALUATION_RECORDINGS
+    [string]$Recordings = $env:PRIVATE_FLOW_EVALUATION_RECORDINGS,
+    # A model to try for the final pass: every engine with a meeting model runs its meeting steps again with this one in its place
+    # (downloaded once into artifacts\test-assets, pinned in eval-common.ps1).
+    [ValidateSet('', 'large-v3-q5_0')][string]$TrialFinalPassModel = ''
 )
 . (Join-Path $PSScriptRoot 'eval-common.ps1')
 $taskRoot = Join-Path $EvalOutput 'full-eval'
@@ -52,10 +55,7 @@ Invoke-Step 'Smoke test (installed engine, synthetic speech)' { $null = Invoke-S
 Invoke-Step 'Workspace verification (--verify-workspace)' {
     $data = Join-Path $taskRoot 'workspace-data'; $output = Join-Path $taskRoot 'workspace'
     Write-EvalSettings $data $taskInstalled 'auto' $true
-    $previous = $env:PRIVATE_FLOW_DATA_DIR
-    try { $env:PRIVATE_FLOW_DATA_DIR = $data; $process = Start-Process -FilePath $Verification -ArgumentList @('--verify-workspace', "`"$output`"") -WindowStyle Hidden -PassThru } finally { $env:PRIVATE_FLOW_DATA_DIR = $previous }
-    if (-not $process.WaitForExit(600000)) { $process.Kill(); throw 'Workspace verification timed out.' }
-    $result = Get-Content -LiteralPath (Join-Path $output 'result.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $result = Invoke-WorkspaceVerification $Verification $data $output
     if (-not $result.Passed) { throw "Workspace verification failed after $(@($result.Checks).Count) checks: $($result.Error)" }
     "$(@($result.Checks).Count) checks passed"
 }
@@ -87,10 +87,11 @@ if ($Full) {
         foreach ($taskModel in @($(if ($taskBackend -eq 'cuda12') { 'auto' }), 'large-v3-turbo-q8_0', 'medium', 'base') | Where-Object { $_ }) {
             if ("$taskBackend-$taskModel" -eq $taskInstalled.Label) { continue }
             Invoke-Step "Engine setup $taskBackend $taskModel (isolated)" {
-                # Files the installed copy already verified are copied, not downloaded again; setup-engine.ps1 checks their hashes.
-                foreach ($taskSeed in @(@('downloads', $(if ($taskBackend -eq 'cuda12') { 'whisper-cublas-12.4.0-bin-x64.zip' } else { 'whisper-bin-x64.zip' })), @('models', "ggml-$taskModel.bin"), @('models', 'ggml-large-v3.bin'), @('models', 'ggml-silero-v6.2.0.bin'))) {
+                # Files the installed copy already verified are copied, not downloaded again: its unpacked engine build with the marker
+                # setup-engine.ps1 checks it by, or the archive an earlier version kept, and the models, whose hashes it checks.
+                foreach ($taskSeed in @(@('runtime', $taskBackend), @('downloads', $(if ($taskBackend -eq 'cuda12') { 'whisper-cublas-12.4.0-bin-x64.zip' } else { 'whisper-bin-x64.zip' })), @('models', "ggml-$taskModel.bin"), @('models', 'ggml-large-v3.bin'), @('models', 'ggml-silero-v6.2.0.bin'))) {
                     $from = Join-Path $taskOwner "$($taskSeed[0])\$($taskSeed[1])"; $to = Join-Path $taskMatrix "$($taskSeed[0])\$($taskSeed[1])"
-                    if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null; Copy-Item -LiteralPath $from -Destination $to }
+                    if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Recurse }
                 }
                 $null = Invoke-Script 'setup-engine.ps1' @('-Backend', $taskBackend, '-Model', $taskModel, '-DataRoot', $taskMatrix)
                 $written = Get-Content -LiteralPath (Join-Path $taskMatrix 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -103,6 +104,14 @@ if ($Full) {
     }
 }
 
+foreach ($taskEngine in @($(if ($TrialFinalPassModel) { $taskEngines | Where-Object MeetingModelPath }))) {
+    Invoke-Step "Trial final-pass model $TrialFinalPassModel for $($taskEngine.Label)" {
+        $trial = Use-TrialFinalPassModel $taskEngine $TrialFinalPassModel
+        $script:taskEngines += $trial | Add-Member -NotePropertyName MeetingOnly -NotePropertyValue $true -PassThru
+        "$($trial.Label) ready"
+    }
+}
+
 $taskDictation = $(if ($Full) { @('auto', 'auto-no-detection', 'fixed', 'fixed-no-detection') } else { @('auto', 'auto-no-detection', 'fixed') })
 $taskRealSpeech = $(if ($Full) { 40 } else { 25 })
 foreach ($taskEngine in $taskEngines) {
@@ -111,9 +120,12 @@ foreach ($taskEngine in $taskEngines) {
     # On the CPU, medium and large-v3-turbo take about 1.8 s per second of audio on a laptop processor; they get the shipped
     # configuration with fewer real utterances and the meeting scenarios closest to the mixed-channel scenarios.
     $taskSlow = $taskEngine.Label -match '^cpu-(medium|large)'
-    Invoke-Step "Dictation accuracy $($taskEngine.Label)" {
-        $configurations = $(if ($taskSlow) { @('auto') } else { $taskDictation })
-        $null = Invoke-Script 'dictation-eval.ps1' ($taskEngineArguments + @('-Configuration', ($configurations -join ','), '-RealSpeech', $(if ($taskSlow) { 10 } else { $taskRealSpeech }))); "$($configurations.Count) configurations"
+    # Dictation does not use the final-pass model, so a trial of one runs the meeting steps only.
+    if (-not $taskEngine.MeetingOnly) {
+        Invoke-Step "Dictation accuracy $($taskEngine.Label)" {
+            $configurations = $(if ($taskSlow) { @('auto') } else { $taskDictation })
+            $null = Invoke-Script 'dictation-eval.ps1' ($taskEngineArguments + @('-Configuration', ($configurations -join ','), '-RealSpeech', $(if ($taskSlow) { 10 } else { $taskRealSpeech }))); "$($configurations.Count) configurations"
+        }
     }
     $taskMeeting = $(if ($taskSlow) { @('auto') } elseif ($taskEngine -eq $taskInstalled -and $Full) { @('auto', 'auto-no-detection', 'en', 'es') } else { @('auto', 'auto-no-detection') })
     $taskScenarios = $(if ($taskSlow) { 'three-speakers,mixed-channel-en-es,code-switching-en-es,real-speech-en-es' } else { '*' })
@@ -210,7 +222,9 @@ foreach ($taskRow in $taskRows | Where-Object Kind -eq 'dictation') { Out-Summar
 # The meeting goals of docs\VALIDATION.md for the installed engine and the recommended GPU setup.
 $taskReportFolder = Join-Path $EvalOutput 'meeting-eval\reports'
 function Read-Report([string]$name) { $file = Join-Path $taskReportFolder $name; if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).LastWriteTime -ge $taskStarted) { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } }
-foreach ($taskTarget in @(@('installed engine', $taskInstalled.Label), @('recommended GPU setup', 'cuda12-large-v3-turbo-q8_0+large-v3'))) {
+$taskTargets = @(@('installed engine', $taskInstalled.Label), @('recommended GPU setup', 'cuda12-large-v3-turbo-q8_0+large-v3')) +
+    @($taskEngines | Where-Object MeetingOnly | ForEach-Object { , @("trial final-pass model $TrialFinalPassModel", $_.Label) })
+foreach ($taskTarget in $taskTargets) {
     $taskFinal = Read-Report "$($taskTarget[1])-piper-auto.json"
     if (-not $taskFinal) { continue }
     Out-Summary ''

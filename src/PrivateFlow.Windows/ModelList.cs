@@ -35,18 +35,47 @@ internal static class ModelFiles
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
         var full = Path.GetFullPath(file);
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return "It is outside Private Flow's data folder; Private Flow removes only files in its own folders.";
+        if (LinkOnPath(root, full) is { } link) return link;
+        if (!File.Exists(full)) return "It is not installed.";
+        var real = RealPath(full); var realRoot = RealPath(root);
+        return new[] { "models", "runtime" }.Any(folder => real.StartsWith(Path.Combine(realRoot, folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            ? null : "It is not in Private Flow's models or runtime folder; Private Flow removes only files in its own folders.";
+    }
+    // Why Remove must not delete this runtime folder with its model, or null. It deletes only a folder directly in the data folder's
+    // runtime folder, reached without any link as a model file is, and with no link inside it, so the deletion stays in Private Flow's own
+    // folders. Asked again right before deleting.
+    public static string? RuntimeDeletionRefusal(string folder, string dataRoot)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (!string.Equals(Path.GetDirectoryName(full), Path.Combine(root, "runtime"), StringComparison.OrdinalIgnoreCase))
+            return "It is not in Private Flow's runtime folder; Private Flow removes only files in its own folders.";
+        if (LinkOnPath(root, full) is { } link) return link;
+        if (!Directory.Exists(full)) return "It is not installed.";
+        var inside = new DirectoryInfo(full).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 })
+            .FirstOrDefault(entry => entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || entry.LinkTarget is not null);
+        return inside is null ? null : $"“{inside.Name}” in it is a link to another place; Private Flow removes only files in its own folders.";
+    }
+    // The reason to refuse when the data folder, or a folder or file from it down to path, is a junction or symbolic link; otherwise null.
+    private static string? LinkOnPath(string root, string path)
+    {
         var current = root;
-        foreach (var part in new[] { "" }.Concat(full[(root.Length + 1)..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)))
+        foreach (var part in new[] { "" }.Concat(path[(root.Length + 1)..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)))
         {
             current = part.Length == 0 ? root : Path.Combine(current, part);
             FileSystemInfo info = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
             if (info.Exists && (info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.LinkTarget is not null))
                 return $"“{info.Name}” on its path is a link to another place; Private Flow removes only files in its own folders.";
         }
-        if (!File.Exists(full)) return "It is not installed.";
-        var real = RealPath(full); var realRoot = RealPath(root);
-        return new[] { "models", "runtime" }.Any(folder => real.StartsWith(Path.Combine(realRoot, folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            ? null : "It is not in Private Flow's models or runtime folder; Private Flow removes only files in its own folders.";
+        return null;
+    }
+    public static long FolderBytes(string folder) =>
+        new DirectoryInfo(folder).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 }).Sum(file => file.Length);
+    // A runtime folder RuntimeDeletionRefusal allows, its marker first: a deletion stopped halfway leaves a folder the next setup unpacks again.
+    public static void DeleteRuntime(string folder)
+    {
+        File.Delete(Path.Combine(folder, ".archive-sha256"));
+        Directory.Delete(folder, true);
     }
     // A cancelled download leaves the file it was writing, up to the whole model; it is never used, and the next try starts it again.
     // Only the files of this model's setup go, by name: partial downloads of other files stay.
@@ -123,12 +152,15 @@ internal static class ModelList
 
     // A llama.cpp build with the CUDA back end beside llama-server.exe offloads to the GPU; the processor build cannot.
     public static bool IsCudaBuild(string enginePath) => Path.GetDirectoryName(enginePath) is { } folder && File.Exists(Path.Combine(folder, "ggml-cuda.dll"));
+    // A speech model's GPU memory in the use its row names: the final-pass model with eight beams, the others dictating.
+    public static long GpuMemoryNeeded(ListedModel model) => SpeechRuntime.GpuMemoryNeeded(model.Pinned.Bytes, WhisperShape.OfCatalogueModel(model.Key),
+        model.Key == ModelCatalogue.SpeechFinalPass ? SpeechRuntime.FinalPassBeams : SpeechRuntime.GreedyDecoders);
     // Where the model runs with these settings: the speech engine build in use, the layers the polish and notes servers are started with.
     public static string RunsOn(Settings settings, ListedModel model, bool nvidiaGpu) => model.Use switch
     {
         ModelUse.Speech when !File.Exists(settings.EnginePath) => "Runs on: GPU or processor, as Apply under Speech recognition sets up the speech engine",
         ModelUse.Speech when SpeechSetup.Processor(settings.EnginePath) == "GPU" =>
-            $"Runs on: GPU (the CUDA build of the speech engine is in use), about {SpeechRuntime.Gigabytes(SpeechRuntime.GpuMemoryNeeded(model.Pinned.Bytes))} GB of GPU memory",
+            $"Runs on: GPU (the CUDA build of the speech engine is in use), about {SpeechRuntime.Gigabytes(GpuMemoryNeeded(model))} GB of GPU memory",
         ModelUse.Speech => "Runs on: processor (the processor build of the speech engine is in use)",
         ModelUse.VoiceDetection => "Runs on: processor, always",
         ModelUse.Polish => LocalRewriter.PolishModelGpuLayers == 0 ? "Runs on: processor (llama.cpp processor build, no GPU layers)" : $"Runs on: GPU, {LocalRewriter.PolishModelGpuLayers} layers",
@@ -229,5 +261,23 @@ internal static class ModelList
             return "Its path was entered by hand; Private Flow removes only the models it installed.";
         if (ModelFiles.DeletionRefusal(OwnFile(model), Settings.Root) is { } unsafeFile) return unsafeFile;
         return null;
+    }
+    // The folder setup-rewrite.ps1 unpacks llama.cpp into for a language model. A speech model has none of its own: the speech engine
+    // stays for the dictation model, which Remove always keeps.
+    public static string? RuntimeFolder(ListedModel model) => model.Use switch
+    {
+        ModelUse.Polish => Path.Combine(Settings.Root, "runtime", "rewrite"),
+        ModelUse.Notes => Path.Combine(Settings.Root, "runtime", "notes"),
+        _ => null
+    };
+    // The runtime folder Remove deletes with the model, or null: its own folder, when it is there, may be deleted, and neither the speech
+    // engine nor the other installed language model runs from it.
+    public static string? RuntimeToRemove(Settings settings, ListedModel model)
+    {
+        if (RuntimeFolder(model) is not { } folder || !Directory.Exists(folder) || ModelFiles.RuntimeDeletionRefusal(folder, Settings.Root) is not null) return null;
+        var engines = All.Where(other => other != model && other.Use is ModelUse.Polish or ModelUse.Notes && IsInstalled(settings, other))
+            .Select(other => other.Use == ModelUse.Polish ? settings.LocalRewriteEnginePath : settings.MeetingNotesEnginePath).Append(settings.EnginePath);
+        var real = ModelFiles.RealPath(folder) + Path.DirectorySeparatorChar;
+        return engines.Any(engine => engine.Length > 0 && ModelFiles.RealPath(engine).StartsWith(real, StringComparison.OrdinalIgnoreCase)) ? null : folder;
     }
 }

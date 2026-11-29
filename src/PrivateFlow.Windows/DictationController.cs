@@ -26,6 +26,8 @@ internal interface IDictationView
     void ShowFileTranscription();
     void ShowIdle();
     void ShowResult(string original, string final);
+    // The memo list changed.
+    void ShowMemos();
     void OpenPage(string title);
     // Runs the setup of Local polish where its progress shows.
     void SetUpLocalPolish();
@@ -62,6 +64,12 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     private SilenceWatch? silence;
     // The shortcut that started a hold-to-talk dictation; null in toggle and when started otherwise.
     private ActivationShortcut? heldShortcut;
+    // For the start of the Local polish server while this dictation records: where it would run, whether the speech model has loaded and
+    // whether the start was asked for.
+    private bool polishOnGpu, speechModelLoaded, polishStartRequested;
+    // This dictation is a voice memo: saved to the memo list, never pasted and never put on the clipboard.
+    private bool memo;
+    public VoiceMemos Memos { get; } = new(Settings.Root);
     public DictationResult? LastResult { get; private set; }
     public IReadOnlyList<TranscriptSegment>? LastFileSegments { get; private set; }
     public bool IsRecording => DictationTable.IsRecording(state);
@@ -77,6 +85,12 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     {
         var pressed = DictationTable.Pressed(state, heldShortcut, shortcut, shortcut is { } keys && Native.Held(keys));
         if (Handle(pressed).Actions.HasFlag(DictationActions.Start)) Start(false, shortcut);
+    }
+    // The memo shortcut or New memo: starts a memo from idle; while a dictation or memo records, a press like any other.
+    public void ToggleMemo(ActivationShortcut? shortcut = null)
+    {
+        var pressed = DictationTable.Pressed(state, heldShortcut, shortcut, shortcut is { } keys && Native.Held(keys));
+        if (Handle(pressed).Actions.HasFlag(DictationActions.Start)) Start(false, shortcut, true);
     }
     public Task CancelAsync() => Handle(DictationEvent.Cancel).Done;
     public Task QuitAsync() => Handle(DictationEvent.Quit).Done;
@@ -148,7 +162,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     {
         if (recorder is null) return;
         var elapsed = recorder.Seconds;
-        view.ShowStatus($"Recording • {elapsed:0}s • Esc cancels");
+        view.ShowStatus($"{(memo ? "Recording a memo" : "Recording")} • {elapsed:0}s • Esc cancels");
         while (recorder.TryReadLevel(out var level))
         {
             hud?.PushLevel(level);
@@ -167,15 +181,24 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         if (Native.Down(0x1b)) Handle(DictationEvent.Escape);
         else if (!Native.Held(held)) Handle(DictationEvent.Release);
     }
-    public void Start(bool explicitProfile = false, ActivationShortcut? shortcut = null)
+    // Called on every timer tick of a recording: starts the Local polish server once PolishWarmStart allows it for this dictation, so its
+    // polish need not wait for the model to load. Tried again on later ticks while another task holds the local models.
+    public void StartPolishEarly()
+    {
+        if (polishStartRequested || state != DictationState.Recording || recorder is not { } recording || sessionSettings is not { } snapshot) return;
+        var facts = new PolishWarmStartFacts(snapshot.OutputStyle, snapshot.LiteralMode, heldShortcut is not null, TimeSpan.FromSeconds(recording.Seconds),
+            polishOnGpu, speechModelLoaded, LocalRewriter.Running is not null);
+        if (PolishWarmStart.Starts(facts)) polishStartRequested = LocalRewriter.TryStartPolishEarly(snapshot);
+    }
+    public void Start(bool explicitProfile = false, ActivationShortcut? shortcut = null, bool asMemo = false)
     {
         if (App.DiagnosticMode) { view.ShowStatus("Diagnostic instance: capture and insertion disabled."); return; }
         // The test build plays the next clip of its audio library in place of the microphone.
-        _ = StartAsync(explicitProfile, shortcut, App.LibraryAudio is { } library ? library.Open : microphoneId => new AudioRecorder(devices.Open(microphoneId)));
+        _ = StartAsync(explicitProfile, shortcut, App.LibraryAudio is { } library ? library.Open : microphoneId => new AudioRecorder(devices.Open(microphoneId)), asMemo: asMemo);
     }
     // The verification passes a synthetic source for the microphone. stage hears "pill" once the pill has its frame, before the start
     // checks whether it was ended meanwhile, and "recording" once the microphone records.
-    internal async Task StartAsync(bool explicitProfile, ActivationShortcut? shortcut, Func<string, IAudioSource> openMicrophone, Action<string>? stage = null)
+    internal async Task StartAsync(bool explicitProfile, ActivationShortcut? shortcut, Func<string, IAudioSource> openMicrophone, Action<string>? stage = null, bool asMemo = false)
     {
         if (state != DictationState.Idle) return;
         if (view.Updating)
@@ -197,18 +220,23 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             if (!view.WindowShowing) tray.ShowBalloon(5000, "Private Flow", "Dictation did not start: no microphone is selected.", Forms.ToolTipIcon.Warning);
             return;
         }
-        // Read before the pill shows; the pill never takes the focus or the foreground, so it could not change the target anyway.
-        var target = Native.CaptureTarget();
+        // Read before the pill shows; the pill never takes the focus or the foreground, so it could not change the target anyway. A memo
+        // has no target window, so no application's profile applies to it either.
+        var target = asMemo ? default : Native.CaptureTarget();
         var snapshot = view.DictationPreferences();
-        var matching = MatchProfile(target);
+        var matching = asMemo ? null : MatchProfile(target);
         if (!explicitProfile && matching is not null) snapshot.ApplyProfile(matching, false);
         if (!System.IO.File.Exists(settings.EnginePath) || !System.IO.File.Exists(settings.ModelPath)) { view.SpeechNotSetUp(); return; }
         session = policy.Begin(target);
         ClearOwnNotices();
         sessionSettings = snapshot;
-        LastClip = null;
-        kept = snapshot.KeepDictationClips ? new KeptAudio() : null;
+        memo = asMemo;
+        // A memo leaves the last dictation, its clip and the composer as they are.
+        if (!asMemo) LastClip = null;
+        kept = snapshot.KeepDictationClips && !asMemo ? new KeptAudio() : null;
         heldShortcut = snapshot.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? shortcut : null;
+        polishOnGpu = snapshot.OutputStyle == OutputStyle.LocalPolish && LocalRewriter.PolishRunsOnGpu(snapshot);
+        speechModelLoaded = polishStartRequested = false;
         cancellation = new CancellationTokenSource();
         var started = session;
         var token = cancellation.Token;
@@ -219,6 +247,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             if (memory is null) view.Notices.Clear(GpuMemoryKey);
             else view.Notices.Raise(new(GpuMemoryKey, NoticeKind.Warning, "GPU memory is low", SpeechRuntime.GpuMemoryLowLoading(memory) + "."));
         });
+        void SpeechModelLoaded() => dispatcher.BeginInvoke(() => { if (policy.IsCurrent(started)) speechModelLoaded = true; });
         // The pill is the only sign of the press while the window is hidden. Opening the microphone holds this thread, longest at the
         // first press, so the pill shows first, dimmed as "starting" until the microphone records, and gets its frame drawn. From the
         // pill on, the start ends as a recording does: Escape and Cancel work and preferences wait, before the yield.
@@ -241,7 +270,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             stage?.Invoke("recording");
             // A cold speech worker is a new process; started off this thread, it does not hold the interface.
             var keeping = kept;
-            speechTask = Task.Run(() => ConsumeAsync(recording.Chunks, () => recording.Seconds, snapshot, token, LoadingWithLowMemory, keeping));
+            speechTask = Task.Run(() => ConsumeAsync(recording.Chunks, () => recording.Seconds, snapshot, token, LoadingWithLowMemory, keeping, SpeechModelLoaded));
             _ = ObserveSpeechAsync(speechTask, started);
         }
         catch (Exception ex)
@@ -293,6 +322,13 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             if (waited && note is not null && !skip.IsCancellationRequested && policy.IsCurrent(operation)) tray.ShowBalloon(5000, "Private Flow", note, Forms.ToolTipIcon.Info);
             if (!policy.IsCurrent(operation) || token.IsCancellationRequested) return;
             result = result with { GpuMemoryNote = GpuMemoryNote() };
+            if (memo)
+            {
+                ShowNotices(result);
+                if (DictationTable.Insertion(skip.IsCancellationRequested, final, sessionSettings!.AutoInsert, waited, memo: true) == DictationInsertion.SaveMemo) SaveMemo(result);
+                else { view.ShowStatus("Ready"); Report(OutcomeKey, NoticeKind.Note, "No text recognized", "No memo was saved."); }
+                return;
+            }
             LastResult = result;
             LastFileSegments = null;
             // Kept only with a language the clip can carry; a dictation whose language stayed undetermined is not offered.
@@ -366,11 +402,31 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         finally { speechTask = null; recording.Dispose(); Handle(DictationEvent.Ended); }
         Conclude(then);
     }
+    // A memo that cannot be written stays in memory and on the Dictate page, as a dictation that was not pasted does.
+    private void SaveMemo(DictationResult result)
+    {
+        try
+        {
+            Memos.Add(result.Final, DateTimeOffset.Now);
+            view.ShowMemos();
+            view.ShowStatus("Memo saved.");
+            if (!view.WindowShowing) tray.ShowBalloon(2500, "Private Flow", "Memo saved. Open Private Flow to see it.", Forms.ToolTipIcon.None);
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            LastResult = result; LastFileSegments = null; LastClip = null;
+            view.ShowResult(result.Original, result.Final);
+            view.ShowStatus("Ready");
+            Report(FailedKey, NoticeKind.Error, "Memo not saved", "Its text is on the Dictate page instead. " + ex.Message);
+            if (!view.WindowShowing) tray.ShowBalloon(5000, "Private Flow", "The memo could not be saved. Open Private Flow to copy its text.", Forms.ToolTipIcon.Warning);
+        }
+    }
     public async Task TranscribeFileAsync(string path)
     {
         var snapshot = view.DictationPreferences();
-        LastClip = null;
+        // A file chosen while a dictation or memo runs is refused and leaves it as it is; only StartAsync sets memo.
         if (!Handle(DictationEvent.FileChosen).Actions.HasFlag(DictationActions.TranscribeFile)) return;
+        LastClip = null;
         cancellation = new(); view.ShowFileTranscription(); ClearOwnNotices();
         var token = cancellation.Token;
         try
@@ -383,7 +439,9 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             view.Notices.Clear(QueuedKey);
             token.ThrowIfCancellationRequested(); processed = processed with { GpuMemoryNote = GpuMemoryNote() }; LastResult = processed; LastFileSegments = result.Segments;
             view.ShowResult(processed.Original, processed.Final);
-            if (model.Fallback.Length > 0) Report(ModelFallbackKey, NoticeKind.Warning, "Transcribed with another model", model.Fallback);
+            if (SpeechRuntime.FinalModelNote(model.Fallback, model.Name, result.Beams) is { Length: > 0 } modelNote)
+                Report(ModelFallbackKey, model.Fallback.Length > 0 ? NoticeKind.Warning : NoticeKind.Note,
+                    model.Fallback.Length > 0 ? "Transcribed with another model" : "Transcribed with fewer beams", modelNote);
             ShowNotices(processed);
             view.ShowStatus("File ready to review.");
         }
@@ -428,15 +486,17 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         cancelShortcut = null;
     }
     // Transcribes a dictation's windows as the recording delivers them; seconds is the recorded length once the chunks end.
-    // loadingWithLowMemory hears the GPU memory when the model loads into too little of it, and null once the load is done.
+    // loadingWithLowMemory hears the GPU memory when the model loads into too little of it, and null once the load is done; modelLoaded
+    // hears when the model has loaded.
     internal static async Task<SpeechResult> ConsumeAsync(System.Threading.Channels.ChannelReader<AudioChunk> chunks, Func<double> seconds, Settings snapshot, CancellationToken token,
-        Action<GpuMemory?>? loadingWithLowMemory = null, KeptAudio? kept = null)
+        Action<GpuMemory?>? loadingWithLowMemory = null, KeptAudio? kept = null, Action? modelLoaded = null)
     {
         // The model loads while the user speaks: a dictation shorter than a window sends its only chunk at the stop. A load that
         // fails, such as when another program holds the GPU memory, ends the recording at once with its reason; chunks wait meanwhile.
         var spilling = false;
         await WhisperEngine.LoadAsync(snapshot, token, memory => { spilling = true; loadingWithLowMemory?.Invoke(memory); });
         if (spilling) loadingWithLowMemory?.Invoke(null);
+        modelLoaded?.Invoke();
         var segments = new List<TranscriptSegment>();
         var languages = new Dictionary<string, double>();
         await foreach (var chunk in chunks.ReadAllAsync(token))

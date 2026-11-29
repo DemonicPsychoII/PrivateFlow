@@ -1,0 +1,65 @@
+{
+  "Id": "safety-review",
+  "Name": "Safety review",
+  "Description": "The hazards raised, their mitigations and the open items with their owners.",
+  "RuleCaveat": "Built by rules on this PC, without a model. Listed open items are usually right, but some are missing; hazards and mitigations are only sentences with words such as “overdose” or “alarm”, so many are missing, mostly those said in other words, and they are no hazard analysis. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date is only words of the task's own rows.",
+  "RuleNotice": "Built by rules on this PC without a model. It misses many hazards and mitigations, mostly those said in other words, and is no hazard analysis.",
+  "ModelCaveat": "These notes are no hazard analysis: they list only the hazards and mitigations said in the meeting, and the model can miss some.",
+  "Sections": [
+    {
+      "Key": "hazards", "Kind": "points", "Rules": "cues", "Questions": true, "Point": "hazard", "Points": "hazards",
+      "Heading": "Hazards", "RuleHeading": "Hazard candidates — verify against the cited rows",
+      "Instruction": "hazards and hazardous situations someone raised: what could harm a patient, a user or the system, and how, also one raised as a question or called no hazard on its own, and a safeguard someone said is missing, switched off, bypassed, still open or does not work. Only what was said; never add hazards of your own.",
+      "Cues": [
+        "hazard*", "harm", "harms", "harmed", "harmful", "injur*", "hurt", "burn", "burns", "electric shock", "overheat*", "overdose", "underdose", "too much", "too little", "wrong dose",
+        "unsafe", "failure mode", "single fault", "malfunction*", "fatal", "dangerous", "danger", "free flow", "occlusion", "leakage current", "misdiagnos*", "too high", "too low", "without warning",
+        "gefährdung*", "gefahr", "gefahren", "gefährlich", "schaden", "verletz*", "verbrenn*", "stromschlag", "überhitz*", "überdosis", "überdosierung", "unterdosierung", "zu viel", "zu wenig", "falsche dosis",
+        "fehlfunktion*", "fehlerfall", "einfehlerfall", "erstfehler", "tödlich", "ableitstrom", "okklusion", "zu hoch", "zu niedrig", "ohne warnung",
+        "peligro", "peligros", "peligroso", "peligrosa", "daño*", "lesión", "lesiones", "quemadura*", "descarga eléctrica", "sobrecalent*", "sobredosis", "infradosis", "demasiado", "dosis incorrecta",
+        "mal funcionamiento", "modo de fallo", "fallo único", "mortal", "corriente de fuga", "oclusión", "sin aviso"
+      ]
+    },
+    {
+      "Key": "mitigations", "Kind": "points", "Rules": "cues", "Point": "mitigation", "Points": "mitigations",
+      "Heading": "Mitigations", "RuleHeading": "Mitigation candidates — verify against the cited rows",
+      "Instruction": "risk control measures named for a hazard, in place or planned, with the hazard they address where it was said; never a measure someone said is missing, switched off, bypassed, still open or does not work, which is a hazard.",
+      "Cues": [
+        "mitigat*", "to prevent", "prevents", "safeguard*", "interlock*", "watchdog", "alarm*", "shuts off", "shut off", "shuts down", "cut-off", "cutoff", "fail-safe", "failsafe",
+        "redundan*", "second sensor", "plausibility check", "self-test", "risk control", "control measure", "safety margin", "threshold*", "upper limit", "limits the", "instructions for use", "warning label",
+        "maßnahme*", "verhinder*", "absicher*", "verriegelung", "grenzwert*", "abschalt*", "zweiter sensor", "zweite sensor", "zweiten sensor", "zweitem sensor", "plausibilitätsprüfung", "selbsttest",
+        "risikobeherrschung", "sicherheitsabstand", "gebrauchsanweisung", "warnhinweis",
+        "mitiga*", "para evitar", "evita", "salvaguarda*", "enclavamiento", "alarma*", "apaga*", "corta el", "segundo sensor", "comprobación de plausibilidad", "autoprueba",
+        "control del riesgo", "medida de control", "margen de seguridad", "umbral*", "límite superior", "instrucciones de uso", "advertencia"
+      ],
+      "NegatedIn": "hazards",
+      "Negations": [
+        "no", "not", "never", "nothing", "nobody", "none", "neither", "nor", "without", "cannot", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't", "weren't",
+        "haven't", "hasn't", "hadn't", "won't", "wouldn't", "can't", "couldn't", "shouldn't", "mustn't", "lack*", "missing", "absent", "absence", "broken", "defective", "faulty",
+        "disabl*", "deactivat*", "bypass*", "switched off", "turned off", "fail", "fails", "failed", "failing", "stopped working", "still open", "threshold is too", "thresholds are too",
+        "is off", "are off", "was off", "were off", "been off", "be off", "'s off", "is dead", "are dead", "was dead", "were dead", "been dead", "be dead", "'s dead", "went dead", "goes dead",
+        "stop working", "stops working", "broke", "inoperative", "inoperable", "inactive", "non-functional", "nonfunctional", "out of order", "out of service", "removed", "unplug*", "disconnected",
+        "still off", "remain off", "remains off", "remained off", "stay off", "stays off", "stayed off",
+        "mute", "mutes", "muted", "muting", "silenc*", "suppressed", "untested", "defeat*", "ignor*", "optional*", "dropped", "too quiet", "too late",
+        "nicht", "kein*", "nichts", "niemand", "nie", "niemals", "ohne", "fehlt", "fehlen", "fehlte", "fehlten", "gefehlt", "fehlend*", "fehlgeschlagen", "schlug fehl", "mangel*",
+        "defekt*", "kaputt*", "deaktivier*", "umgangen", "umgehen", "umgeht", "umgehbar", "ausgefallen", "ausfällt", "ausfallen", "fällt aus", "fallen aus", "fiel aus", "fielen aus", "versag*",
+        "abgeschaltet", "ausgeschaltet", "noch offen", "grenzwert ist zu", "grenzwerte sind zu",
+        "ist aus", "sind aus", "war aus", "waren aus", "bleibt aus", "bleiben aus", "blieb aus", "blieben aus", "inaktiv", "inaktive", "inaktiven", "inaktiver", "inaktives", "inaktivem",
+        "außer betrieb", "ausser betrieb", "tot", "entfernt", "ausgesteckt", "abgesteckt", "auf zu funktionieren", "aufgehört zu funktionieren",
+        "ist nun aus", "ist jetzt aus", "ist noch aus", "sind nun aus", "sind jetzt aus", "sind noch aus", "immer noch aus",
+        "stumm*", "unterdrückt", "ungetestet", "ungeprüft", "überbrück*", "gestrichen", "weggelassen", "zu leise", "zu spät",
+        "nunca", "jamás", "nada", "nadie", "ningún", "ninguna", "ninguno", "sin", "ni", "tampoco", "falt*", "carec*", "roto", "rota", "rotos", "rotas", "averiad*", "desactiv*", "elud*",
+        "apagad*", "falla", "fallan", "falló", "fallaron", "fallado", "fallaba", "fallar", "pendiente", "umbral es demasiado", "umbrales son demasiado",
+        "inhabilit*", "inactivo", "inactiva", "inactivos", "inactivas", "inoperativ*", "retirad*", "desenchufad*", "desconectad*", "fuera de servicio", "rompió", "rompieron", "averió", "averiaron",
+        "dejó de funcionar", "deja de funcionar", "dejan de funcionar", "dejaron de funcionar", "dejado de funcionar", "dejaba de funcionar",
+        "está muerto", "está muerta", "están muertos", "están muertas", "estaba muerto", "estaba muerta", "estaban muertos", "estaban muertas",
+        "estado muerto", "estado muerta", "estado muertos", "estado muertas",
+        "silenciad*", "suprimid*", "anulad*", "puentead*", "opcional*", "demasiado tarde"
+      ]
+    },
+    {
+      "Key": "openItems", "Kind": "actions", "Rules": "actions", "Point": "open item", "Points": "open items",
+      "Heading": "Open items — check owner and due date against the cited rows", "RuleHeading": "Open items — owner is the speaker or the person addressed, due date only as spoken",
+      "Instruction": "work still to do, such as an analysis, a test or a document update, with its owner. Give owner and due only when the transcript says who does it and by when; otherwise null. Never guess them."
+    }
+  ]
+}

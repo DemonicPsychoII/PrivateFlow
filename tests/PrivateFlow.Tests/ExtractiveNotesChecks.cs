@@ -22,7 +22,7 @@ static class ExtractiveNotesChecks
             string Lines(MeetingDocument document, string heading) => string.Join(" | ", Block(document, heading).Select(line => System.Text.RegularExpressions.Regex.Replace(line, @" \[Sync · [^\]]*\]", "")));
             string Rows(MeetingDocument document, string heading) => string.Join(" | ", Block(document, heading).Select(line =>
                 string.Join(",", System.Text.RegularExpressions.Regex.Matches(line, @" · ([0-9a-f]{32})\]").Select(match => Convert.ToInt32(match.Groups[1].Value, 16)))));
-            const string Decisions = ExtractiveNotes.DecisionsHeading, Actions = ExtractiveNotes.ActionsHeading, Questions = ExtractiveNotes.QuestionsHeading, Times = ExtractiveNotes.TimesHeading, Summary = ExtractiveNotes.SummaryHeading;
+            string Decisions = ExtractiveNotes.DecisionsHeading, Actions = ExtractiveNotes.ActionsHeading, Questions = ExtractiveNotes.QuestionsHeading, Times = ExtractiveNotes.TimesHeading, Summary = ExtractiveNotes.SummaryHeading;
 
             var agreed = new[] { Meeting(("Ana", "Let's ship on Friday."), ("Ben", "Sounds good.")), Meeting(("Petra", "Ich schlage vor, wir liefern am Freitag."), ("Jonas", "Einverstanden.")),
                 Meeting(("Lucía", "Propongo lanzar el viernes."), ("Carmen", "Me parece bien.")) };
@@ -184,8 +184,46 @@ static class ExtractiveNotesChecks
                 && ModelNotes.Fallback(blank, "API timed out.").Contains(ExtractiveNotes.ActionsHeading), "rows the editor emptied are skipped, also in the fallback of model notes");
 
             Same(string.Join(" / ", new[] { "Lumen 2.10 ships on Friday at 9:00.", "Nos vemos a las 12.30 el martes.", "Die Schulung ist am 3. April um 16 Uhr.", "This week or next month.",
-                "Version 4.1.3 runs fine.", "We run version 8.0.10 now.", "Update to 4.1.30 today.", "Der Termin ist am 12.03.2026.", "Let's meet on Thursday at 4 pm." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))),
-                "9:00, Friday / 12:30, martes / 3. April, 16:00 /  /  /  /  / 12.03.2026 / Thursday, 4 pm", "times mentioned are clock times, weekdays and dates; version numbers and vague spans are not");
+                "Version 4.1.3 runs fine.", "We run version 8.0.10 now.", "Update to 4.1.30 today.", "Der Termin ist am 12.03.2026.", "Let's meet on Thursday at 4 pm.",
+                "Send it by 2026-03-12.", "Bis 12.03.2026 bitte.", "Due by 12/03/2026 at 10:30." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))),
+                "9:00, Friday / 12:30, martes / 3. April, 16:00 /  /  /  /  / 12.03.2026 / Thursday, 4 pm / 2026-03-12 / 12.03.2026 / 10:30, 12/03/2026",
+                "times mentioned are clock times, weekdays and dates; version numbers, vague spans and the digits of a numeric date are not");
+            Same(string.Join(" / ", new[] { "By 2026-03-12 500 copies will be ready.", "Upgrade to 8.0.10 1200 users will follow.", "Bis 12.03.2026 1500 Stück.", "Send it at 4:30 a.m.",
+                "Send it at 04:30.", "Um 10:30 am Freitag.", "Um 4 am Montag.", "By March 12, 2027.", "Antes del 12 de marzo de 2027." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))),
+                "2026-03-12 /  / 12.03.2026 / 4:30 a.m. / 04:30 / 10:30, Freitag / Montag / March 12, 2027 / 12 de marzo de 2027",
+                "a masked date or version joins no words into a time, a.m., p.m., a leading zero and the year of a date stay, and the German \"am\" before a day is not a.m.");
+            Same(string.Join(" / ", new[] { "Wir treffen uns um ９ Uhr.", "Bis ９:15.", "Bis ９:１５." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))), "９ Uhr / ９:15 / ",
+                "a time in full-width digits is kept as said instead of being read as a clock time");
+            string TimesByRow(MeetingDocument document) => string.Join(" | ", Block(document, Times).Zip(Rows(document, Times).Split(" | "), (line, row) => row + ": " + line[2..line.IndexOf(" · ", StringComparison.Ordinal)]));
+            Same(string.Join(" / ", new[] { Meeting(("Ana", "The match starts at 8.15."), ("Ben", "8.15, okay.")), Meeting(("Ana", "We ship Lumen 2.10 next week."), ("Ben", "2.10 tomorrow? Okay.")),
+                Meeting(("Ana", "The match starts at 8.15."), ("Ben", "Fine."), ("Ana", "Good."), ("Ben", "Next item."), ("Ana", "8.15 tomorrow?")) }.Select(TimesByRow)),
+                "1: 8:15 | 2: 8:15 /  / 1: 8:15", "a dotted number that repeats a time of the three rows before it is that time; a repeated version stays a version");
+            Same(string.Join(" / ", new[] { Meeting(("Petra", "Das Spiel beginnt um 8.15."), ("Jonas", "Genau, 8.15 morgen.")), Meeting(("Lucía", "El partido empieza a las 8.15."), ("Carmen", "¿8.15 mañana? Vale.")),
+                Meeting(("Ana", "The match starts at 8.15."), ("Ben", "Okay. 8.15 then.")) }.Select(TimesByRow)), "1: 8:15 | 2: 8:15 / 1: 8:15 | 2: 8:15 / 1: 8:15 | 2: 8:15",
+                "a reply that opens with the repeated time or a confirmation word before it lists that time, in English, German and Spanish");
+            Same(string.Join(" / ", new[] { ("Meet at 8:15.", "Install version 8.15 before launch."), ("Meet at 8:15.", "The price is $8.15 per unit."), ("Meet at 8:15.", "The battery reads 8.15 V right now."),
+                ("Meet at 8:15.", "She scored 8.15 points in the final."), ("Meet at 8:15.", "8.15 points? Okay."), ("Meet at 8:15.", "$8.15? Okay."), ("Meet at 8:15.", "Version 8.15, okay."),
+                ("Wir treffen uns um 8:15.", "Installiert bitte Version 8.15 vor dem Start."), ("Wir treffen uns um 8:15.", "Der Akku zeigt 8.15 Volt an."), ("Wir treffen uns um 8:15.", "8.15 Punkte, genau."),
+                ("Wir treffen uns um 8:15.", "8.15 %, ja."), ("Nos vemos a las 8:15.", "Instalad la versión 8.15 antes del lanzamiento."), ("Nos vemos a las 8:15.", "El precio es 8.15 euros por unidad."),
+                ("Nos vemos a las 8:15.", "Sacó 8.15 puntos en la final."), ("Nos vemos a las 8:15.", "Versión 8.15, vale.") }.Select(pair => TimesByRow(Meeting(("Ana", pair.Item1), ("Ben", pair.Item2)))).Distinct()),
+                "1: 8:15", "after a time, a dotted number with a version, currency, unit or score marker or inside a longer sentence stays what it is, in English, German and Spanish");
+            // The rows the meeting evaluation of 2026-11-20 saved for its two confirmation scenarios (findability 410 of 412): someone on the
+            // microphone repeats the time the system channel just said, and Whisper wrote "Eight fifteen tomorrow" as "8.15 tomorrow?".
+            MeetingDocument Recorded(params (string Channel, double Start, double End, string Text)[] recorded) => new() { Title = "Sync", Segments = [.. recorded.Select((row, index) => new MeetingSegment
+                { Id = $"{index + 1:x32}", Start = row.Start, End = row.End, Channel = row.Channel, Speaker = row.Channel == "mic" ? "You" : "Remote speaker", Text = row.Text })] };
+            var showOnSystem = Recorded(("system", 0.25, 3.24, "Good evening. The match starts tomorrow at 8.15."), ("mic", 3.28, 6.28, "8.15 tomorrow? Okay."),
+                ("system", 6.17, 12.1, "the council meets on friday at 12 30. tickets cost 45 euros at the door"), ("mic", 8.28, 9.78, "At 12.30."), ("mic", 12.22, 14.26, "45 euros, vale."),
+                ("system", 14.78, 16.97, "The evening phone starts at 7.40."), ("mic", 17.08, 18.54, "A las 7 y 40, ¿vale?"), ("system", 19.1, 21.02, "Send your questions to the studio by Friday."),
+                ("mic", 21.71, 23.35, "By Friday, okay."), ("mic", 23.35, 25.39, "Let us watch the film then."), ("system", 25.34, 27.75, "Traffic is slow near exit 23 tonight."),
+                ("mic", 27.97, 31.88, "Exit 23, right. We take the other road."));
+            var sharedSystem = Recorded(("system", 0.28, 3.82, "So we should meet tomorrow at 12.30."), ("mic", 3.95, 6.15, "Tomorrow at 12.30? Okay."), ("system", 6.74, 9.02, "Can you say Mina record by Friday?"),
+                ("mic", 6.87, 8.71, "Can you send me a report by Friday?"), ("mic", 9.39, 11.17, "By Friday? Okay."), ("system", 11.74, 13.88, "In sport, the final starts tomorrow at 8.15."),
+                ("mic", 14.53, 16.71, "8.15 tomorrow? Yes."), ("system", 17.08, 20.36, "la película empieza a las 7 y 40"), ("mic", 20.63, 21.97, "A las 7 y 40, vale."),
+                ("system", 22.42, 25.06, "Necesitamos 42 entradas."), ("mic", 25.37, 27.07, "42 entradas, defecto."), ("system", 27.45, 29.89, "Traffic is slow near exit 23 tonight."),
+                ("mic", 27.51, 38.79, "traffic is lonely exit 23 tonight exit 23 right the meeting in the film starts at 12 20. at 12 20 got it"), ("system", 32.41, 36.39, "The meeting in the film starts at 12.20."));
+            Same(TimesByRow(showOnSystem) + " / " + TimesByRow(sharedSystem),
+                "1: 8:15 | 2: 8:15 | 3: 12:30, friday | 4: 12:30 | 6: 7:40 | 7: 7:40 | 8: Friday | 9: Friday / 1: 12:30 | 2: 12:30 | 3: Friday | 4: Friday | 5: Friday | 6: 8:15 | 7: 8:15 | 8: 7:40 | 9: 7:40 | 13: 12:20 | 14: 12:20",
+                "the recorded confirmations of the meeting evaluation list each repeated time at the row that repeats it");
 
             var opening = Meeting(("Ana", "Morning everyone, can you hear me?"), ("Ben", "Yes, loud and clear."), ("Ana", "Today we have three topics: the launch date, the pricing page and the support rota."),
                 ("Ben", "The pricing page still shows the old price of 12 euros."), ("Ana", "Bye."));

@@ -70,6 +70,16 @@ static class SettingsChecks
             var tooLong = PrivateFlow.Windows.Settings.Load().PolishWaitSeconds;
             File.WriteAllText(file, Json(new { SettingsVersion = 5, PolishWaitSeconds = 45 }));
             Check(tooShort == 10 && tooLong == 1800 && PrivateFlow.Windows.Settings.Load().PolishWaitSeconds == 45, "the polish wait stays between 10 seconds and 30 minutes and keeps a value set by hand");
+            File.WriteAllText(file, Json(new { SettingsVersion = 5, Vocabulary = "Codex" }));
+            var beforeKeepWarm = PrivateFlow.Windows.Settings.Load().KeepPolishWarm;
+            File.WriteAllText(file, Json(new { SettingsVersion = 5, KeepPolishWarm = "ForAnHour" }));
+            var unknownKeepWarm = PrivateFlow.Windows.Settings.Load();
+            unknownKeepWarm.KeepPolishWarm = KeepPolishWarm.UntilQuit; unknownKeepWarm.SaveAs(unknownKeepWarm);
+            Check(beforeKeepWarm == KeepPolishWarm.FiveMinutes && new PrivateFlow.Windows.Settings().KeepPolishWarm == KeepPolishWarm.FiveMinutes
+                && unknownKeepWarm.KeepPolishWarm == KeepPolishWarm.UntilQuit && File.ReadAllText(file).Contains("\"KeepPolishWarm\": \"UntilQuit\"") && PrivateFlow.Windows.Settings.Load().KeepPolishWarm == KeepPolishWarm.UntilQuit,
+                "settings from before Keep Local polish warm keep the polish server five minutes, as before; a choice stored by name survives restart");
+            File.WriteAllText(file, Json(new { SettingsVersion = 5, KeepPolishWarm = "ForAnHour" }));
+            Check(PrivateFlow.Windows.Settings.Load().KeepPolishWarm == KeepPolishWarm.FiveMinutes, "a keep-warm time this version does not know, such as one of a newer version, means five minutes");
             File.WriteAllText(file, "{\"SettingsVersion\":5,\"Vocabulary\":null,\"MeetingVocabulary\":\" , ;\"}");
             Check(PrivateFlow.Windows.Settings.Load().Vocabulary == "", "an empty or missing vocabulary stays empty");
             File.WriteAllText(file, Json(new { SettingsVersion = 5, Vocabulary = "Claude Code,Codex ; GPT, Zoë" }));
@@ -85,6 +95,33 @@ static class SettingsChecks
             File.WriteAllText(file, "{\"SettingsVersion\":5,\"MeetingShortcutModifiers\":0,\"MeetingShortcutKey\":65,\"SystemAudioColor\":null}");
             settings = PrivateFlow.Windows.Settings.Load();
             Check(settings is { MeetingShortcutKey: 0, SystemAudioColor: SystemAudioColors.Default }, "an invalid meeting shortcut is dropped and a missing colour recovers");
+            Check(new PrivateFlow.Windows.Settings() is { MemoShortcutKey: 0, MemoShortcutModifiers: 0 }, "the memo shortcut is not set by default");
+            File.WriteAllText(file, "{\"SettingsVersion\":5,\"MeetingShortcutModifiers\":2,\"MeetingShortcutKey\":77,\"MemoShortcutModifiers\":2,\"MemoShortcutKey\":78}");
+            Check(PrivateFlow.Windows.Settings.Load() is { MemoShortcutModifiers: 2, MemoShortcutKey: 0x4e, MeetingShortcutKey: 0x4d }, "a memo shortcut survives restart beside the meeting shortcut");
+            foreach (var (stored, description) in new[] { ("\"ShortcutModifiers\":3,\"ShortcutKey\":32,\"MemoShortcutModifiers\":3,\"MemoShortcutKey\":32", "equal to the dictation shortcut"),
+                ("\"MeetingShortcutModifiers\":2,\"MeetingShortcutKey\":77,\"MemoShortcutModifiers\":2,\"MemoShortcutKey\":77", "equal to the meeting shortcut"),
+                ("\"MemoShortcutModifiers\":1,\"MemoShortcutKey\":115", "that this version refuses (Alt + F4)") })
+            {
+                File.WriteAllText(file, "{\"SettingsVersion\":5," + stored + "}");
+                var loaded = PrivateFlow.Windows.Settings.Load();
+                Check(loaded is { MemoShortcutKey: 0, MemoShortcutModifiers: 0 } && loaded.DroppedShortcuts.Count == (description.StartsWith("that") ? 1 : 0), $"a memo shortcut {description} is dropped");
+            }
+            File.WriteAllText(file, "{\"SettingsVersion\":5,\"MarkShortcutModifiers\":2,\"MarkShortcutKey\":78,\"MemoShortcutModifiers\":2,\"MemoShortcutKey\":78}");
+            Check(PrivateFlow.Windows.Settings.Load() is { MemoShortcutKey: 0, MemoShortcutModifiers: 0, MarkShortcutModifiers: 2, MarkShortcutKey: 0x4e, DroppedShortcuts.Count: 0 },
+                "a memo shortcut equal to the mark shortcut is dropped, as one equal to the meeting shortcut is, and the mark shortcut, which came first, stays");
+            // Each of the four shortcut fields refuses the combination another one shows and names that one; its own combination and one no
+            // field shows are free.
+            var fieldShortcuts = new (string Owner, ActivationShortcut Shortcut)[] { (PrivateFlow.Windows.PreferenceSections.DictationOwner, new(0, 0x74)),
+                (PrivateFlow.Windows.PreferenceSections.MeetingOwner, new(0, 0x75)), (PrivateFlow.Windows.PreferenceSections.MarkOwner, new(0, 0x76)),
+                (PrivateFlow.Windows.PreferenceSections.MemoOwner, new(0, 0x77)) };
+            string? TakenBy(string field, ActivationShortcut candidate) => PrivateFlow.Windows.PreferenceSections.ShortcutTakenBy(field, candidate,
+                fieldShortcuts[0].Shortcut, fieldShortcuts[1].Shortcut, fieldShortcuts[2].Shortcut, fieldShortcuts[3].Shortcut);
+            var wronglyNamed = (from field in fieldShortcuts from other in fieldShortcuts
+                                let expected = other.Owner == field.Owner ? null : other.Owner
+                                where TakenBy(field.Owner, other.Shortcut) != expected
+                                select $"{field.Owner} given {other.Owner}").Concat(fieldShortcuts.Where(field => TakenBy(field.Owner, new(0, 0x7b)) is not null).Select(field => field.Owner + " given F12")).ToList();
+            Check(wronglyNamed.Count == 0 && PrivateFlow.Windows.PreferenceSections.ShortcutTakenBy(PrivateFlow.Windows.PreferenceSections.MemoOwner, new(0, 0x76), new(0, 0x74), null, null, null) is null,
+                $"the dictation, meeting, mark and memo shortcut fields each refuse the combinations of the other three, named, and an unset shortcut takes none ({string.Join("; ", wronglyNamed)})");
             File.WriteAllText(file, "{\"SettingsVersion\":5,\"ShortcutModifiers\":3,\"ShortcutKey\":77,\"MeetingShortcutModifiers\":1,\"MeetingShortcutKey\":115}");
             settings = PrivateFlow.Windows.Settings.Load();
             Check(settings is { ShortcutModifiers: 3, ShortcutKey: 0x4d, MeetingShortcutKey: 0 } && settings.DroppedShortcuts.SequenceEqual([("the meeting shortcut", new ActivationShortcut(1, 0x73))]),
@@ -237,6 +274,7 @@ static class SettingsChecks
                     (PrivateFlow.Windows.PreferenceSections.Audio, shown => shown.MicrophoneId = "usb"),
                     (PrivateFlow.Windows.PreferenceSections.Shortcuts, shown => shown.ShortcutBehavior = ShortcutBehavior.HoldToTalk),
                     (PrivateFlow.Windows.PreferenceSections.Shortcuts, shown => shown.MeetingShortcutKey = 0x4d),
+                    (PrivateFlow.Windows.PreferenceSections.Shortcuts, shown => shown.MemoShortcutKey = 0x4e),
                     (PrivateFlow.Windows.PreferenceSections.LanguageAndPasting, shown => shown.Language = "de"),
                     (PrivateFlow.Windows.PreferenceSections.TextStyle, shown => shown.PolishWaitSeconds = 30),
                     (PrivateFlow.Windows.PreferenceSections.Profiles, shown => shown.Profiles[0].Literal = true),
@@ -244,6 +282,7 @@ static class SettingsChecks
                     (PrivateFlow.Windows.PreferenceSections.Models, shown => shown.LocalPolishModel = LocalPolishModel.MeetingNotesModel),
                     (PrivateFlow.Windows.PreferenceSections.MeetingDefaults, shown => shown.MeetingRetentionDays = 45),
                     (PrivateFlow.Windows.PreferenceSections.SpeechRecognition, shown => shown.KeepModelWarm = false),
+                    (PrivateFlow.Windows.PreferenceSections.SpeechRecognition, shown => shown.KeepPolishWarm = KeepPolishWarm.ThirtyMinutes),
                     (PrivateFlow.Windows.PreferenceSections.Vocabulary, shown => shown.Vocabulary = "Qwen"),
                 };
                 var each = sections.Select(entry => { var shown = stored.Snapshot(); entry.Change(shown); return (entry.Section, Changed: PrivateFlow.Windows.PreferenceSections.Changed(shown, stored)); }).ToList();
@@ -432,8 +471,6 @@ static class SettingsChecks
         Check(SpeechRuntime.BlockedMessage("ggml.dll").Contains("Smart App Control") && SpeechRuntime.BlockedMessage("ggml.dll").Contains("ggml.dll"), "a blocked runtime names Smart App Control and the file");
         Check(SpeechRuntime.ProcessingFailedMessage(-7).Contains("decoder memory could not be allocated") && SpeechRuntime.ProcessingFailedMessage(-6) == "Local speech processing failed (whisper code -6).",
             "a failed decode says when the decoder memory was missing and gives Whisper's code otherwise");
-        Check(SpeechRuntime.GpuMemoryNeeded(3_095_033_483) is > 4_520_000_000 and < 4_700_000_000 && SpeechRuntime.GpuMemoryNeeded(874_188_075) is > 1_210_000_000 and < 1_400_000_000,
-            "the GPU memory a model needs covers what large-v3 with its beam cache and large-v3-turbo-q8_0 took when measured");
         Check(SpeechRuntime.Gigabytes(500_000_000) is "0.5" or "0,5" && SpeechRuntime.Gigabytes(8_589_000_000) is "8.6" or "8,6", "GPU memory is shown in gigabytes with one decimal");
     }
 

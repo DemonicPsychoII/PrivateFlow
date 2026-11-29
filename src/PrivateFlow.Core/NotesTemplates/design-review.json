@@ -1,0 +1,40 @@
+{
+  "Id": "design-review",
+  "Name": "Design review",
+  "Description": "What the review decided, the open questions, the risks raised and the action items.",
+  "RuleCaveat": "Built by rules on this PC, without a model. Listed action items are usually right, but some are missing; decisions and open questions are only candidates and most are missing; risks are only sentences with words such as “risk” or “concern”, so some are missing. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date is only words of the task's own rows.",
+  "RuleNotice": "Built by rules on this PC without a model. It misses most decisions and open questions, and risks said without words such as “risk” or “concern”.",
+  "Sections": [
+    {
+      "Key": "decisions", "Kind": "points", "Rules": "decisions", "Point": "decision", "Points": "decisions",
+      "Heading": "Decisions", "RuleHeading": "Decision candidates — verify against the cited rows",
+      "Instruction": "what the reviewers decided or agreed on about the design, not proposals that were left open."
+    },
+    {
+      "Key": "openQuestions", "Kind": "points", "Rules": "openQuestions", "Point": "open question", "Points": "open questions",
+      "Heading": "Open questions", "RuleHeading": "Open question candidates — verify against the cited rows",
+      "Instruction": "questions raised and not answered in the review."
+    },
+    {
+      "Key": "risks", "Kind": "points", "Rules": "cues", "Point": "risk", "Points": "risks",
+      "Heading": "Risks", "RuleHeading": "Risk candidates — verify against the cited rows",
+      "Instruction": "risks, concerns and weak points of the design that someone raised, with what they could cause. Only what was said; never add risks of your own.",
+      "Cues": [
+        "risk*", "concern*", "worried", "worry", "worries", "could break", "might break", "may break", "could fail", "might fail", "may fail", "fails if", "breaks if",
+        "downside", "trade-off", "tradeoff", "regression", "bottleneck", "single point of failure", "race condition", "edge case", "deadlock", "memory leak*", "overflow*",
+        "won't scale", "doesn't scale", "fragile", "brittle", "vulnerab*",
+        "risiko", "risiken", "riskant", "bedenken", "sorge", "sorgen", "könnte brechen", "könnte ausfallen", "fällt aus", "nachteil", "engpass", "flaschenhals", "speicherleck*", "skaliert nicht", "überlauf*",
+        "riesgo*", "arriesgado", "preocupa*", "podría fallar", "puede fallar", "podría romper", "desventaja", "cuello de botella", "condición de carrera", "fuga de memoria", "fugas de memoria", "no escala", "desbord*"
+      ],
+      "NotCues": [
+        "regression test*", "as far as i am concerned", "as far as i'm concerned", "as far as we are concerned", "as far as we're concerned", "overflow menu",
+        "sorge dafür", "sorgen dafür", "sorgt dafür", "überlaufmenü", "menú de desbordamiento"
+      ]
+    },
+    {
+      "Key": "actionItems", "Kind": "actions", "Rules": "actions", "Point": "action item", "Points": "action items",
+      "Heading": "Action items — check owner and due date against the cited rows", "RuleHeading": "Action items — owner is the speaker or the person addressed, due date only as spoken",
+      "Instruction": "tasks someone takes on. Give owner and due only when the transcript says who does it and by when; otherwise null. Never guess them."
+    }
+  ]
+}

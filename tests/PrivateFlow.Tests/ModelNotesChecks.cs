@@ -27,6 +27,9 @@ static class ModelNotesChecks
                 """, planning, "test-model");
             Check(written.Dropped == 5 && written.Text.StartsWith("Written by the model test-model from the transcript. Check every point against the transcript before relying on it.\n5 points without a matching transcript row were left out.\n\nSummary\nThe team planned the Lumen release. Ben reports at 12:30.\n\n")
                 && !new[] { "Hire two people", "Invented", "No source", "Who reviews" }.Any(written.Text.Contains), "points citing no row, an invented or malformed timestamp are dropped and counted");
+            var fullWidthCitation = ModelNotes.Read("""{"summary": [], "decisions": [{"text": "Ship Lumen on Friday.", "citations": ["[00:05]"]}, {"text": "Hire two people.", "citations": ["[０:05]"]}], "actionItems": [], "openQuestions": [], "timesMentioned": []}""", planning, "test-model");
+            Check(fullWidthCitation.Dropped == 1 && fullWidthCitation.Text.Contains("- Ship Lumen on Friday.") && !fullWidthCitation.Text.Contains("Hire two people"),
+                "a timestamp in full-width digits cites no row: its point is dropped and counted, and the other points are read");
             Check(written.Text.Contains($"Decisions\n- Ship Lumen on Friday. {Citation(1)} {Citation(2)}\n\n") && written.Text.Contains($"Action items — check owner and due date against the cited rows\n- Send the report. · Owner: Ben · Due: 12:30 {Citation(0)}\n\n")
                 && written.Text.Contains("Open questions\nNone identified.\n\n") && written.Text.EndsWith($"Times mentioned\n- 12:30 · Report due. {Citation(0)}"), "kept points carry the app's citation of every row at their timestamp");
             void Unusable(string answer, string reason, string description)
@@ -114,6 +117,108 @@ static class ModelNotesChecks
         }
     }
 
+    public static void VerifyDueDates()
+    {
+        // A model's due date stays only where the rows its action cites name that day or time, resolved against the day of the meeting.
+        {
+            var thursday = new DateOnly(2026, 11, 19); var friday = thursday.AddDays(1);
+            bool Supports(string due, string row, DateOnly? day = null) => DueDates.Supported(due, [row], day ?? thursday);
+            Check(Supports("Friday", "I'll send the report by Friday.") && Supports("Friday", "Schickst du mir die Liste bis Freitag?") && Supports("Friday", "Confirmo la reserva antes del viernes.")
+                && Supports("by Friday", "Am Freitagabend ist alles fertig.") && !Supports("Monday", "I'll book the room on Friday.") && !Supports("Montag", "Lo entrego el viernes."),
+                "a weekday in a cited row supports the same weekday in any of the three languages; another weekday does not");
+            Check(Supports("tomorrow", "Ich mache das morgen.") && Supports("Friday", "Ich mache das morgen.") && Supports("Friday", "Mañana lo tienes.")
+                && Supports("Saturday", "Pasado mañana la tienes.") && Supports("the day after tomorrow", "Übermorgen schicke ich sie.") && !Supports("Saturday", "I'll do it tomorrow.")
+                && !Supports("Friday", "I'll do it today.") && Supports("today", "Heute noch.", friday),
+                "a relative day resolves against the meeting's day: on a Thursday \"morgen\" and \"mañana\" are Friday, \"pasado mañana\" is Saturday");
+            Check(Supports("Friday", "Please send it today.", friday) && Supports("today", "I'll send it Friday.", friday) && Supports("Friday, November 27", "I'll send it Friday.", friday)
+                && !Supports("next Friday", "Please send it today.", friday) && !Supports("Thursday", "Please send it today.", friday),
+                "on a Friday, \"Friday\" may be that day or the next one, and \"next Friday\" is not that day");
+            Check(!Supports("tomorrow", "Ich schicke es am Morgen.") && !Supports("tomorrow", "Heute Morgen kam die Liste.") && !Supports("Friday", "Jeden Morgen um neun.")
+                && Supports("tomorrow", "Morgen schicke ich es.") && Supports("Friday", "Ich schicke es morgen früh."),
+                "the German \"Morgen\" of \"am Morgen\", \"heute Morgen\" and \"jeden Morgen\" is the morning, not tomorrow");
+            Check(Supports("next week", "La semana que viene lo reviso.") && Supports("end of the week", "Bis Ende der Woche.") && Supports("this week", "Esta semana sin falta.")
+                && !Supports("Monday", "Next week.") && !Supports("Friday", "By the end of the week.") && !Supports("next week", "this week"),
+                "a span supports the same span only: a single day inside it is more than the row says");
+            Check(Supports("Friday", "Next Friday works for me.") && Supports("next Friday", "El viernes que viene.") && Supports("next Monday", "Nächsten Montag dann.")
+                && Supports("Friday, November 27", "Next Friday works for me.") && !Supports("Friday, December 4", "Next Friday works for me."),
+                "\"next Friday\" may mean the coming Friday or the one after, and supports either");
+            Check(Supports("March 12", "Lo reviso antes del 12 de marzo.") && Supports("12 March", "Bis zum 12. März.") && Supports("2027-03-12", "Deadline 12.03.2027.")
+                && Supports("March 12", "On the 12th of March.") && !Supports("March 13", "Bis zum 12. März.") && !Supports("Thursday", "Bis zum 12. März."),
+                "a date in a cited row supports the same date in another notation or language, and nothing else");
+            Check(!Supports("March 12, 2028", "Send it by March 12, 2027.") && Supports("March 12, 2027", "Send it by March 12, 2027.") && Supports("March 12", "Send it by March 12, 2027.")
+                && !Supports("March 12", "Send it by March 12, 2028.") && Supports("2027-03-12", "Lo envío el 12 de marzo de 2027.") && !Supports("2028-03-12", "Bis zum 12. März 2027.")
+                && !Supports("early March 2028", "Anfang März 2027."),
+                "a year either side names is compared; a date without one is the next such date");
+            Check(!Supports("16:30", "Send it at 4:30 a.m.") && !Supports("4:30 pm", "Send it at 4:30 a.m.") && Supports("4:30", "Send it at 4:30 a.m.") && Supports("16:30", "At 4.30 p.m.")
+                && !Supports("16:30", "Send it at 04:30.") && !Supports("04:30", "Um 16:30 Uhr."),
+                "a clock time with a.m., p.m. or a leading zero is that time only");
+            const string twoActions = "Send it Monday at 10:00 and book the room Tuesday at 16:00.";
+            Check(!Supports("Monday 16:00", twoActions) && Supports("Monday 10:00", twoActions) && Supports("Tuesday 16:00", twoActions)
+                && !Supports("lunes 16:00", "Lo mando el lunes a las 10:00 y reservo la sala el martes a las 16:00.") && !DueDates.Supported("Monday 16:00", ["Send it Monday at 10:00.", "Tuesday at 16:00."], thursday)
+                && Supports("Friday 16:00", "Kannst du es bis Freitag schicken? Ja, um 16 Uhr.") && DueDates.Supported("Friday 4 pm", ["By Friday?", "Yes, at 4 pm."], thursday)
+                && Supports("martes 10:30", "El martes a las diez y media."),
+                "a day and a time said together stay together; a day and a time from clauses that name nothing else may be combined");
+            Check(Supports("Friday, March 27 at 4 pm", "Friday, March 27 at 4 pm.") && Supports("Friday 4 pm", "Friday, November 27 at 4 pm.")
+                && Supports("Freitag, 27. November um 16 Uhr", "Freitag, den 27. November um 16 Uhr.") && Supports("Friday, November 27 at 4 pm", "Friday, November 27, 2026 at 4 pm.")
+                && Supports("viernes 16:00", "El viernes, el 27 de noviembre a las 16:00.") && !Supports("Friday 10 am", "Friday, March 27 at 4 pm, and Monday at 10 am."),
+                "a comma inside one date (\"Friday, March 27\", \"Freitag, den 27. November\") keeps its day and time in one clause");
+            Check(!Supports("Friday 10 am", "Meet at 4 p.m. on Friday and at 10 a.m. on Monday.") && Supports("Friday 4 pm", "Meet at 4 p.m. on Friday and at 10 a.m. on Monday.")
+                && !Supports("Monday 4 pm", "Send it at 10 a.m. on Monday and book the room at 4 p.m. on Tuesday.") && !Supports("Friday 10 am", "Meet at 4 p.m. Friday and at 10 a.m. Monday.")
+                && !Supports("Monday 4 pm", "Send it Monday at 10 a.m. Book the room Tuesday at 4 p.m.") && DueDates.Supported("Friday 4 pm", ["By Friday?", "Yes, at 4 p.m."], thursday),
+                "the dot of a.m. or p.m. belongs to the time and ends a clause only before a new sentence");
+            Check(!Supports("Monday 4 pm", "I can do Monday at 10 am but Tuesday at 4 pm.") && !Supports("Monday 4 pm", "Monday at 10 am whereas Tuesday at 4 pm.")
+                && !Supports("Montag 16:00", "Montag um 10 Uhr aber Dienstag um 16 Uhr.") && !Supports("Montag 16:00", "Montag um 10 Uhr sowie Dienstag um 16 Uhr.")
+                && !Supports("Montag 16:00", "Nicht Montag um 10 Uhr sondern Dienstag um 16 Uhr.") && !Supports("Montag 16:00", "Montag um 10 Uhr, während Dienstag um 16 Uhr.")
+                && !Supports("Montag 16:00", "Montag um 10 Uhr während Dienstag um 16 Uhr.") && !Supports("lunes 16:00", "El lunes a las 10:00 pero el martes a las 16:00.")
+                && !Supports("lunes 16:00", "No el lunes a las 10:00 sino el martes a las 16:00.") && !Supports("lunes 16:00", "El lunes a las 10:00 mientras el martes a las 16:00.")
+                && Supports("Tuesday 4 pm", "I can do Monday at 10 am but Tuesday at 4 pm."),
+                "\"but\", \"whereas\", \"aber\", \"sondern\", \"sowie\", \"während\", \"pero\", \"sino\" and \"mientras\" end a clause like \"and\"");
+            Check(Supports("12:30", "I will send the report by 12:30.") && Supports("4 pm", "Um 16 Uhr ist Schluss.") && Supports("4 pm", "We meet at 4:00.") && Supports("noon", "a las 12:00")
+                && !Supports("3 pm", "Um 16 Uhr ist Schluss.") && !Supports("Friday 4 pm", "I'll send it by Friday.") && Supports("Friday 4 pm", "Friday at 4 p.m."),
+                "a clock time is supported by the same time in a cited row; a day and a time need both");
+            Check(!Supports("ASAP", "As soon as possible.") && !Supports("next sprint", "In the next sprint.") && !Supports("Friday", "") && !DueDates.Supported("Friday", [], thursday),
+                "a due date that names no day or clock time, or rows that name none, support nothing");
+
+            var meeting = new MeetingDocument { Title = "Planning", Languages = "en,de,es", Started = new DateTimeOffset(2026, 11, 19, 12, 0, 0, TimeSpan.Zero),
+                Segments = [new() { Start = 5, Speaker = "Ben", Text = "I'll send the report by Friday." }, new() { Start = 20, Speaker = "Ana", Text = "Ben, can you update the slides as well?" },
+                    new() { Start = 35, Speaker = "Jonas", Text = "Ich rufe den Lieferanten morgen an." }, new() { Start = 50, Speaker = "Carmen", Text = "Pasado mañana confirmo la reserva." },
+                    new() { Start = 65, Speaker = "Ana", Text = "I'll book the room on Friday." }] };
+            string Citation(int index) => new EvidenceHit(meeting.Id, meeting.Title, meeting.Segments[index], 0).Citation;
+            var notes = ModelNotes.Read("""
+                {"summary": ["Planning."], "decisions": [], "openQuestions": [], "timesMentioned": [], "actionItems": [
+                 {"text": "Send the report.", "owner": "Ben", "due": "Friday", "citations": ["00:05"]},
+                 {"text": "Update the slides.", "owner": "Ben", "due": "Friday", "citations": ["00:20"]},
+                 {"text": "Call the supplier.", "owner": "Jonas", "due": "Friday", "citations": ["00:35"]},
+                 {"text": "Confirm the booking.", "owner": "Carmen", "due": "the day after tomorrow", "citations": ["00:50"]},
+                 {"text": "Book the room.", "owner": "Ana", "due": "Monday", "citations": ["01:05"]},
+                 {"text": "Share the minutes.", "owner": "Ana", "due": "ASAP", "citations": ["01:05"]}]}
+                """, meeting, "test-model");
+            Check(notes.DueDatesLeftOut == 3 && notes.Dropped == 0 && notes.Text.Contains("\n3 due dates were left out because the rows their actions cite do not name those days or times.\n")
+                && notes.Text.Contains($"- Send the report. · Owner: Ben · Due: Friday {Citation(0)}\n") && notes.Text.Contains($"- Update the slides. · Owner: Ben {Citation(1)}\n")
+                && notes.Text.Contains($"- Call the supplier. · Owner: Jonas · Due: Friday {Citation(2)}\n") && notes.Text.Contains($"- Confirm the booking. · Owner: Carmen · Due: the day after tomorrow {Citation(3)}\n")
+                && notes.Text.Contains($"- Book the room. · Owner: Ana {Citation(4)}\n") && notes.Text.Contains($"- Share the minutes. · Owner: Ana {Citation(4)}\n"),
+                "in the notes, a due date the action's own rows support stays, also from a German or Spanish row in English notes; one from another action's row, a conflicting weekday and a vague one are left out and counted, and the action stays");
+            var single = ModelNotes.Read("""{"summary": [], "decisions": [], "openQuestions": [], "timesMentioned": [], "actionItems": [{"text": "Book the room.", "owner": "Ana", "due": "Monday", "citations": ["01:05"]}]}""", meeting, "test-model");
+            Check(single.DueDatesLeftOut == 1 && single.Text.Contains("\n1 due date was left out because the rows its action cites do not name that day or time.\n"), "one due date left out is said in the singular");
+            var fullWidth = ModelNotes.Read("""{"summary": [], "decisions": [], "openQuestions": [], "timesMentioned": [], "actionItems": [{"text": "Send the report.", "owner": "Ben", "due": "２０２６-１１-２０", "citations": ["00:05"]}]}""", meeting, "test-model");
+            Check(fullWidth.DueDatesLeftOut == 1 && fullWidth.Text.Contains($"- Send the report. · Owner: Ben {Citation(0)}\n")
+                && Supports("Friday", "Bis Freitag, spätestens ２０２６-１１-２０.") && !Supports("２０２６-１１-２０", "Bis ２０２６-１１-２０."),
+                "a date in full-width digits names no day, in the due date or in a cited row: the due date is left out and the notes are read");
+
+            // Replayed on the invented meetings of the notes evaluation: each due date as their ground truth writes it, in each accepted
+            // form, against only the rows tagged with its action. These are kept. The ones listed are not: their day stands in a
+            // neighbouring row, such as the question the action answers ("Bis Donnerstag." before "Kannst du mir dann eine Mail
+            // schreiben?"), which the model then has to cite as well; "Oktober" is a month without a day, which the parsers do not read.
+            var dues = NotesReport.Development.Concat(NotesReport.HeldBack).SelectMany(synthetic => synthetic.Actions.Values.Where(action => action.Due is not null)
+                .SelectMany(action => action.Due!.Split('/').Select(due => (Meeting: synthetic.Name, Due: due.Trim(),
+                    Rows: synthetic.Document.Segments.Where(segment => synthetic.ActionRows[action.Key].Contains(segment.Id)).Select(segment => segment.Text).ToArray())))).ToList();
+            var unsupported = dues.Where(due => !DueDates.Supported(due.Due, due.Rows, thursday)).Select(due => $"{due.Meeting}: {due.Due}").ToList();
+            Check(dues.Count == 44 && unsupported.SequenceEqual(["short-de: Donnerstag", "german-long: Donnerstag 3. April", "german-long: Oktober", "german-long: Montag", "planning: September 5",
+                    "escalation: hoy 11:00", "escalation: 11:00", "stand-up: Mittwoch", "stand-up: Mittwoch 14:00"]),
+                $"the ground-truth due dates of the invented meetings stay where the action's own rows name them: {dues.Count - unsupported.Count} of {dues.Count} (left out: {string.Join(", ", unsupported)})");
+        }
+    }
+
     public static void VerifyNotesLanguageAndSetup()
     {
         // The notes language counts only what was said; the times list says when its cap cut it; the notes button names a port that is not the
@@ -148,11 +253,38 @@ static class ModelNotesChecks
                 "Setup failed: Access to the path 'model.gguf.partial' is denied. Check network, available disk space and pinned download availability.", "a quoted path in a setup error shows only its file name");
             Same(PrivateFlow.Windows.SpeechSetup.FailureMessage("Expand-Archive : C:\\Users\\<user>\\AppData\\Local\\PrivateFlow\\downloads\\llama.zip is not a valid archive"),
                 "Setup failed: Expand-Archive : llama.zip is not a valid archive. Check network, available disk space and pinned download availability.", "an unquoted path in a setup error shows only its file name");
-            var readable = MeetingHistory.ReadableNotes($"- Ship it. [Design · review · 00:04:30 · You · {new string('a', 32)}] [Design · review · 01:02:05 · Remote speaker · {new string('b', 32)}]\nNone.");
-            Check(string.Concat(readable.Select(piece => piece.Text)) == "- Ship it. [04:30 · You] [1:02:05 · Remote speaker]\nNone."
-                && readable.Where(piece => piece.SegmentId is not null).Select(piece => piece.SegmentId).SequenceEqual([new string('a', 32), new string('b', 32)])
-                && MeetingHistory.ReadableNotes("No citations here [12:30].").Single() == new NotesPiece("No citations here [12:30].", null),
-                "on the Notes tab a citation reads as its time and speaker and keeps the row it leads to; other brackets stay text");
+            var readable = MeetingHistory.ReadableNotes($"- Ship it. [Design · review · 00:04:30 · You · {new string('a', 32)}] [Design · review · 01:02:05 · Remote speaker · {new string('b', 32)}]"
+                + $" [Design · review · 00:00:07 · Anna [PM] · Lab · {new string('c', 32)}]\nNone.", "Design · review");
+            Check(string.Concat(readable.Select(piece => piece.Text)) == "- Ship it. [04:30 · You] [1:02:05 · Remote speaker] [00:07 · Anna [PM] · Lab]\nNone."
+                && readable.Where(piece => piece.SegmentId is not null).Select(piece => piece.SegmentId).SequenceEqual([new string('a', 32), new string('b', 32), new string('c', 32)])
+                && MeetingHistory.ReadableNotes("No citations here [12:30].", "Design · review").Single() == new NotesPiece("No citations here [12:30].", null)
+                && MeetingHistory.ReadableNotes($"- Check [the list]. [[Draft] Sprint [12] · 00:00:05 · Ana · {new string('c', 32)}]", "[Draft] Sprint [12]") is [{ Text: "- Check [the list]. ", SegmentId: null }, { Text: "[00:05 · Ana]" } bracketed]
+                && bracketed.SegmentId == new string('c', 32),
+                "on the Notes tab a citation reads as its time and speaker, also a speaker with brackets or “ · ” and a title with brackets, and keeps the row it leads to; other brackets stay text");
+            string[] fullWidthTimes = [$"- Ship it. [Design review · ００:００:０５ · You · {new string('d', 32)}]", $"- Ship it. [Design review · 0０:00:05 · You · {new string('d', 32)}] [０:05]"];
+            string ReadOrFailure(string notes)
+            {
+                try { return string.Concat(MeetingHistory.ReadableNotes(notes, "Design review").Select(piece => piece.SegmentId is null ? piece.Text : $"<{piece.Text}>")); }
+                catch (FormatException ex) { return "throws: " + ex.Message; }
+            }
+            var renamedFullWidth = new MeetingDocument { Title = "Design review", WrittenNotes = new() { Text = fullWidthTimes[0] } };
+            MeetingHistory.Rename(renamedFullWidth, "Design review with Acme");
+            Check(fullWidthTimes.All(notes => ReadOrFailure(notes) == notes) && renamedFullWidth.WrittenNotes.Text == fullWidthTimes[0],
+                $"a citation-shaped text whose time has full-width digits stays text on the Notes tab and through a rename ({string.Join("; ", fullWidthTimes.Select(ReadOrFailure))}; renamed: {renamedFullWidth.WrittenNotes.Text})");
+            // A re-transcription gives every row a new identifier and may start a row a little later; the citation then leads to the row
+            // of its speaker at its time.
+            var cited = new MeetingSegment { Start = 270.4, End = 274, Speaker = "You", Text = "Eleven then." };
+            var citation = MeetingHistory.ReadableNotes($"- Eleven. {new EvidenceHit("meeting", "Design review", cited, 0).Citation}", "Design review").Single(piece => piece.SegmentId is not null);
+            MeetingSegment Row(double start, double end, string speaker) => new() { Start = start, End = end, Speaker = speaker, Text = "Again." };
+            MeetingSegment[] retranscribed = [Row(262, 269.8, "You"), Row(270.1, 273.5, "Remote speaker"), Row(271.3, 274.2, "You"), Row(290, 295, "You")];
+            var sameSecond = Row(270.9, 271.2, "You");
+            // A re-transcription may also merge the cited speech into a longer row that starts earlier.
+            var merged = Row(264, 271, "You");
+            Check(citation is { Time.TotalSeconds: 270, Speaker: "You" } && MeetingHistory.CitedRow([cited, .. retranscribed], citation) == cited
+                && MeetingHistory.CitedRow([.. retranscribed, sameSecond], citation) == sameSecond && MeetingHistory.CitedRow(retranscribed, citation) == retranscribed[2]
+                && MeetingHistory.CitedRow([merged, retranscribed[1], retranscribed[2]], citation) == merged
+                && MeetingHistory.CitedRow([retranscribed[0], retranscribed[1], retranscribed[3]], citation) is null && MeetingHistory.CitedRow(retranscribed, new("[04:30]", null)) is null,
+                "a citation leads to the row it names; once that row is gone, to its speaker's row said during its second, even a longer merged one, otherwise starting up to 2 s off, never to another speaker's or a more distant row");
             var setupRoot = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "PrivateFlow-setup-" + Guid.NewGuid().ToString("N"))).FullName;
             try
             {
@@ -296,6 +428,105 @@ static class ModelNotesChecks
         }
     }
 
+    // The GPU memory estimate per model and decoding mode against the peaks measured with nvidia-smi on 2026-11-17 (VALIDATION.md,
+    // "Transcription speed and GPU memory"), in MiB: large-v3-turbo-q8_0 dictating 1,150; large-v3 3,550 loaded and 4,310 after an
+    // eight-beam decode. The documented ratios 1.38 and 1.46 of the file sizes hold for MiB only.
+    private static void VerifyGpuMemoryEstimate()
+    {
+        const long MiB = 1024 * 1024;
+        long turbo = ModelCatalogue.Model(ModelCatalogue.SpeechTurbo).Bytes, largeV3 = ModelCatalogue.Model(ModelCatalogue.SpeechFinalPass).Bytes;
+        long turboDictating = 1_150 * MiB, largeV3Loaded = 3_550 * MiB, largeV3EightBeams = 4_310 * MiB;
+        long Needed(long bytes, WhisperShape shape, int decoders) => SpeechRuntime.GpuMemoryNeeded(bytes, shape, decoders);
+        bool Covers(long estimate, long peak) => estimate >= peak && estimate <= peak * 115 / 100;
+        Check(Covers(Needed(turbo, WhisperShape.LargeTurbo, SpeechRuntime.GreedyDecoders), turboDictating)
+            && Covers(Needed(largeV3, WhisperShape.Large, SpeechRuntime.FinalPassBeams), largeV3EightBeams),
+            "the estimate covers each measured peak in its mode, dictating large-v3-turbo-q8_0 and large-v3 with eight beams, by at most 15 %");
+        // The decoder caches alone explain the step from loaded to eight beams: whisper.cpp grows the self-attention cache from one to ten slots.
+        var eightBeamStep = Needed(largeV3, WhisperShape.Large, SpeechRuntime.FinalPassBeams) - Needed(largeV3, WhisperShape.Large, 1);
+        Check(eightBeamStep is >= 684 * MiB and <= 760 * MiB && Needed(largeV3, WhisperShape.Large, 1) >= largeV3Loaded,
+            $"the computed eight-beam cache of large-v3 ({eightBeamStep / MiB} MiB) explains at least 90 % of the measured 760 MiB step, and large-v3 loaded fits the estimate with one decoder");
+        string[] speechModels = [ModelCatalogue.SpeechBase, ModelCatalogue.SpeechMedium, ModelCatalogue.SpeechTurbo, ModelCatalogue.SpeechFinalPass];
+        Check(speechModels.All(key => ModelCatalogue.Model(key).Bytes is var bytes && WhisperShape.OfCatalogueModel(key) is var shape
+                && bytes < Needed(bytes, shape, 1) && Needed(bytes, shape, 1) < Needed(bytes, shape, SpeechRuntime.GreedyDecoders)
+                && Needed(bytes, shape, SpeechRuntime.GreedyDecoders) == Needed(bytes, shape, SpeechRuntime.ShortMemoryBeams)
+                && Needed(bytes, shape, SpeechRuntime.ShortMemoryBeams) < Needed(bytes, shape, SpeechRuntime.FinalPassBeams)),
+            "every catalogue speech model needs more than its file, more with the greedy retry's five candidates, the same with five beams and more with eight");
+        // A 5-bit large-v3 (ggml-large-v3-q5_0.bin, 1.08 GB) has large-v3's decoder: what large-v3 adds to its weights with eight beams,
+        // 4,310 MiB less its 3.10 GB file, is 1.42 GB, so it needs about 2.5 GB (2,390 MiB in nvidia-smi), not 1.5 times its file.
+        long fiveBitLargeV3 = 1_080_000_000, fiveBitPeak = fiveBitLargeV3 + largeV3EightBeams - largeV3;
+        var fiveBitNeeded = Needed(fiveBitLargeV3, WhisperShape.Large, SpeechRuntime.FinalPassBeams);
+        Check(Covers(fiveBitNeeded, fiveBitPeak),
+            $"a 5-bit large-v3 file of 1.08 GB is estimated at {SpeechRuntime.Gigabytes(fiveBitNeeded)} GB with eight beams ({fiveBitNeeded / MiB} MiB), large-v3's measured addition included");
+
+        // ggml headers as whisper_model_load reads them, with the values the installed large-v3 and large-v3-turbo-q8_0 files carry.
+        byte[] Header(uint magic, int textWidth, int textLayers, int length = WhisperShape.HeaderBytes, int audioPositions = 1500, int textPositions = 448)
+        {
+            var header = new byte[length];
+            int[] values = [51866, audioPositions, 1280, 20, 32, textPositions, textWidth, 20, textLayers, 128, 1];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header, magic);
+            for (var index = 0; index < values.Length && 4 + index * 4 + 4 <= length; index++)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4 + index * 4), values[index]);
+            return header;
+        }
+        Check(WhisperShape.Read(Header(0x67676d6c, 1280, 32)) == WhisperShape.Large && WhisperShape.Read(Header(0x67676d6c, 1280, 4)) == WhisperShape.LargeTurbo
+            && WhisperShape.Read(Header(0x46554747, 1280, 32)) is null && WhisperShape.Read(Header(0x67676d6c, 1280, 32, 40)) is null
+            && WhisperShape.Read(Header(0x67676d6c, 1280, -1)) is null && WhisperShape.Read(Header(0x67676d6c, int.MaxValue, 32)) is null
+            && WhisperShape.Read(Header(0x67676d6c, 1280, 32, audioPositions: 0)) is null && WhisperShape.Read(Header(0x67676d6c, 1280, 32, textPositions: 1 << 20)) is null,
+            "the decoder's width and layers and the audio and text positions come from a Whisper model's ggml header; another file, a short header or impossible sizes give none");
+        // whisper.cpp pads both lengths to 256: 1,500 audio positions to 1,536, 448 text positions to 512, 1,000 to 1,024.
+        var longerContext = WhisperShape.Read(Header(0x67676d6c, 1280, 32, audioPositions: 1537, textPositions: 1000));
+        long KeysAndValues(long positions) => 2L * 2 * 32 * 1280 * positions;
+        Check(longerContext == WhisperShape.Large with { AudioPositions = 1537, TextPositions = 1000 }
+            && Needed(largeV3, longerContext!, 1) - Needed(largeV3, WhisperShape.Large, 1) == KeysAndValues(1792 - 1536 + 1024 - 512)
+            && Needed(largeV3, longerContext!, SpeechRuntime.FinalPassBeams) - Needed(largeV3, WhisperShape.Large, SpeechRuntime.FinalPassBeams) == KeysAndValues(1792 - 1536 + (1024 - 512) * 10)
+            && Needed(largeV3, WhisperShape.Large with { TextPositions = 449 }, SpeechRuntime.FinalPassBeams) == Needed(largeV3, WhisperShape.Large, SpeechRuntime.FinalPassBeams),
+            "the cross-attention cache follows the header's audio positions and the self-attention cache its text positions, each padded to 256 as whisper.cpp v1.9.2 allocates them");
+        bool NoShape(string key) { try { WhisperShape.OfCatalogueModel(key); return false; } catch (ArgumentException) { return true; } }
+        Check(speechModels.Select(WhisperShape.OfCatalogueModel).SequenceEqual([WhisperShape.Base, WhisperShape.Medium, WhisperShape.LargeTurbo, WhisperShape.Large])
+            && NoShape(ModelCatalogue.VoiceDetection),
+            "each Whisper model of the catalogue has its decoder's shape, and a model that is no Whisper model has none");
+
+        // A load fits the estimate with the fewest decoders of its mode, or 1.5 times its file, the bound that admitted every load before.
+        const long Total = 8_589_000_000;
+        long five = Needed(largeV3, WhisperShape.Large, SpeechRuntime.ShortMemoryBeams), turboFive = Needed(turbo, WhisperShape.LargeTurbo, SpeechRuntime.ShortMemoryBeams);
+        (GpuMemoryDecision Decision, GpuMemory Memory) Load(string key, long free, bool finalPass, long total = Total) =>
+            SpeechRuntime.DecideSpeechLoad(free, total, ModelCatalogue.Model(key).Bytes, WhisperShape.OfCatalogueModel(key), finalPass);
+        Check(Load(ModelCatalogue.SpeechFinalPass, five, true).Decision == GpuMemoryDecision.Load
+            && Load(ModelCatalogue.SpeechFinalPass, five - 1, true) is (GpuMemoryDecision.Refuse, { Needed: var largeNeed, CanFree: true }) && largeNeed == five
+            && turboFive > 1_330_000_000 && Load(ModelCatalogue.SpeechTurbo, 1_330_000_000, true).Decision == GpuMemoryDecision.Load
+            && Load(ModelCatalogue.SpeechTurbo, turbo * 3 / 2 - 1, true) is (GpuMemoryDecision.Refuse, { Needed: var turboNeed }) && turboNeed == turbo * 3 / 2
+            && Load(ModelCatalogue.SpeechBase, 300 * MiB, false, 512 * MiB) is (GpuMemoryDecision.LoadWithWarning, { CanFree: false })
+            && Load(ModelCatalogue.SpeechTurbo, 0, false, turbo) is (GpuMemoryDecision.Refuse, { CanFree: false })
+            && Load(ModelCatalogue.SpeechFinalPass, 0, true, 0).Decision == GpuMemoryDecision.Load,
+            "a final pass of large-v3 loads with five beams' need and is refused below it; a cold turbo final pass with 1.33 GB free loads as before although the estimate wants more; a refusal names the lesser need; base dictation on a 512 MiB GPU loads with a warning; a model larger than the GPU by both is refused; an unknown GPU size loads");
+        long[] totals = [512 * MiB, 2_000_000_000, 4_000_000_000, Total];
+        var admittedBefore = (from key in speechModels from finalPass in new[] { true, false } from total in totals from step in Enumerable.Range(0, 201)
+            let free = total * step / 200
+            where SpeechRuntime.DecideGpuLoad(new(free, total, ModelCatalogue.Model(key).Bytes * 3 / 2), finalPass) != GpuMemoryDecision.Refuse
+            select Load(key, free, finalPass, total).Decision).ToList();
+        Check(admittedBefore.Count > 100 && !admittedBefore.Contains(GpuMemoryDecision.Refuse),
+            $"none of the {admittedBefore.Count} loads of a catalogue speech model that 1.5 times its file admitted, for a final pass or a dictation on GPUs of 0.5 to 8.6 GB, is refused");
+
+        // A warm worker chooses the beams of each decode from the memory free then: a dictation's greedy decode leaves one decoder's cache,
+        // eight beams add large-v3's measured 760 MiB step to it and 280 MiB to five beams' cache, and a cache already held costs nothing.
+        var warm = new FinalPassBeamChoice(WhisperShape.Large);
+        int Decode(long free) { var beams = warm.Beams(free, Total); warm.Decoded(beams); return beams; }
+        warm.Decoded(0);
+        Check(SpeechRuntime.AddedByDecoders(WhisperShape.Large, 1, SpeechRuntime.FinalPassBeams) == largeV3EightBeams - largeV3Loaded
+            && Decode(760 * MiB - 1) == SpeechRuntime.ShortMemoryBeams && Decode(280 * MiB - 1) == SpeechRuntime.ShortMemoryBeams
+            && Decode(280 * MiB) == SpeechRuntime.FinalPassBeams && Decode(0) == SpeechRuntime.FinalPassBeams
+            && new FinalPassBeamChoice(WhisperShape.Large).Beams(0, 0) == SpeechRuntime.FinalPassBeams,
+            "a worker loaded by a dictation decodes with five beams when eight do not fit the memory free then; once memory frees up it decodes with eight again, and keeps them once it holds their cache; an unknown GPU size keeps eight");        Check(SpeechRuntime.FinalModelNote("", "large-v3", SpeechRuntime.FinalPassBeams) == "" && SpeechRuntime.FinalModelNote("", "large-v3", 0) == ""
+            && SpeechRuntime.FinalModelNote("Fell back.", "turbo", SpeechRuntime.FinalPassBeams) == "Fell back."
+            && SpeechRuntime.FinalModelNote("", "large-v3", 5) == "Too little GPU memory was free for large-v3 with 8 beams, so it decoded with 5; the transcript may be slightly less accurate."
+            && SpeechRuntime.FinalModelNote("Fell back.", "turbo", 5).StartsWith("Fell back. Too little GPU memory was free for turbo with 8 beams"),
+            "the final pass names fewer beams where it reports its model, after the reason for a fallback, and says nothing with eight beams or none");
+        var fewerBeams = new MeetingDocument { TranscriptModel = "large-v3", TranscriptBeams = 5 };
+        Check(MeetingArchive.Caveats(fewerBeams) == SpeechRuntime.FinalModelNote("", "large-v3", 5) + "\n\n"
+            && MeetingArchive.Caveats(new MeetingDocument { TranscriptModel = "large-v3", TranscriptBeams = 8 }) == "" && MeetingArchive.Caveats(new MeetingDocument()) == "",
+            "the notes of a meeting decoded with five beams start by saying so; with eight beams, and in meetings from earlier versions, they say nothing");
+    }
+
     public static async Task VerifyGpuMemoryAndFinalPass()
     {
         GpuMemory shortMemory = new(1_000_000_000, 8_589_000_000, 4_640_000_000), tooLarge = new(7_500_000_000, 8_589_000_000, 24_000_000_000), enough = new(6_000_000_000, 8_589_000_000, 4_640_000_000);
@@ -310,6 +541,7 @@ static class ModelNotesChecks
             && SpeechRuntime.DecideGpuLoad(tooLarge, true) == GpuMemoryDecision.Refuse && SpeechRuntime.DecideGpuLoad(tooLarge, false) == GpuMemoryDecision.Refuse
             && SpeechRuntime.DecideGpuLoad(new(0, 0, 4_640_000_000), false) == GpuMemoryDecision.Load,
             "a model that fits loads; short memory is refused where a final pass can wait or fall back and loads with a warning for dictation; a model larger than the GPU is always refused; an unknown GPU size loads");
+        VerifyGpuMemoryEstimate();
         // Scripted final passes: each work call and each wait takes the next outcome. "ok" succeeds (a wait that succeeds has loaded the model),
         // "memory" is a shortage other work can free, "large" a model larger than the GPU, anything else a failure with that message.
         // Limits lists, per work call, whether its requests get the shorter limit because another model is left.

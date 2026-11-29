@@ -122,6 +122,43 @@ static class MeetingArchiveChecks
                 Check(!MeetingHistory.WrittenNotesMatchTranscript(reloaded), "an edited transcript marks written notes as written from an earlier transcript");
                 json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(olderFile))!.AsObject(); json["WrittenNotes"]!["Text"] = null; File.WriteAllText(olderFile, json.ToJsonString());
                 Check(store.Load(design.Id).WrittenNotes is null, "damaged written notes fall back to the extractive notes instead of hiding the meeting");
+                // Renamed: the written notes cite their rows with the new title and still match the transcript; the rule-based notes,
+                // the search and the prompt of the next pass take it too.
+                var planning = Meeting("Planning · draft", "Lunch is at 12:30, so eleven would be safer.", "Eleven then.");
+                var citedRow = new EvidenceHit(planning.Id, planning.Title, planning.Segments[1], 0).Citation;
+                planning.WrittenNotes = new() { Text = ModelNotes.WrittenBy("test-model") + $"\n\nDecisions\n- The demo is at eleven. {citedRow}", Model = "test-model", Written = now, Transcript = MeetingHistory.TranscriptFingerprint(planning) };
+                store.Save(planning);
+                var toRename = store.Load(planning.Id); MeetingHistory.Rename(toRename, MeetingHistory.Title("  Demo planning ")); store.Save(toRename);
+                var renamed = store.Load(planning.Id);
+                var exportedNotes = MeetingHistory.ExportedNotes(renamed);
+                renamed.WrittenNotes = null;
+                Check(renamed.Title == "Demo planning" && exportedNotes.Contains($"- The demo is at eleven. [Demo planning · 00:00:10 · You · {planning.Segments[1].Id}]") && !exportedNotes.Contains("draft")
+                    && !exportedNotes.StartsWith(MeetingHistory.StaleNotes) && MeetingHistory.ReadableNotes(exportedNotes, "Demo planning").Count(piece => piece.SegmentId == planning.Segments[1].Id) == 1
+                    && MeetingHistory.TranscriptFingerprint(renamed) == planning.WrittenNotes.Transcript && MeetingArchive.Notes(renamed).Contains("[Demo planning · 00:00:00 · You · ")
+                    && MeetingArchive.Search([renamed], "eleven").All(hit => hit.MeetingTitle == "Demo planning") && MeetingVocabulary.Prompt(renamed.Vocabulary, renamed.Title, "", []) == "Demo planning",
+                    $"a renamed meeting's written notes cite their rows with the new title, also after an old title with “ · ”, and still match the transcript; the rule-based notes, the search and the prompt of the next pass name it too ({exportedNotes})");
+                var renamedAgain = store.Load(planning.Id); var notRewritten = new List<string>();
+                foreach (var title in new[] { "[Draft] Planning", "Final Planning", @"Q4 (EU) [a-z]+ $1 \d .*? ^| {2}", "„Plan“ \"B\" 'C' · ] [", "Planning" })
+                {
+                    MeetingHistory.Rename(renamedAgain, title); store.Save(renamedAgain); renamedAgain = store.Load(planning.Id);
+                    var linked = MeetingHistory.ReadableNotes(renamedAgain.WrittenNotes!.Text, title).Where(piece => piece.SegmentId is not null).ToArray();
+                    if (!renamedAgain.WrittenNotes.Text.Contains($"- The demo is at eleven. [{title} · 00:00:10 · You · {planning.Segments[1].Id}]")
+                        || !linked.SequenceEqual([new NotesPiece("[00:10 · You]", planning.Segments[1].Id, TimeSpan.FromSeconds(10), "You")]) || !MeetingHistory.ReadableNotes(MeetingArchive.Notes(renamedAgain), title).Any(piece => piece.SegmentId is not null))
+                        notRewritten.Add(title);
+                }
+                Check(notRewritten.Count == 0,
+                    $"renamed one after another through titles with brackets, parentheses, regex characters and quotes, the written notes cite their rows with each new title and the Notes tab links the written and the rule-based citations (not for: {string.Join(" | ", notRewritten)})");
+                Check(MeetingHistory.Title(" \t") == MeetingVocabulary.DefaultTitle && MeetingHistory.Title(" Weekly sync ") == "Weekly sync",
+                    "a title typed empty is the default title, and one typed with spaces around it is kept without them");
+                var roomCheck = Meeting("Room check", "Alex: Approved."); roomCheck.Segments[0].Speaker = "Room"; store.Save(roomCheck);
+                var shownRoom = store.Load(roomCheck.Id);
+                var unedited = !MeetingHistory.RowsDiffer(shownRoom, store.Load(roomCheck.Id));
+                shownRoom.Segments[0].Speaker = "Room: Alex"; shownRoom.Segments[0].Text = "Approved.";
+                var wordsMoved = MeetingHistory.RowsDiffer(shownRoom, store.Load(roomCheck.Id));
+                shownRoom = store.Load(roomCheck.Id); shownRoom.Segments[0].Speaker = "Alex";
+                var speakerOnly = MeetingHistory.RowsDiffer(shownRoom, store.Load(roomCheck.Id));
+                Check(unedited && wordsMoved && speakerOnly,
+                    $"unsaved edits on History count words moved from the text to the speaker, which leave the line “speaker: text” the same, and a changed speaker alone; a meeting as saved has none (unedited {unedited}, moved {wordsMoved}, speaker only {speakerOnly})");
                 Check(MeetingArchive.UnfinishedReasonText(new MeetingDocument { Status = "Interrupted", UnfinishedReason = MeetingArchive.StoppedToFinishLater }) == MeetingArchive.StoppedToFinishLater
                     && MeetingArchive.UnfinishedReasonText(new MeetingDocument { Status = "Recording" }).StartsWith("Private Flow ended unexpectedly while recording")
                     && MeetingArchive.DescribeUnfinished(new MeetingDocument { Status = "Interrupted", Title = "T" }).EndsWith("(Interrupted)"), "the list names why a meeting is unfinished, as the Meetings page does");
@@ -353,6 +390,179 @@ static class MeetingArchiveChecks
                 $"a channel's chunks read as one recording across chunk boundaries, a gap and a file shorter than listed, the gap and the missing end as zeros (wrong: {string.Join(", ", wrongReads)})");
         }
         finally { Directory.Delete(audioRoot, true); }
+    }
+
+    // A meeting file with times past what a TimeSpan holds, as a damaged or hand-edited file can have them, still lists and opens: no row's
+    // text is lost, and the page is told what was left out.
+    public static void VerifyDamagedTexts()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "PrivateFlow-damaged-texts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var archive = new MeetingArchive(root);
+            var meeting = new MeetingDocument { Title = "Imported review", Status = "Importing", Started = new DateTimeOffset(2026, 11, 24, 9, 0, 0, TimeSpan.Zero),
+                Segments = [new() { Start = 5, End = 8, Speaker = "You", Channel = "mic", Text = "We ship on Friday." }] };
+            archive.Save(meeting);
+            var manifest = Path.Combine(archive.DirectoryFor(meeting.Id), "meeting.json");
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+            string[] texts = ["Title", "Status", "Languages", "Vocabulary", "MicrophoneDevice", "PlaybackDevice", "ImportedFrom", "UnfinishedReason", "TranscriptModel", "ModelFallback", "Template", "DoneActionItems"];
+            foreach (var name in texts) json[name] = null;
+            json["Segments"]![0]!["Channel"] = null; json["Segments"]![0]!["Speaker"] = null;
+            File.WriteAllText(manifest, json.ToJsonString());
+            var loaded = archive.Load(meeting.Id);
+            string summary = "", failure = "";
+            try { summary = MeetingArchive.UnfinishedTranscripts([loaded]); _ = MeetingHistory.Notes(loaded); _ = MeetingHistory.TemplateNote(loaded); } catch (Exception ex) { failure = ex.GetType().Name; }
+            Check(failure.Length == 0 && summary.Length > 0 && loaded is { ImportedFrom: "", Vocabulary: "", Template: NotesTemplates.GeneralId, Title.Length: > 0, Status.Length: > 0, DoneActionItems: not null }
+                && loaded.Segments[0] is { Channel: "", Speaker: "Unknown", Text: "We ship on Friday." } && archive.List().Any(document => document.Id == meeting.Id),
+                $"a meeting file whose texts are null, as in \"ImportedFrom\": null, also a row's speaker, opens with their defaults and its unfinished summary, notes and details are built ({failure})");
+
+            // A citation's time past 23:59:59, as a damaged file or an answer could hold, stays text; a time of day is a citation.
+            var row = new string('a', 32);
+            IReadOnlyList<NotesPiece> pieces = []; failure = "";
+            try { pieces = MeetingHistory.ReadableNotes($"- Ship it [Imported review · 25:00:00 · You · {row}] and [Imported review · 23:59:59 · You · {row}]", "Imported review"); }
+            catch (Exception ex) { failure = ex.GetType().Name; }
+            Check(failure.Length == 0 && pieces.Count(piece => piece.SegmentId is not null) == 1 && pieces.Any(piece => piece.SegmentId is null && piece.Text.Contains("25:00:00")),
+                $"in notes, a citation at 25:00:00 stays text instead of failing, and one at 23:59:59 links its row ({failure})");
+
+            // A text export replaces the earlier file whole and leaves no partial file beside it.
+            var exportFolder = Directory.CreateDirectory(Path.Combine(root, "exports")).FullName;
+            var exported = Path.Combine(exportFolder, "tasks.ics");
+            File.WriteAllText(exported, "the earlier export");
+            MeetingArchive.WriteExport(exported, "the new export");
+            Check(File.ReadAllText(exported) == "the new export" && Directory.GetFiles(exportFolder).Select(Path.GetFileName).SequenceEqual(["tasks.ics"]),
+                "a text export is written beside its file and renamed over it, leaving only the file");
+            if (OperatingSystem.IsWindows())
+            {
+                // An export the user made private keeps its own permissions when it is replaced, not the folder's that the new file inherits.
+                var file = new FileInfo(exported);
+                var security = file.GetAccessControl();
+                security.SetAccessRuleProtection(true, false);
+                foreach (System.Security.AccessControl.FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))) security.RemoveAccessRule(rule);
+                security.AddAccessRule(new(System.Security.Principal.WindowsIdentity.GetCurrent().User!, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+                file.SetAccessControl(security);
+                MeetingArchive.WriteExport(exported, "the export once more");
+                var after = new FileInfo(exported).GetAccessControl();
+                Check(File.ReadAllText(exported) == "the export once more" && after.AreAccessRulesProtected
+                    && after.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Count == 1,
+                    "an export replaced in a folder keeps the private permissions the user gave the earlier file");
+            }
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    public static void VerifyDamagedTimes()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "PrivateFlow-damaged-times-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var archive = new MeetingArchive(root);
+            var meeting = new MeetingDocument { Title = "Damaged review", Status = "Interrupted", Started = new DateTimeOffset(2026, 11, 24, 9, 0, 0, TimeSpan.Zero),
+                Chunks = [new() { File = "mic-000000.wav", Channel = "mic", Duration = 20 }, new() { File = "mic-000001.wav", Channel = "mic", Offset = 20, Duration = 20 },
+                    new() { File = "system-000000.wav", Channel = "system", Duration = 20 }],
+                Segments = [new() { Start = 5, End = 8, Speaker = "You", Channel = "mic", Text = "We ship on Friday." },
+                    new() { Start = 12, End = 14, Speaker = "Remote speaker", Channel = "system", Text = "Agreed, Friday it is." },
+                    new() { Start = 30, End = 31, Speaker = "Remote speaker", Channel = "system", Text = "Alex will send the report by Monday." }] };
+            archive.Save(meeting);
+            var untimed = meeting.Segments[2].Id;
+            var manifest = Path.Combine(archive.DirectoryFor(meeting.Id), "meeting.json");
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+            // A row and a chunk at 1e12 s, a row whose end alone is past it, and a chunk whose start and length each fit but whose end does not.
+            json["Segments"]![1]!["End"] = 1e12;
+            json["Segments"]![2]!["Start"] = 1e12; json["Segments"]![2]!["End"] = 1e12;
+            json["Chunks"]![1]!["Offset"] = 1e12;
+            json["Chunks"]![2]!["Offset"] = 9.2e11; json["Chunks"]![2]!["Duration"] = 1e10;
+            json["Marks"] = System.Text.Json.Nodes.JsonNode.Parse("""[{"Time": 1e12}, {"Time": 4}]""");
+            File.WriteAllText(manifest, json.ToJsonString());
+
+            var loaded = archive.Load(meeting.Id);
+            Check(archive.List().Any(document => document.Id == meeting.Id) && loaded.Segments.Select(segment => segment.Text).SequenceEqual(meeting.Segments.Select(segment => segment.Text))
+                && loaded.Segments[2] is { HasTime: false, Start: 1e12 } && loaded.Segments[1] is { Start: 12, End: 12, HasTime: true } && loaded.Chunks.Select(chunk => chunk.File).SequenceEqual(["mic-000000.wav"])
+                && loaded.Marks is [{ Time: 4 }],
+                "a meeting with times no clock can show is listed and opens with every row's text: the chunks and the mark are left out, a row past it keeps its text without a time and a row's unusable end is set to its start");
+            Same(loaded.Damage, MeetingArchive.DescribeDamage(1, 1, 2, 1), "what was left out or changed is described for the meeting's card");
+            Same(MeetingArchive.DescribeDamage(1, 1, 2, 1), "1 transcript row has a time that cannot be read: it is listed last without a time and left out of the notes and of subtitle exports. "
+                + "1 transcript row has an end time that cannot be read: it now ends where it starts. 2 pieces of the recorded audio have a time that cannot be read and are left out. "
+                + "1 marked moment cannot be read and is left out.", "the damage reads in plain sentences");
+            Same(MeetingArchive.DescribeDamage(2, 0, 1, 3), "2 transcript rows have a time that cannot be read: they are listed last without a time and left out of the notes and of subtitle exports. "
+                + "1 piece of the recorded audio has a time that cannot be read and is left out. 3 marked moments cannot be read and are left out.", "the damage counts several parts in the plural");
+            Same(MeetingHistory.Describe(loaded, new DateTimeOffset(2026, 11, 24, 18, 0, 0, TimeSpan.Zero)), MeetingHistory.When(loaded.Started, new DateTimeOffset(2026, 11, 24, 18, 0, 0, TimeSpan.Zero)) + " · under 1 min",
+                "the list describes the meeting's length from the times it can use");
+            Same(MeetingArchive.ExportText(loaded), "[00:00:05] You: We ship on Friday.\n[00:00:12] Remote speaker: Agreed, Friday it is.\n[--:--:--] Remote speaker: Alex will send the report by Monday.",
+                "the text export and Copy transcript keep the row without a time, last and marked as without a time");
+            var subtitles = MeetingArchive.ExportSrt(loaded.Segments.Select(segment => new TranscriptSegment(segment.Start, segment.End, segment.Speaker + ": " + segment.Text)));
+            Check(subtitles.Contains("We ship on Friday.") && subtitles.Contains("00:00:12,000 --> 00:00:12,000") && !subtitles.Contains("Alex will send"), "the subtitle export leaves out the row without a time, as the card says");
+            var ruleNotes = MeetingArchive.Notes(loaded);
+            Check(ruleNotes.Contains("We ship on Friday.") && !ruleNotes.Contains(untimed) && !ruleNotes.Contains("Alex will send"), "the rule-based notes build without the row they could not cite");
+            Check(!ModelNotes.Transcript(loaded).Contains("Alex will send") && ModelNotes.Request(loaded).Contains("[00:05] You: We ship on Friday.") && MeetingHistory.TranscriptFingerprint(loaded).Length == 64,
+                "the transcript a model reads, and its fingerprint, leave out the row it could not cite");
+            Check(MeetingArchive.Search([loaded], "report Monday") is [{ Segment.Id: var found }] && found == untimed, "a search still finds the row without a time");
+
+            archive.Save(loaded);
+            var saved = archive.Load(meeting.Id);
+            Check(saved.Segments.Count == 3 && saved.Segments[1].End == 12 && saved.Chunks.Count == 1 && saved.Marks.Count == 1 && saved.Damage == MeetingArchive.DescribeDamage(1),
+                "saved again, the meeting keeps the row without a time and its card names only that; the repaired parts stay repaired");
+            var intact = new MeetingDocument { Segments = [new() { Start = 1, End = 2, Speaker = "You", Text = "Fine." }] }; archive.Save(intact);
+            Same(archive.Load(intact.Id).Damage, "", "an intact meeting has no damage card");
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    // A final pass whose meeting cannot be saved leaves the meeting in memory as it is saved, so no page shows the new transcript or Complete
+    // as saved. Here the save fails because the unfinished write of meeting.json is a folder.
+    public static async Task VerifyCompleteSave()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "PrivateFlow-complete-save-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var archive = new MeetingArchive(root);
+            Task Pass(MeetingDocument document)
+            {
+                document.Segments = [new() { Start = 1, End = 3, Speaker = "You", Channel = "mic", Text = "The final transcript." }];
+                document.TranscriptModel = "large-v3"; document.TranscriptBeams = 8; document.MissingAudioSeconds = 4;
+                foreach (var chunk in document.Chunks) chunk.Transcribed = true;
+                return Task.CompletedTask;
+            }
+            async Task<bool> SaveFails(MeetingDocument document, Func<MeetingDocument, Task> pass)
+            {
+                var blocked = Path.Combine(archive.DirectoryFor(document.Id), "meeting.json.partial"); Directory.CreateDirectory(blocked);
+                try { await archive.CompleteAsync(document, () => pass(document)); return false; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+                finally { Directory.Delete(blocked); }
+            }
+            static string Stored(MeetingDocument document) => System.Text.Json.JsonSerializer.Serialize(document);
+
+            // Finish transcripts or Stop and finish: an unfinished meeting stays unfinished with its live preview, and Damage, which is not
+            // stored, stays.
+            var unfinished = new MeetingDocument { Status = "Interrupted", UnfinishedReason = MeetingArchive.StoppedToFinishLater,
+                Chunks = [new() { File = "mic-000000.wav", Channel = "mic", Duration = 20 }], Segments = [new() { Start = 1, End = 2, Speaker = "You", Channel = "mic", Text = "The live preview." }] };
+            archive.Save(unfinished);
+            var finishing = archive.Load(unfinished.Id); finishing.Damage = "Kept.";
+            var before = Stored(finishing);
+            Check(await SaveFails(finishing, Pass) && Stored(finishing) == before && Stored(archive.Load(unfinished.Id)) == before && finishing.Damage == "Kept."
+                && finishing is { Status: "Interrupted", Ended: null, TranscriptModel: "", Segments: [{ Text: "The live preview." }] } && !finishing.Chunks[0].Transcribed,
+                "a final transcript that cannot be saved leaves the unfinished meeting in memory as it is saved: not Complete, with its live preview");
+
+            // Re-transcribe: a complete meeting keeps its earlier transcript.
+            var complete = new MeetingDocument { Status = "Complete", Ended = DateTimeOffset.UtcNow, TranscriptModel = "large-v3-turbo-q8_0", RetainAudio = true,
+                Chunks = [new() { File = "mic-000000.wav", Channel = "mic", Duration = 20, Transcribed = true }], Segments = [new() { Start = 1, End = 2, Speaker = "Alex", Channel = "mic", Text = "The earlier transcript." }] };
+            archive.Save(complete);
+            var retranscribing = archive.Load(complete.Id); before = Stored(retranscribing);
+            Check(await SaveFails(retranscribing, Pass) && Stored(retranscribing) == before && retranscribing.Segments is [{ Speaker: "Alex", Text: "The earlier transcript." }] && retranscribing.TranscriptModel == "large-v3-turbo-q8_0",
+                "Re-transcribe whose transcript cannot be saved shows the earlier transcript, as saved, not the new one");
+
+            // A pass that fails after changing the meeting leaves it as saved too.
+            var failing = archive.Load(unfinished.Id); before = Stored(failing);
+            var passFailed = false;
+            try { await archive.CompleteAsync(failing, async () => { await Pass(failing); throw new InvalidOperationException("The audio could not be read."); }); }
+            catch (InvalidOperationException) { passFailed = true; }
+            Check(passFailed && Stored(failing) == before, "a final pass that fails after changing the meeting leaves it as saved");
+
+            await archive.CompleteAsync(finishing, () => Pass(finishing));
+            var stored = archive.Load(unfinished.Id);
+            Check(finishing is { Status: "Complete", UnfinishedReason: "", Ended: not null, Damage: "" } && Stored(stored) == Stored(finishing) && stored.Segments is [{ Text: "The final transcript." }] && stored.Chunks[0].Transcribed,
+                "a final transcript that is saved marks the meeting Complete in memory and on disk, and its card names only what the saved file still lacks");
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
     // The archive never follows a link or junction out of its folder: deleting a meeting whose folder is, or holds, a link to

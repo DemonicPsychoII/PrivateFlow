@@ -5,8 +5,10 @@ Windows only, published as is. These rules hold for every change.
 ## Privacy
 
 - Audio and speech recognition stay on the PC. No telemetry and no silent cloud fallback.
-- Only two opt-in features send text, never audio, to the OpenAI-compatible API the user configured: the Concise output style, which is off unless selected and falls back to the on-device Clean style on failure, and model-written meeting notes, which send the transcript of one meeting only when the user presses the button for that meeting and fall back to the extractive notes, with the reason shown, on failure. Notes written by the local model send nothing anywhere.
-- Do not commit audio, model weights, settings, transcripts, credentials or generated packages.
+- Only two opt-in features send text, never audio, to the OpenAI-compatible API the user configured: the Concise output style, which sends the dictated or transcribed text with the user's vocabulary as spellings to prefer, is off unless selected and falls back to the on-device Clean style on failure, and model-written meeting notes, which send the transcript of one meeting only when the user presses the button for that meeting and fall back to the extractive notes, with the reason shown, on failure. Notes written by the local model send nothing anywhere. A notes template the user makes is kept in `notes-templates.json` in the data folder until the user deletes it; model-written notes through the API also send the instructions written for its sections and the headings of its sections of points, never its name, description or words to look for.
+- A meeting mark can take a screenshot of the window in front, only that window and never while Private Flow itself, the lock or sign-in screen or a secure desktop is in front. It is off by default, stays on the PC in the meeting's folder, is never sent to the API or included in diagnostics, and is deleted with the meeting.
+- Voice memos keep the text of the newest 5 memos, never audio, in `memos.json` in the data folder until the user deletes them; a memo is never pasted and goes on the clipboard only through its Copy button. Other dictations are not kept.
+- Do not commit audio, model weights, settings, transcripts, screenshots, credentials or generated packages.
 
 ## Insertion safety
 

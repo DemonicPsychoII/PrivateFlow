@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace PrivateFlow.Core;
 
 public static class SpeechRuntime
@@ -21,9 +23,50 @@ public static class SpeechRuntime
         ? "Local speech processing failed: the decoder memory could not be allocated. Another program may be using the GPU memory."
         : $"Local speech processing failed (whisper code {code}).";
 
-    // GPU memory a model takes in use, from its file: measured on an 8 GB NVIDIA GPU with the pinned runtime, large-v3-turbo-q8_0 took 1.38
-    // and large-v3 with its eight-beam decoder cache 1.46 times its file size. Dictation decodes greedily and takes less.
-    public static long GpuMemoryNeeded(long modelBytes) => modelBytes * 3 / 2;
+    // Decoders that run at once: a final pass decodes with eight beams, whisper.cpp's limit, or with five when only those fit the free
+    // GPU memory. Greedy decoding, for dictation and the live preview, runs one, but five when it retries a window at a higher
+    // temperature (whisper.cpp's default best_of).
+    public const int FinalPassBeams = 8, ShortMemoryBeams = 5, GreedyDecoders = 5;
+
+    // GPU memory a model takes in use, in bytes: its weights (the file), its decoder caches and the working memory around them.
+    // Measured on an 8 GB NVIDIA GPU with the pinned runtime, in nvidia-smi's MiB (VALIDATION.md, "Transcription speed and GPU memory"):
+    // large-v3-turbo-q8_0 dictating 1,150 MiB; large-v3 3,550 MiB after loading and 4,310 MiB after its first eight-beam decode.
+    // Derived: the caches, computed from the model's decoder as whisper.cpp allocates them, account for 720 of the 760 MiB that decode
+    // added. The working memory (CUDA context and compute buffers) is what the measured totals leave after file and caches, 0.33 GB
+    // for large-v3 and 0.29 GB for turbo, raised to 0.38 GB for differences between runs. Both models share the large encoder; base and
+    // medium have smaller ones and were not measured, so they take the same working memory as an upper bound.
+    public static long GpuMemoryNeeded(long modelBytes, WhisperShape shape, int decoders) =>
+        modelBytes + WorkingMemory + KeysAndValues(shape, Padded(shape.AudioPositions)) + SelfAttentionCache(shape, decoders);
+    private const long WorkingMemory = 380_000_000;
+    // 16-bit keys and values per decoder layer over the header's audio and text positions, padded to 256, as whisper.cpp v1.9.2
+    // allocates them: cross-attention once, self-attention n + 2 times when n decoders run at once.
+    private static long SelfAttentionCache(WhisperShape shape, int decoders) => KeysAndValues(shape, Padded(shape.TextPositions) * (decoders > 1 ? decoders + 2 : 1));
+    private static long KeysAndValues(WhisperShape shape, long positions) => 2L * 2 * shape.DecoderLayers * shape.DecoderWidth * positions;
+    private static long Padded(int positions) => (positions + 255L) / 256 * 256;
+    // What a decode with more decoders than a loaded model's cache holds adds: the larger self-attention cache in place of the held
+    // one, and the 40 MiB of large-v3's measured eight-beam step that its caches do not explain.
+    public static long AddedByDecoders(WhisperShape shape, int held, int decoders) =>
+        decoders <= held ? 0 : SelfAttentionCache(shape, decoders) - SelfAttentionCache(shape, held) + 40L * 1024 * 1024;
+
+    // A final pass loads when the free GPU memory fits the estimate with five beams, the fewest it decodes with; a dictation loads, with
+    // a warning when the estimate does not fit. Before the estimate, 1.5 times the file decided every load, and as the estimate is
+    // measured for two models only, it refuses only what that bound refused too. A refusal names the lesser need, at which it loads.
+    public static (GpuMemoryDecision Decision, GpuMemory Memory) DecideSpeechLoad(long free, long total, long modelBytes, WhisperShape shape, bool finalPass)
+    {
+        var estimate = new GpuMemory(free, total, GpuMemoryNeeded(modelBytes, shape, finalPass ? ShortMemoryBeams : GreedyDecoders));
+        var before = estimate with { Needed = modelBytes * 3 / 2 };
+        var decision = DecideGpuLoad(estimate, finalPass);
+        if (decision != GpuMemoryDecision.Refuse) return (decision, estimate);
+        return DecideGpuLoad(before, finalPass) == GpuMemoryDecision.Refuse ? (decision, estimate with { Needed = Math.Min(estimate.Needed, before.Needed) })
+            : (finalPass ? GpuMemoryDecision.Load : GpuMemoryDecision.LoadWithWarning, estimate);
+    }
+
+    // What a final pass says about the model of its transcript: why the speech model stood in for the meeting model, and that too
+    // little free GPU memory left fewer beams; empty when neither happened.
+    public static string FinalModelNote(string fallback, string model, int beams) => string.Join(" ", new[]
+    {
+        fallback, beams is > 0 and < FinalPassBeams ? $"Too little GPU memory was free for {model} with {FinalPassBeams} beams, so it decoded with {beams}; the transcript may be slightly less accurate." : ""
+    }.Where(part => part.Length > 0));
 
     // A final pass, which can wait or fall back to a smaller model, refuses a model that does not fit the free memory. Dictation has
     // no smaller model, and a load that only spills over may still work, so it loads anyway with a warning unless the model is larger
@@ -88,3 +131,43 @@ public static class SpeechRuntime
 }
 
 public enum GpuMemoryDecision { Load, LoadWithWarning, Refuse }
+
+// The beams of each final-pass decode on one loaded model, from the GPU memory free at that decode: eight when what they add fits,
+// else five, the fewest a pass decodes with. whisper.cpp v1.9.2 grows a context's self-attention cache from one decoder to the most a
+// decode ran and never shrinks it. A greedy decode that retried with five candidates may have grown it unseen, so only beams count.
+public sealed class FinalPassBeamChoice(WhisperShape shape)
+{
+    private int decodersHeld = 1;
+    public int Beams(long free, long total) => total <= 0 || free >= SpeechRuntime.AddedByDecoders(shape, decodersHeld, SpeechRuntime.FinalPassBeams)
+        ? SpeechRuntime.FinalPassBeams : SpeechRuntime.ShortMemoryBeams;
+    public void Decoded(int beams) => decodersHeld = Math.Max(decodersHeld, beams);
+}
+
+// The width and layers of a Whisper model's decoder and its audio and text positions, which size its caches. large-v3-turbo has
+// large-v3's encoder and width but four decoder layers instead of 32.
+public sealed record WhisperShape(int DecoderWidth, int DecoderLayers, int AudioPositions = 1500, int TextPositions = 448)
+{
+    public static readonly WhisperShape Base = new(512, 6), Medium = new(1024, 24), Large = new(1280, 32), LargeTurbo = new(1280, 4);
+
+    // The ggml header whisper_model_load reads: the magic "ggml", then n_vocab, n_audio_ctx, n_audio_state, n_audio_head, n_audio_layer,
+    // n_text_ctx, n_text_state, n_text_head, n_text_layer, n_mels and ftype as 32-bit little-endian integers. Null for anything else.
+    public const int HeaderBytes = 48;
+    public static WhisperShape? Read(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < HeaderBytes || BinaryPrimitives.ReadUInt32LittleEndian(header) != 0x67676d6c) return null;
+        static int Field(ReadOnlySpan<byte> bytes, int offset) => BinaryPrimitives.ReadInt32LittleEndian(bytes[offset..]);
+        var (audioPositions, textPositions, width, layers) = (Field(header, 8), Field(header, 24), Field(header, 28), Field(header, 36));
+        return width is > 0 and <= 8192 && layers is > 0 and <= 256 && audioPositions is > 0 and <= 65536 && textPositions is > 0 and <= 65536
+            ? new(width, layers, audioPositions, textPositions) : null;
+    }
+
+    // For a catalogue model before it is downloaded.
+    public static WhisperShape OfCatalogueModel(string key) => key switch
+    {
+        ModelCatalogue.SpeechBase => Base,
+        ModelCatalogue.SpeechMedium => Medium,
+        ModelCatalogue.SpeechTurbo => LargeTurbo,
+        ModelCatalogue.SpeechFinalPass => Large,
+        _ => throw new ArgumentException($"{key} is not a Whisper model of the catalogue.", nameof(key))
+    };
+}

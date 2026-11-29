@@ -77,7 +77,7 @@ internal static class InsertionVerification
     }
 
     // A copy made during the paste delay that happens to contain the same text must not be
-    // overwritten by the restore (review finding on PR #2).
+    // overwritten by the restore (a review finding).
     private static string ClipboardOwnership()
     {
         const string text = "Private Flow ownership check";

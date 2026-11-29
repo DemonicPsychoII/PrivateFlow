@@ -30,7 +30,7 @@ try {
         }
         Copy-Item -LiteralPath README.md,LICENSE,THIRD_PARTY_NOTICES.md -Destination artifacts/app
         New-Item -ItemType Directory -Force -Path artifacts/app/scripts | Out-Null
-        Copy-Item -LiteralPath scripts/setup-engine.ps1,scripts/setup-rewrite.ps1,scripts/settings-file.ps1,scripts/models.json,scripts/install.ps1,scripts/uninstall.ps1 -Destination artifacts/app/scripts
+        Copy-Item -LiteralPath scripts/setup-engine.ps1,scripts/setup-rewrite.ps1,scripts/settings-file.ps1,scripts/runtime-archives.ps1,scripts/models.json,scripts/install.ps1,scripts/uninstall.ps1 -Destination artifacts/app/scripts
         Compress-Archive -Path artifacts/app/* -DestinationPath artifacts/PrivateFlow-win-x64.zip -Force
         $taskCommit = git rev-parse HEAD
         if ($LASTEXITCODE -ne 0) { throw 'Could not read the source commit.' }

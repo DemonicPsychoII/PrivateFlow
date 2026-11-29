@@ -3,7 +3,7 @@ using PrivateFlow.Core;
 
 namespace PrivateFlow.Windows;
 
-internal sealed record FinalPassRun(string Channel, double Start, double End, string Language, IReadOnlyDictionary<string, double> Probabilities, string Text);
+internal sealed record FinalPassRun(string Channel, double Start, double End, string Language, IReadOnlyDictionary<string, double> Probabilities, string Text, int Beams);
 
 // The step a long pass is in and how much of the whole pass is done, 0 to 1.
 internal sealed record MeetingProgress(string Step, double Share);
@@ -22,8 +22,6 @@ internal sealed class ProgressCallback<T>(Action<T> report) : IProgress<T>
 internal static class MeetingTranscriber
 {
     private const int Block = SpeechSegmentation.FrameSamples * 900;
-    // whisper.cpp's limit of eight decoders.
-    public const int BeamSize = 8;
     public const double Padding = 0.2;
     private const double MinimumSilence = 0.064, SwitchPenalty = 0.5;
     // Shares of a channel's progress for its three steps; decoding takes most of the time, detection is quicker per second of audio.
@@ -51,7 +49,7 @@ internal static class MeetingTranscriber
             }
             foreach (var (channel, recording) in audio)
             {
-                var name = channel == "mic" ? "microphone" : "system audio";
+                var name = document.ImportedFrom.Length > 0 ? document.ImportedFrom : channel == "mic" ? "microphone" : "system audio";
                 var (transcript, channelRuns) = await TranscribeAsync(recording, session, languages,
                     new ProgressCallback<MeetingProgress>(step => reporter?.Report(new($"{step.Step} · {name}", Math.Min(1, (done + step.Share * recording.Seconds) / Math.Max(1, total))))), token);
                 segments[channel] = transcript.ToList(); runs.AddRange(channelRuns.Select(run => run with { Channel = channel })); done += recording.Seconds;
@@ -60,7 +58,7 @@ internal static class MeetingTranscriber
         }, token, progress);
         // A cancel that arrives after the last decode still keeps the preview and the audio.
         token.ThrowIfCancellationRequested();
-        if (audio.Count > 0) { document.TranscriptModel = model.Name; document.ModelFallback = model.Fallback; }
+        if (audio.Count > 0) { document.TranscriptModel = model.Name; document.ModelFallback = model.Fallback; document.TranscriptBeams = FewestBeams(runs); }
         progress?.Report(new("Saving the transcript", 1));
         if (segments.TryGetValue("mic", out var microphone) && segments.TryGetValue("system", out var system))
         {
@@ -71,6 +69,8 @@ internal static class MeetingTranscriber
         document.MissingAudioSeconds = missingSeconds;
         return runs;
     }
+    // The fewest beams a run of the pass decoded with, fewer than eight when a load found too little free GPU memory; 0 when nothing was decoded.
+    internal static int FewestBeams(IEnumerable<FinalPassRun> runs) => runs.Select(run => run.Beams).DefaultIfEmpty().Min();
     public static string Prompt(MeetingDocument document, Settings settings) => MeetingVocabulary.Prompt(document.Vocabulary, document.Title, settings.Vocabulary, settings.Corrections);
     public static async Task<(IReadOnlyList<TranscriptSegment> Segments, IReadOnlyList<FinalPassRun> Runs)> TranscribeAsync(ChannelAudio audio, Settings settings,
         IReadOnlyList<string> languages, IProgress<MeetingProgress>? progress, CancellationToken token)
@@ -80,12 +80,12 @@ internal static class MeetingTranscriber
         foreach (var run in planned)
         {
             var decode = settings.Snapshot(); decode.Language = run.Language; decode.SpeechDetection = false;
-            var result = await WhisperEngine.TranscribeChunkAsync(Samples(audio, run, pieces, gains), decode, token, beamSize: BeamSize);
+            var result = await WhisperEngine.TranscribeChunkAsync(Samples(audio, run, pieces, gains), decode, token, beamSize: SpeechRuntime.FinalPassBeams);
             var added = SegmentAssembly.JoinSentences(result.Segments.Select(segment => segment with { Start = Math.Min(run.End, run.Start + segment.Start), End = Math.Min(run.End, run.Start + segment.End) }));
             transcript.AddRange(added);
             IReadOnlyDictionary<string, double> evidence = pieces.Skip(run.FirstPiece).Take(run.PieceCount).SelectMany(piece => piece.Languages)
                 .GroupBy(pair => pair.Key).ToDictionary(group => group.Key, group => Math.Round(group.Average(pair => pair.Value), 3));
-            runs.Add(new("", Math.Round(run.Start, 2), Math.Round(run.End, 2), run.Language, evidence, string.Join(" ", added.Select(segment => segment.Text))));
+            runs.Add(new("", Math.Round(run.Start, 2), Math.Round(run.End, 2), run.Language, evidence, string.Join(" ", added.Select(segment => segment.Text)), result.Beams));
             progress?.Report(new("Transcribing", DetectionShare + LanguageShare + (1 - DetectionShare - LanguageShare) * Math.Min(1, run.End / Math.Max(1, audio.Seconds))));
         }
         progress?.Report(new("Transcribing", 1));
@@ -199,7 +199,7 @@ internal static class MeetingTranscriber
         {
             var covered = channel.Select(chunk => (chunk.Offset, End: chunk.Offset + chunk.Duration)).ToArray();
             document.Segments.RemoveAll(segment => segment.Channel == channel.Key && covered.Any(range => segment.Start >= range.Offset - 0.5 && segment.Start < range.End));
-            var speaker = channel.Key == "mic" ? "You" : "Remote speaker";
+            var speaker = document.ImportedFrom.Length > 0 ? MeetingImport.Speaker : channel.Key == "mic" ? "You" : "Remote speaker";
             document.Segments.AddRange(segments[channel.Key].Where(segment => !string.IsNullOrWhiteSpace(segment.Text))
                 .Select(segment => new MeetingSegment { Start = segment.Start, End = Math.Max(segment.Start, segment.End), Text = segment.Text, Speaker = speaker, Channel = channel.Key }));
             foreach (var chunk in channel) chunk.Transcribed = true;

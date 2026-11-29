@@ -16,15 +16,7 @@ public partial class App : System.Windows.Application
         "--evaluate-meeting", "--evaluate-dictation", "--evaluate-recordings", "--write-notes", "--build-audio-library", "--verify-imports", "--verify-worker-faults"];
     protected override void OnStartup(StartupEventArgs e)
     {
-        // The interface is English, so its numbers and dates do not follow the region format of Windows: "3.4 GB" and "42%", not
-        // "3,4 GB" and "42 %". English rather than the invariant culture, which also writes "42 %".
-        System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
         base.OnStartup(e);
-        if (e.Args is ["--speech-worker", var pipe, var engine, var model, var memory])
-        {
-            _ = SpeechWorker.RunChildAsync(pipe, engine, model, memory);
-            return;
-        }
         if (e.Args.Length == 2 && e.Args[0] == "--export-icon")
         {
             // Regenerates assets/PrivateFlow.ico from the vector mark in BrandArt.

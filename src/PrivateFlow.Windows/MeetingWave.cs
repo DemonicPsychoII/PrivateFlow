@@ -71,4 +71,6 @@ internal sealed class MeetingHud : PillWindow
     public MeetingHud(Color systemColor) : this(new MirroredWaveform(systemColor)) { }
     private MeetingHud(MirroredWaveform wave) : base(wave, "Private Flow meeting recording") => Wave = wave;
     public MirroredWaveform Wave { get; }
+    // The confirmation of a mark, also while the window is hidden.
+    public void ShowMarked() => Flash(WorkspacePages.Theme<Brush>("Accent"), "Private Flow meeting recording, moment marked");
 }

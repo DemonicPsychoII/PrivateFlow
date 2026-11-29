@@ -606,12 +606,12 @@ static class SyntheticMeetings
         Languages: de,en
         Topics: Pipeline = Jenkins, Pipeline, build; Helm = Helm, chart; Urlaub = Urlaub, vacation
         Lena: Morgen zusammen, let's go round. Tobias? ## S
-        Tobias: Gestern hab ich den Jenkins build gefixt, der war seit Freitag rot. Heute mach ich die Helm charts für staging fertig. ## A:helm; owner=Tobias; due=heute | T: Freitag
+        Tobias: Gestern hab ich den Jenkins build gefixt, der war seit Freitag rot. Heute mach ich die Helm charts für staging fertig. ## A:helm; owner=Tobias; due=heute | T: Freitag | N:done=jenkins
         Lena: Super. Blocker?
-        Tobias: Ja, ich brauche noch Zugriff auf den Vault. Priya, kannst du mir den geben? ## A:vault; owner=Priya; due=-
+        Tobias: Ja, ich brauche noch Zugriff auf den Vault. Priya, kannst du mir den geben? ## A:vault; owner=Priya; due=- | N:blockers=vault
         Priya: Sure, I'll add you after the stand-up. ## A:vault
         Lena: Priya, du?
-        Priya: Yesterday I finished the load test report, the p95 is at 340 milliseconds now. Today I'm on the alerting rules.
+        Priya: Yesterday I finished the load test report, the p95 is at 340 milliseconds now. Today I'm on the alerting rules. ## N:done=load-test
         Lena: 340 is fine for now. Sollen wir das Ziel trotzdem auf 300 setzen? ## Q:ziel
         Tobias: Hm, ich weiß nicht, das ist eher eine Produktfrage.
         Priya: Agree, product should decide that.

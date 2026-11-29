@@ -11,6 +11,7 @@ $taskCatalogue = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'models.json'
 # Run without the app, the settings step goes through the locks Private Flow shares (settings-file.ps1); with Private Flow running on
 # the data folder, nothing is downloaded or changed.
 . (Join-Path $PSScriptRoot 'settings-file.ps1')
+. (Join-Path $PSScriptRoot 'runtime-archives.ps1')
 if (-not $ResultFile -and (Test-PrivateFlowRunning $DataRoot)) { throw "$PrivateFlowRunningMessage Nothing was downloaded or changed." }
 function Get-Pinned([string]$Key) {
     $taskFound = @($taskCatalogue.Models) + @($taskCatalogue.Runtimes) | Where-Object { $_.Key -eq $Key } | Select-Object -First 1
@@ -60,13 +61,15 @@ if ($Part -eq 'notes') {
     $taskSettings = @('LocalRewriteEnginePath', 'LocalRewriteModelPath')
     $taskReady = 'Local polish ready. Select Local polish explicitly; setup does not change output style.'
 }
-foreach ($taskEntry in $taskArchives) {
-    $taskArchive = Join-Path $taskCache $taskEntry.File
-    Get-VerifiedDownload $taskEntry.Url $taskArchive $taskEntry.Sha256
-    Expand-Archive -LiteralPath $taskArchive -DestinationPath $taskRuntime -Force
+# A runtime in place, the CUDA build with its CUDA runtime counted as one, is neither downloaded nor unpacked again (runtime-archives.ps1).
+$taskHashes = @($taskArchives | ForEach-Object { $_.Sha256 })
+if (-not (Test-RuntimeInPlace $taskRuntime $taskHashes)) {
+    foreach ($taskEntry in $taskArchives) { Get-VerifiedDownload $taskEntry.Url (Join-Path $taskCache $taskEntry.File) $taskEntry.Sha256 }
+    Install-RuntimeArchives $taskRuntime @($taskArchives | ForEach-Object { Join-Path $taskCache $_.File }) $taskHashes
 }
 # The app waits for this line before it lets a local model run again; the model download that follows does not touch the runtime.
 Write-Host 'Local model runtime is in place.'
+Remove-RuntimeArchives $DataRoot $taskCatalogue.Runtimes
 $taskExe = Get-ChildItem -LiteralPath $taskRuntime -Filter llama-server.exe -Recurse | Select-Object -First 1
 if (-not $taskExe) { throw 'Verified runtime did not contain llama-server.exe.' }
 $taskModel = Join-Path $taskModels $taskPinned.File

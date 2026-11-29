@@ -14,6 +14,7 @@ $taskCatalogue = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'models.json'
 # Run without the app, the settings step goes through the locks Private Flow shares (settings-file.ps1); with Private Flow running on
 # the data folder, nothing is downloaded or changed.
 . (Join-Path $PSScriptRoot 'settings-file.ps1')
+. (Join-Path $PSScriptRoot 'runtime-archives.ps1')
 if (-not $ResultFile -and -not $Recommend -and $Download -eq 'none' -and (Test-PrivateFlowRunning $DataRoot)) { throw "$PrivateFlowRunningMessage Nothing was downloaded or changed." }
 function Get-Pinned([string]$Key) {
     $taskFound = @($taskCatalogue.Models) + @($taskCatalogue.Runtimes) | Where-Object { $_.Key -eq $Key } | Select-Object -First 1
@@ -33,13 +34,12 @@ if ($Backend -eq 'auto') { $Backend = if (Get-Command nvidia-smi -ErrorAction Si
 if ($Model -eq 'auto') { $Model = if ($Backend -eq 'cuda12') { 'large-v3-turbo-q8_0' } else { 'base' } }
 $taskAsset = Get-Pinned "whisper-$Backend"
 $taskMeetingKey = if ($taskRequestedModel -eq 'auto' -and $Backend -eq 'cuda12') { 'large-v3' } else { '' }
+$taskRuntime = Join-Path $DataRoot "runtime\$Backend"
+$taskEngineInstalled = Test-RuntimeInPlace $taskRuntime @($taskAsset.Sha256)
 if ($Recommend) {
-    $taskMarker = Join-Path $DataRoot "runtime\$Backend\.archive-sha256"
-    $taskEngineInstalled = (Test-Path -LiteralPath $taskMarker) -and ((Get-Content -LiteralPath $taskMarker -Raw).Trim() -eq $taskAsset.Sha256)
-    [ordered]@{ Backend = $Backend; Model = $Model; MeetingModel = $taskMeetingKey; VoiceDetection = 'silero-v6.2.0'; EngineInstalled = [bool]$taskEngineInstalled } | ConvertTo-Json -Compress
+    [ordered]@{ Backend = $Backend; Model = $Model; MeetingModel = $taskMeetingKey; VoiceDetection = 'silero-v6.2.0'; EngineInstalled = $taskEngineInstalled } | ConvertTo-Json -Compress
     return
 }
-$taskRuntime = Join-Path $DataRoot "runtime\$Backend"
 $taskModels = Join-Path $DataRoot 'models'
 $taskCache = Join-Path $DataRoot 'downloads'
 function Get-VerifiedDownload([string]$Url,[string]$File,[string]$Hash) {
@@ -59,7 +59,7 @@ if ($Download -ne 'none') {
 }
 New-Item -ItemType Directory -Force -Path $taskRuntime,$taskModels,$taskCache | Out-Null
 $taskMissingBytes = 0
-foreach ($taskEntry in @(@{ Pinned = $taskAsset; Folder = $taskCache }, @{ Pinned = (Get-Pinned $Model); Folder = $taskModels },
+foreach ($taskEntry in @(@{ Pinned = $(if (-not $taskEngineInstalled) { $taskAsset }); Folder = $taskCache }, @{ Pinned = (Get-Pinned $Model); Folder = $taskModels },
         @{ Pinned = $(if ($taskMeetingKey) { Get-Pinned $taskMeetingKey }); Folder = $taskModels }, @{ Pinned = (Get-Pinned 'silero-v6.2.0'); Folder = $taskModels })) {
     if (-not $taskEntry.Pinned) { continue }
     $taskExisting = Get-Item -LiteralPath (Join-Path $taskEntry.Folder $taskEntry.Pinned.File) -ErrorAction SilentlyContinue
@@ -68,24 +68,14 @@ foreach ($taskEntry in @(@{ Pinned = $taskAsset; Folder = $taskCache }, @{ Pinne
 $taskInvariant = [Globalization.CultureInfo]::InvariantCulture
 if ($taskMissingBytes -ge 1e9) { Write-Host ([string]::Format($taskInvariant, 'Download size: {0:0.0} GB', $taskMissingBytes / 1e9)) }
 elseif ($taskMissingBytes -gt 0) { Write-Host ([string]::Format($taskInvariant, 'Download size: {0:0} MB', $taskMissingBytes / 1e6)) }
-$taskHash = $taskAsset.Sha256
-$taskArchive = Join-Path $taskCache $taskAsset.File
-Get-VerifiedDownload $taskAsset.Url $taskArchive $taskHash
-# Re-extracting an unchanged archive would overwrite DLLs a running speech worker may hold.
-$taskExtracted = Join-Path $taskRuntime '.archive-sha256'
-if (-not (Test-Path -LiteralPath $taskExtracted) -or (Get-Content -LiteralPath $taskExtracted -Raw).Trim() -ne $taskHash) {
-    # Installs from before the marker already hold this archive's files: every entry on disk with its size.
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $taskZip = [IO.Compression.ZipFile]::OpenRead($taskArchive)
-    try {
-        $taskDifferent = $taskZip.Entries | Where-Object { $_.Name } | Where-Object {
-            $taskFile = Get-Item -LiteralPath (Join-Path $taskRuntime $_.FullName) -ErrorAction SilentlyContinue
-            -not $taskFile -or $taskFile.Length -ne $_.Length
-        } | Select-Object -First 1
-    } finally { $taskZip.Dispose() }
-    if ($taskDifferent) { Expand-Archive -LiteralPath $taskArchive -DestinationPath $taskRuntime -Force }
-    Set-Content -LiteralPath $taskExtracted -Value $taskHash -Encoding ascii
+# Re-extracting an unchanged archive would overwrite DLLs a running speech worker may hold, so an engine in place is neither
+# downloaded nor unpacked again (runtime-archives.ps1).
+if (-not $taskEngineInstalled) {
+    $taskArchive = Join-Path $taskCache $taskAsset.File
+    Get-VerifiedDownload $taskAsset.Url $taskArchive $taskAsset.Sha256
+    Install-RuntimeArchives $taskRuntime @($taskArchive) @($taskAsset.Sha256)
 }
+Remove-RuntimeArchives $DataRoot $taskCatalogue.Runtimes
 $taskExe = Get-ChildItem -LiteralPath $taskRuntime -Filter whisper-cli.exe -Recurse | Select-Object -First 1
 if (-not $taskExe) { throw 'Verified archive did not contain whisper-cli.exe.' }
 $taskPinned = Get-Pinned $Model

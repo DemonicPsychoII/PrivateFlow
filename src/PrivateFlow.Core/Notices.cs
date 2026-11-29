@@ -105,7 +105,7 @@ public sealed class NoticeList
 // the newest unseen notice is named with its page. Notes and standing caveats are never unseen.
 public sealed class NoticeBoard
 {
-    private sealed record Entry(NoticeList List, string Page, string? Context, Func<bool> Active, Action? Reveal);
+    private sealed record Entry(NoticeList List, string Page, Func<string?> Context, Func<bool> Active, Action? Reveal);
     private readonly List<Entry> entries = [];
     private readonly Dictionary<(Entry Entry, string Key), long> unseen = [];
     private long sequence;
@@ -114,7 +114,9 @@ public sealed class NoticeBoard
 
     // active says whether the list's context is the one its page shows, such as the selected meeting; a page's own list is always.
     // reveal shows that context once the page is open.
-    public void Add(NoticeList list, string page, string? context = null, Func<bool>? active = null, Action? reveal = null)
+    public void Add(NoticeList list, string page, string? context = null, Func<bool>? active = null, Action? reveal = null) => Add(list, page, () => context, active, reveal);
+    // The context is named as it is when a notice is pointed to, such as a meeting renamed since its list was added.
+    public void Add(NoticeList list, string page, Func<string?> context, Func<bool>? active = null, Action? reveal = null)
     {
         var entry = new Entry(list, page, context, active ?? (() => true), reveal);
         entries.Add(entry);
@@ -162,7 +164,7 @@ public sealed class NoticeBoard
     }
     // The newest unseen notice with its page and context, for the status line.
     public (string Page, string? Context, Notice Notice)? Newest =>
-        unseen.OrderByDescending(pair => pair.Value).Select(pair => pair.Key.Entry.List.Find(pair.Key.Key) is { } notice ? (pair.Key.Entry.Page, pair.Key.Entry.Context, notice) : ((string, string?, Notice)?)null)
+        unseen.OrderByDescending(pair => pair.Value).Select(pair => pair.Key.Entry.List.Find(pair.Key.Key) is { } notice ? (pair.Key.Entry.Page, pair.Key.Entry.Context(), notice) : ((string, string?, Notice)?)null)
             .FirstOrDefault(found => found is not null);
     // "“Design review”: Notes could not be written. See History."
     public string? Pointer => Newest is { } newest ? $"{(newest.Context is null ? "" : newest.Context + ": ")}{newest.Notice.Title.TrimEnd('.')}. See {newest.Page}." : null;

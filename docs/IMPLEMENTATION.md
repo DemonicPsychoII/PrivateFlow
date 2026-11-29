@@ -21,14 +21,16 @@ Implementation of fourteen feature opportunities was requested on 2026-10-13.
 6. Snippets expand once, with longest-match precedence, quote protection and a
    literal mode. Snippet bodies bypass rewriting and contain only text.
 7. Explicit formatting/spelling mode composes newlines, bullets and identifiers;
-   it does not emit an Enter key. Exact remains verbatim.
+   it does not emit an Enter key. Exact remains verbatim. Technical mode adds code
+   commands (casings and spoken symbols); their code is kept through Clean and
+   must survive a rewrite unchanged.
 8. Task profiles snapshot language, style, vocabulary and formatting at start.
    Tray selection and profile shortcuts are explicit; executable matching cannot
    implicitly activate API rewriting.
 9. The latest original/final result and diff remain in RAM, with tray recovery.
 10. Audio file import uses the local pipeline and always opens a preview.
 11. Setup/health checks and exported metadata-only diagnostics never contain
-    audio, transcripts, prompts, credentials or private paths.
+    audio, transcripts, screenshots, prompts, credentials or private paths.
 12. Optional local polish uses a pinned llama.cpp runtime and Qwen3-4B Q4 model.
     Setup downloads are explicit. CPU rewriting avoids competing with GPU ASR.
     Output integrity checks and deterministic Clean fallback still apply.
@@ -40,8 +42,15 @@ Implementation of fourteen feature opportunities was requested on 2026-10-13.
     editable speakers, local summaries, evidence-linked actions, archive search
     and grounded questions use local data. The first archive lives on the PC;
     explicit export supports owner-managed backups without a required server.
+    A mark flags a moment of the recording; when the owner turns it on, it also
+    stores a PNG of the window in front in the meeting's folder, which stays on
+    the PC, is never sent to the API and is deleted with the meeting.
+    Import recording decodes an audio file the user already has into the same
+    channel chunks on this PC and runs the same final pass; the file is only read.
 
-Persistent dictation history remains off. Meeting retention is configurable and
+Persistent dictation history remains off. Voice memos are the one exception (the
+owner, 2026-11-23): the text of the newest 5 memos, never audio, stays in
+`memos.json` in the data folder until deleted; memos are never pasted. Meeting retention is configurable and
 deletion acts only on entries in the app-owned meeting archive. Local models,
 recordings and settings stay outside Git. Default API Concise stays opt-in.
 

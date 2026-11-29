@@ -1,0 +1,44 @@
+{
+  "Id": "stand-up",
+  "Name": "Stand-up",
+  "Description": "Per person: what is done, what comes next and what blocks the work.",
+  "RuleCaveat": "Built by rules on this PC, without a model. Listed next steps are usually right, but some are missing; done items and blockers are only sentences with words such as “finished” or “blocked”, so some are missing. Every point quotes the transcript rows it cites, so check it there. An owner is the row's speaker label or the person addressed; a due date is only words of the task's own rows.",
+  "RuleNotice": "Built by rules on this PC without a model. It lists only done items and blockers said with words such as “finished” or “blocked”.",
+  "Sections": [
+    {
+      "Key": "done", "Kind": "points", "Person": true, "Rules": "cues", "Point": "done item", "Points": "done items",
+      "Heading": "Done", "RuleHeading": "Done candidates — verify against the cited rows",
+      "Instruction": "what a person reports as finished since the last stand-up. person is who reports it, as the transcript names them; otherwise null.",
+      "Cues": [
+        "finished", "i've finished", "completed", "is done", "are done", "was done", "done with", "fixed", "merged", "shipped", "deployed", "released", "wrapped up",
+        "closed", "solved", "resolved", "delivered", "landed",
+        "fertig", "erledigt", "abgeschlossen", "gefixt", "behoben", "gemerged", "gemergt", "deployt", "ausgeliefert",
+        "terminé", "he terminado", "acabé", "he acabado", "arreglé", "he arreglado", "completé", "he completado", "desplegué", "cerré", "ya está"
+      ],
+      "NegationsBefore": [
+        "not", "no", "never", "nothing", "nobody", "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't", "won't", "can't", "cannot", "couldn't", "doesn't", "don't", "didn't",
+        "almost", "nearly", "will be", "should be", "has to be", "need to", "needs to", "i'll", "we'll",
+        "nicht", "nie", "nichts", "niemand", "mach ich", "mache ich", "machen wir", "werde", "muss", "soll",
+        "nunca", "tampoco", "casi", "voy a", "vamos a"
+      ],
+      "NotCues": ["fast fertig", "fast erledigt", "fast abgeschlossen", "fast gefixt", "fast behoben", "fast gemerged", "fast gemergt", "fast deployt", "fast ausgeliefert"]
+    },
+    {
+      "Key": "next", "Kind": "actions", "Rules": "actions", "Point": "next step", "Points": "next steps",
+      "Heading": "Next — check owner and due date against the cited rows", "RuleHeading": "Next — owner is the speaker or the person addressed, due date only as spoken",
+      "Instruction": "what a person takes on next. owner is that person. Give owner and due only when the transcript says who does it and by when; otherwise null. Never guess them."
+    },
+    {
+      "Key": "blockers", "Kind": "points", "Person": true, "Rules": "cues", "Point": "blocker", "Points": "blockers",
+      "Heading": "Blockers", "RuleHeading": "Blocker candidates — verify against the cited rows",
+      "Instruction": "what stops or slows a person's work, such as access, a review or an answer they wait for; never \"no blockers\". person is who is blocked, as the transcript names them; otherwise null.",
+      "Cues": [
+        "blocked", "blocker", "blockers", "blocking", "stuck", "waiting for", "waiting on", "still wait*", "can't continue", "cannot continue", "can't proceed", "need access", "no access", "don't have access", "do not have access",
+        "need help", "held up", "holding me up", "holding us up", "depends on",
+        "blockiert", "blockt", "hänge fest", "komme nicht weiter", "warte auf", "warte noch", "brauche noch", "brauche zugriff", "brauche hilfe", "kein zugriff", "keinen zugriff", "habe keinen zugriff", "fehlt mir", "fehlt noch", "hängt an", "hängt von",
+        "bloqueado", "bloqueada", "bloqueo", "atascado", "atascada", "esperando", "necesito acceso", "necesito ayuda", "no puedo seguir", "no puedo avanzar", "sin acceso", "no tengo acceso", "me falta", "depende de"
+      ],
+      "NotCues": ["no blocker", "no blockers", "kein blocker", "keine blocker", "ningún bloqueo", "sin bloqueo"]
+    }
+  ]
+}

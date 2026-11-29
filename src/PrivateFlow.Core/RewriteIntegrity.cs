@@ -20,8 +20,15 @@ public static partial class RewriteIntegrity
         if (!technical) return true;
         var spans = new List<string>();
         TechnicalSpans.Protect(expected, spans, '\ue600', '\ue601');
-        return spans.All(span => rewritten.Contains(span, StringComparison.Ordinal));
+        return spans.All(span => WholeCount(rewritten, span) > 0);
     }
+
+    // How often value stands whole in text. A longer identifier, path or file name (motorSpeedLimit, motor-speed-limit,
+    // config.json.bak) does not keep the one inside it; a symbol at an edge may touch its neighbour (maxSpeed=5 keeps "=").
+    internal static int WholeCount(string text, string value) => Regex.Count(text,
+        (IsWordCharacter(value[0]) ? @"(?<![\p{L}\p{N}_]|[\p{L}\p{N}_](?:[-.]|::|->))" : "") + Regex.Escape(value)
+        + (IsWordCharacter(value[^1]) ? @"(?![\p{L}\p{N}_]|(?:[-.]|::|->)[\p{L}\p{N}_])" : ""));
+    private static bool IsWordCharacter(char character) => char.IsLetterOrDigit(character) || character == '_';
 
     private static IEnumerable<string> Critical(string text) => CriticalToken().Matches(text).Select(m => m.Value.ToLowerInvariant())
         .Concat(Numbers().Matches(text).Select(m => Regex.Replace(m.Value.Replace(',', '.'), @"\s+", "")))

@@ -159,7 +159,7 @@ internal sealed partial class WorkspacePages
             modelsNotices.Report(new(RecommendedFailedKey, NoticeKind.Error, "The recommended transcription models were not installed", NoticeText.Short(failure), NoticeText.Detail(failure),
                 new("Try again", () => _ = InstallRecommendedAsync(group))));
         if (run.IsCancellationRequested) Report("Installing the recommended models was cancelled. Files already verified stay.");
-        else if (failure is null) Report("The recommended models are installed.");
+        else if (failure is null) Report("The recommended models are installed." + NotesModelOffered("the meeting notes model"));
         await RefreshRecommendationAsync();
         RefreshModels();
     }

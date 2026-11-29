@@ -1,0 +1,8 @@
+{
+  "Name": "Embedded systems",
+  "Terms": [
+    "UART", "SPI", "I2C", "CAN bus", "DMA", "GPIO", "ADC", "PWM", "RTOS", "Zephyr", "FreeRTOS", "CMSIS", "JTAG", "SWD", "NVIC", "Cortex-M",
+    "firmware", "bootloader", "devicetree", "Kconfig"
+  ],
+  "Corrections": []
+}

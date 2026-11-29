@@ -4,6 +4,18 @@ using System.Runtime.InteropServices;
 
 namespace PrivateFlow.Windows;
 
+// A process started from a PowerShell 7 session inherits PowerShell 7's module path. Windows PowerShell started with it loads
+// PowerShell 7's Microsoft.PowerShell.Utility, which lacks Get-FileHash, so every setup and update script stops at its first hash check.
+// Without the variable, PowerShell builds its own module path, as it does when started from Explorer.
+internal static class PowerShellChild
+{
+    public static ProcessStartInfo WithoutInheritedModulePath(this ProcessStartInfo start)
+    {
+        start.Environment.Remove("PSModulePath");
+        return start;
+    }
+}
+
 // Windows closes this job's handle when Private Flow exits for any reason, including a crash or
 // Task Manager, and then ends every helper assigned to it, such as the speech worker and llama-server.
 internal static class HelperProcessJob
@@ -40,6 +52,32 @@ internal static class HelperProcessJob
         if (AssignProcessToJobObject(Job.Value, process.Handle)) return;
         try { process.Kill(true); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
         throw new InvalidOperationException("Windows could not tie the helper process to Private Flow.");
+    }
+}
+
+// Long background work, a final pass and the notes model, runs at below-normal priority, so other programs stay responsive while it keeps
+// the processor busy. A dictation that waits for such work raises it to normal priority until its own turn, so its wait does not grow
+// while other programs are busy.
+internal sealed class HelperPriority
+{
+    private readonly Lock gate = new();
+    private int raised;
+    public void Apply(Process? helper, bool background) { lock (gate) Set(helper, background && raised == 0); }
+    // Disposing the result ends the raise.
+    public IDisposable Raise(Process? helper)
+    {
+        lock (gate) { raised++; Set(helper, false); }
+        return new Raised(this);
+    }
+    private static void Set(Process? helper, bool belowNormal)
+    {
+        try { if (helper is not null) helper.PriorityClass = belowNormal ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal; }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+    }
+    private sealed class Raised(HelperPriority priority) : IDisposable
+    {
+        private int ended;
+        public void Dispose() { if (Interlocked.Exchange(ref ended, 1) == 0) lock (priority.gate) priority.raised--; }
     }
 }
 

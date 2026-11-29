@@ -1,6 +1,6 @@
 # Removes a default installation of Private Flow from this PC: the program folder %LOCALAPPDATA%\Programs\PrivateFlow and
 # the installer's leftover copies next to it, the data folder %LOCALAPPDATA%\PrivateFlow with everything in it (settings, its lock files,
-# cloud reader token, models, runtimes, downloads, saved meetings with transcripts, notes and audio, and anything put
+# cloud reader token, models, runtimes, downloads, saved meetings with transcripts, notes, audio and screenshots, the voice memos, and anything put
 # there by hand), the dictations kept as test clips in %USERPROFILE%\PrivateFlowEvaluation\dictation-clips (audio and the
 # corrected text), the Start menu shortcut, the autostart entry, and the installer's and updater's leftovers in %TEMP%.
 # A relocated or custom installation is refused. It lists everything first and deletes only after the confirmation word,
@@ -158,7 +158,14 @@ foreach ($folder in @($programFolder) + $leftoverCopies + @($dataFolder) + $temp
 }
 if (Test-Path -LiteralPath $dataFolder) {
     $meetings = @(Get-ChildItem -LiteralPath "$dataFolder\meetings" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9a-f]{32}$' })
-    Write-Line "      Saved meetings: $($meetings.Count), with their transcripts, notes and audio"
+    Write-Line "      Saved meetings: $($meetings.Count), with their transcripts, notes, audio and screenshots"
+    # memos.json holds the text of the newest voice memos (VoiceMemos); a damaged file is deleted all the same.
+    $memoFile = "$dataFolder\memos.json"
+    if (Test-Path -LiteralPath $memoFile -PathType Leaf) {
+        # Windows PowerShell passes a parsed array on as one object; piping the variable lists its memos.
+        $memoCount = try { $memos = Get-Content -LiteralPath $memoFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop; @($memos | Where-Object { $_ }).Count } catch { 'unreadable' }
+        Write-Line "      Voice memos: $memoCount, their text in memos.json"
+    }
     foreach ($model in Get-ChildItem -LiteralPath "$dataFolder\models" -File -Force -ErrorAction SilentlyContinue) { Write-Line "      Model: $($model.Name)  $(Format-Size $model.Length)" }
 }
 $hasClips = $clipsFolder -and (Test-Path -LiteralPath $clipsFolder)
@@ -178,7 +185,7 @@ if (-not ((Test-Path -LiteralPath $programFolder) -or (Test-Path -LiteralPath $d
     exit 0
 }
 Write-Line
-Write-Line 'Everything in these folders is deleted, also files you put there yourself. Saved meetings, their transcripts, notes and audio, kept test clips, the settings and the downloaded models cannot be recovered.' 'Yellow'
+Write-Line 'Everything in these folders is deleted, also files you put there yourself. Saved meetings, their transcripts, notes, audio and screenshots, voice memos, kept test clips, the settings and the downloaded models cannot be recovered.' 'Yellow'
 if ($runningProcesses.Count -gt 0) {
     Write-Line 'Private Flow is running:' 'Yellow'
     foreach ($process in $runningProcesses) { Write-Line "  $($process.Name) (process $($process.ProcessId))" }

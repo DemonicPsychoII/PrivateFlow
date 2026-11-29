@@ -52,7 +52,7 @@ internal static class AudioLibraryBuilder
         catch (Exception error)
         {
             Directory.CreateDirectory(libraryFolder);
-            await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new { Passed = false, Error = error.Message }));
+            await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new { Passed = false, Error = error.Message, Exception = error.ToString() }));
             System.Windows.Application.Current.Shutdown(1);
         }
     }

@@ -9,9 +9,10 @@ using PrivateFlow.Core;
 //        a due date with alternatives ("Dienstag/nächste Woche Dienstag") is for one exchange that names the same deadline in two ways
 // Q:key  an open question (unanswered or deferred)
 // T:atom, atom  the clock times, dates and weekdays said in the row
+// N:section=key  the row states point key of the section of the meeting's template listed by cues, such as N:blockers=vault
 // S  small talk
-// Header lines: "Title:", "Vocabulary:", "Languages:", "Topics: topic = keyword, keyword; ...". "@mm:ss" on its own line moves the
-// clock (a pause or a shared screen); otherwise a row lasts as long as its words take at 2.5 words per second, plus a second.
+// Header lines: "Title:", "Template:", "Vocabulary:", "Languages:", "Topics: topic = keyword, keyword; ...". "@mm:ss" on its own line moves
+// the clock (a pause or a shared screen); otherwise a row lasts as long as its words take at 2.5 words per second, plus a second.
 sealed record GroundTruthAction(string Key, string? Owner, string? Due);
 sealed class SyntheticMeeting
 {
@@ -23,6 +24,8 @@ sealed class SyntheticMeeting
     public Dictionary<string, GroundTruthAction> Actions { get; } = [];
     public Dictionary<string, string> QuestionRows { get; } = [];
     public Dictionary<string, HashSet<string>> TimeAtoms { get; } = [];
+    // The rows of each point of each section listed by cues, by section key.
+    public Dictionary<string, Dictionary<string, HashSet<string>>> SectionRows { get; } = [];
     public HashSet<string> SmallTalk { get; } = [];
     public List<(string Topic, string[] Keywords)> Topics { get; } = [];
     public double Minutes => Document.Segments.Count == 0 ? 0 : Document.Segments[^1].End / 60;
@@ -35,6 +38,7 @@ sealed class SyntheticMeeting
         foreach (var raw in text.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0))
         {
             if (raw.StartsWith("Title:")) { document.Title = raw[6..].Trim(); continue; }
+            if (raw.StartsWith("Template:")) { document.Template = NotesTemplates.Find(raw[9..].Trim())?.Id ?? throw new InvalidDataException($"Unknown template in {name}."); continue; }
             if (raw.StartsWith("Vocabulary:")) { document.Vocabulary = raw[11..].Trim(); continue; }
             if (raw.StartsWith("Languages:")) { document.Languages = raw[10..].Trim(); continue; }
             if (raw.StartsWith("Topics:"))
@@ -63,6 +67,11 @@ sealed class SyntheticMeeting
                     case "Q": meeting.QuestionRows[value] = segment.Id; break;
                     case "S": meeting.SmallTalk.Add(segment.Id); break;
                     case "T": meeting.TimeAtoms[segment.Id] = [.. NotesScoring.Atoms(value, relative: false)]; break;
+                    case "N":
+                        var section = value.Split('=', 2);
+                        if (!meeting.SectionRows.TryGetValue(section[0].Trim(), out var points)) meeting.SectionRows[section[0].Trim()] = points = [];
+                        Add(points, section[1].Trim(), segment.Id);
+                        break;
                     case "A":
                         var fields = value.Split(';', StringSplitOptions.TrimEntries);
                         Add(meeting.ActionRows, fields[0], segment.Id);
@@ -106,33 +115,11 @@ static class NotesScoring
         var sections = Sections(notes);
         IReadOnlyList<Line> Section(params string[] headings) => sections.Where(section => headings.Any(heading => section.Heading.StartsWith(heading, StringComparison.Ordinal))).SelectMany(section => section.Lines).ToArray();
 
-        // Each line is credited with at most one ground-truth item, the one most of its citations rest on; lines matching nothing or an
-        // item already credited are noise.
-        (SectionScore Score, Dictionary<string, Line> Credited) Match(IReadOnlyList<Line> lines, IReadOnlyDictionary<string, HashSet<string>> truth)
-        {
-            var credited = new Dictionary<string, Line>(); var noise = 0;
-            foreach (var line in lines)
-            {
-                var best = truth.Select(item => (item.Key, Count: line.Rows.Count(item.Value.Contains))).Where(item => item.Count > 0 && !credited.ContainsKey(item.Key))
-                    .OrderByDescending(item => item.Count).Select(item => item.Key).FirstOrDefault();
-                if (best is null) noise++; else credited[best] = line;
-            }
-            return (new(truth.Count, lines.Count, credited.Count, noise), credited);
-        }
         var (decisions, decided) = Match(Section("Decision"), meeting.DecisionRows);
+        var (actions, acted) = Match(Section("Action"), meeting.ActionRows);
+        var (ownerRight, dueRight, bothRight) = OwnersAndDues(meeting, acted);
         var reversalsHandled = meeting.ChangedBy.Count(change => !decided.TryGetValue(change.Key, out var line) || line.Rows.Contains(change.Value)
             || Regex.IsMatch(line.Text, @"(?i)chang|geändert|cambi|instead|statt|en lugar|en vez|moved|verschoben|movido|replac|supersed"));
-        var (actions, acted) = Match(Section("Action"), meeting.ActionRows);
-        int ownerRight = 0, dueRight = 0, bothRight = 0;
-        foreach (var (key, line) in acted)
-        {
-            var truth = meeting.Actions[key];
-            var owner = Labelled(line.Text, "Owner"); var due = Labelled(line.Text, "Due");
-            var ownerOk = truth.Owner is null ? owner is null : owner is not null && truth.Owner.Split('/').Any(accepted => owner.Equals(accepted.Trim(), StringComparison.OrdinalIgnoreCase));
-            // A due date is right only when it says what the ground truth says, nothing more: "Friday, Monday" for "Friday" is wrong.
-            var dueOk = truth.Due is null ? due is null : due is not null && truth.Due.Split('/').Any(accepted => DueAtoms(accepted).SetEquals(DueAtoms(due)));
-            ownerRight += ownerOk ? 1 : 0; dueRight += dueOk ? 1 : 0; bothRight += ownerOk && dueOk ? 1 : 0;
-        }
         var (questions, _) = Match(Section("Open question"), meeting.QuestionRows.ToDictionary(entry => entry.Key, entry => new HashSet<string> { entry.Value }));
 
         var timeLines = Section("Times mentioned");
@@ -158,6 +145,74 @@ static class NotesScoring
         var smallTalk = overview.Count(line => line.Rows.Length > 0 && line.Rows.All(meeting.SmallTalk.Contains));
         return new(decisions, meeting.ChangedBy.Count, reversalsHandled, actions, ownerRight, dueRight, bothRight, questions, times, noisyTimeLines,
             meeting.Topics.Count, covered, overview.Count, smallTalk);
+    }
+
+    // Each line is credited with at most one ground-truth item, the one most of its citations rest on; lines matching nothing or an item
+    // already credited are noise.
+    private static (SectionScore Score, Dictionary<string, Line> Credited) Match(IReadOnlyList<Line> lines, IReadOnlyDictionary<string, HashSet<string>> truth)
+    {
+        var credited = new Dictionary<string, Line>(); var noise = 0;
+        foreach (var line in lines)
+        {
+            var best = truth.Select(item => (item.Key, Count: line.Rows.Count(item.Value.Contains))).Where(item => item.Count > 0 && !credited.ContainsKey(item.Key))
+                .OrderByDescending(item => item.Count).Select(item => item.Key).FirstOrDefault();
+            if (best is null) noise++; else credited[best] = line;
+        }
+        return (new(truth.Count, lines.Count, credited.Count, noise), credited);
+    }
+    private static (int Owner, int Due, int Both) OwnersAndDues(SyntheticMeeting meeting, Dictionary<string, Line> acted)
+    {
+        int ownerRight = 0, dueRight = 0, bothRight = 0;
+        foreach (var (key, line) in acted)
+        {
+            var truth = meeting.Actions[key];
+            var owner = Labelled(line.Text, "Owner"); var due = Labelled(line.Text, "Due");
+            var ownerOk = truth.Owner is null ? owner is null : owner is not null && truth.Owner.Split('/').Any(accepted => owner.Equals(accepted.Trim(), StringComparison.OrdinalIgnoreCase));
+            // A due date is right only when it says what the ground truth says, nothing more: "Friday, Monday" for "Friday" is wrong.
+            var dueOk = truth.Due is null ? due is null : due is not null && truth.Due.Split('/').Any(accepted => DueAtoms(accepted).SetEquals(DueAtoms(due)));
+            ownerRight += ownerOk ? 1 : 0; dueRight += dueOk ? 1 : 0; bothRight += ownerOk && dueOk ? 1 : 0;
+        }
+        return (ownerRight, dueRight, bothRight);
+    }
+
+    // The notes of a template scored section by section, the lines of each found by the section's heading in notes built by rules or
+    // written by a model. A section listed by cues is scored against its N tags, one of summary rows by the topics its lines name, and the
+    // others against the decisions, action items (with owner and due date) and open questions of the ground truth.
+    public static IReadOnlyList<TemplateSectionScore> ScoreSections(SyntheticMeeting meeting, string notes, NotesTemplate template)
+    {
+        var sections = Sections(notes);
+        var scores = new List<TemplateSectionScore>();
+        foreach (var section in template.Sections)
+        {
+            var lines = sections.Where(block => block.Heading == section.Heading || block.Heading == section.RuleHeading).SelectMany(block => block.Lines).ToArray();
+            switch (section.Rules)
+            {
+                case "summary":
+                    var text = string.Join("\n", lines.Select(line => line.Text));
+                    var covered = meeting.Topics.Count(topic => topic.Keywords.Any(keyword => text.Contains(keyword, StringComparison.OrdinalIgnoreCase)));
+                    var smallTalk = lines.Count(line => line.Rows.Length > 0 && line.Rows.All(meeting.SmallTalk.Contains));
+                    scores.Add(new(section.Key, new(meeting.Topics.Count, lines.Length, covered, smallTalk)));
+                    break;
+                case "actions":
+                    var (actions, acted) = Match(lines, meeting.ActionRows);
+                    var (owner, due, both) = OwnersAndDues(meeting, acted);
+                    scores.Add(new(section.Key, actions, owner, due, both));
+                    break;
+                case "times":
+                    scores.Add(new(section.Key, Score(meeting, notes).Times));
+                    break;
+                default:
+                    var truth = section.Rules switch
+                    {
+                        "decisions" => meeting.DecisionRows,
+                        "openQuestions" => meeting.QuestionRows.ToDictionary(entry => entry.Key, entry => new HashSet<string> { entry.Value }),
+                        _ => meeting.SectionRows.GetValueOrDefault(section.Key) ?? [],
+                    };
+                    scores.Add(new(section.Key, Match(lines, truth).Score));
+                    break;
+            }
+        }
+        return scores;
     }
 
     // A month counts once even when a date of that month is also said ("17. März" is "date 3-17", not also "month 3").
@@ -230,7 +285,11 @@ static class NotesScoring
     }
 }
 
-// "--notes-report" prints the scores of the extractive notes per meeting; "--notes-report export <folder>" writes each meeting as a
+// Owner, Due and Both count the action items whose owner, due date or both are right; Found of a summary section counts topics named.
+sealed record TemplateSectionScore(string Key, SectionScore Score, int OwnerRight = 0, int DueRight = 0, int BothRight = 0);
+
+// "--notes-report" prints the scores of the extractive notes per meeting; "--notes-report templates" those of the notes of each template on
+// its meetings; "--notes-report export <folder>" writes each meeting as a
 // meeting.json for --write-notes; "--notes-report show <meeting>" prints its notes; "--notes-report probe 'Ana|text' ..." prints the notes of the rows given; "--notes-report score <meeting> <notes file>" scores notes written elsewhere, such as by the API.
 static class NotesReport
 {
@@ -251,9 +310,27 @@ static class NotesReport
         SyntheticMeeting.Parse("stand-up", SyntheticMeetings.StandUp),
     ];
 
+    // The meetings of the templates' notes: those the cues were measured and set on, and those that played no part in setting them (the
+    // stand-up and the one-to-one of the general set read with those templates, and one written after the cues were fixed).
+    public static IReadOnlyList<SyntheticMeeting> TemplateDevelopment { get; } =
+    [
+        SyntheticMeeting.Parse("standup-en", TemplateMeetings.StandUp), SyntheticMeeting.Parse("one-to-one-de", TemplateMeetings.OneToOne),
+        SyntheticMeeting.Parse("design-review-en", TemplateMeetings.DesignReview), SyntheticMeeting.Parse("safety-review-en", TemplateMeetings.SafetyReview),
+    ];
+    public static IReadOnlyList<SyntheticMeeting> TemplateHeldBack { get; } =
+    [
+        SyntheticMeeting.Parse("stand-up-de-en", "Template: stand-up\n" + SyntheticMeetings.StandUp), SyntheticMeeting.Parse("one-to-one-en", "Template: one-to-one\n" + SyntheticMeetings.OneToOne),
+        SyntheticMeeting.Parse("safety-review-de", TemplateMeetings.SafetyReviewGerman),
+    ];
+
     public static void Run(string[] arguments)
     {
-        var meetings = Development.Concat(HeldBack).ToArray();
+        var meetings = Development.Concat(HeldBack).Concat(TemplateDevelopment).Concat(TemplateHeldBack).ToArray();
+        if (arguments is ["templates"])
+        {
+            Console.WriteLine(TemplateTable(TemplateDevelopment.Concat(TemplateHeldBack).Select(meeting => (meeting, MeetingArchive.Notes(meeting.Document)))));
+            return;
+        }
         if (arguments is ["export", var folder])
         {
             Directory.CreateDirectory(folder);
@@ -274,12 +351,28 @@ static class NotesReport
         if (arguments is ["score", var name, var file])
         {
             var meeting = meetings.Single(candidate => candidate.Name == name);
-            Console.WriteLine(Table([(meeting, Score(meeting, File.ReadAllText(file)))]));
+            Console.WriteLine(NotesTemplates.Of(meeting.Document).Id == NotesTemplates.GeneralId ? Table([(meeting, Score(meeting, File.ReadAllText(file)))]) : TemplateTable([(meeting, File.ReadAllText(file))]));
             return;
         }
-        Console.WriteLine(Table(meetings.Select(meeting => (meeting, Score(meeting, MeetingArchive.Notes(meeting.Document))))));
+        Console.WriteLine(Table(Development.Concat(HeldBack).Select(meeting => (meeting, Score(meeting, MeetingArchive.Notes(meeting.Document))))));
     }
     public static NotesScore Score(SyntheticMeeting meeting, string notes) => NotesScoring.Score(meeting, notes);
+
+    // One line per meeting and section: counts only, never the text of the notes.
+    public static string TemplateTable(IEnumerable<(SyntheticMeeting Meeting, string Notes)> rows)
+    {
+        static string Ratio(int part, int whole) => whole == 0 ? "–" : $"{part}/{whole}";
+        var lines = new List<string> { $"{"meeting",-18} {"template",-14} {"section",-14} {"recall",-8} {"precision",-10} owner, due, both right" };
+        foreach (var (meeting, notes) in rows)
+        {
+            var template = NotesTemplates.Of(meeting.Document);
+            foreach (var section in NotesScoring.ScoreSections(meeting, notes, template))
+                lines.Add($"{meeting.Name,-18} {template.Id,-14} {section.Key,-14} {Ratio(section.Score.Found, section.Score.Truth),-8} {Ratio(section.Score.Lines - section.Score.Noise, section.Score.Lines),-10} "
+                    + (template.Sections.Single(candidate => candidate.Key == section.Key).Kind == NotesTemplates.ActionsKind
+                        ? $"{Ratio(section.OwnerRight, section.Score.Truth)}, {Ratio(section.DueRight, section.Score.Truth)}, {Ratio(section.BothRight, section.Score.Truth)}" : ""));
+        }
+        return string.Join("\n", lines);
+    }
 
     public static string Table(IEnumerable<(SyntheticMeeting Meeting, NotesScore Score)> rows)
     {

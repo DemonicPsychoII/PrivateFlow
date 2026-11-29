@@ -20,7 +20,7 @@ static class OutputStyleChecks
         Same(TextCleanup.RemoveFillers("You know, it works. I mean it."), "It works. I mean it.", "phrase fillers only when set off by commas");
         Same(TextCleanup.RemoveFillers("Das ist eh egal, hmm."), "Das ist eh egal.", "German eh (anyway) survives while hmm is removed");
         Same(TextCleanup.RemoveFillers("uh"), "", "filler-only speech becomes empty");
-        // Review findings on PR #2: units, file names, paths and negations must survive Clean.
+        // Review findings: units, file names, paths and negations must survive Clean.
         Same(TextCleanup.RemoveFillers("Die Kapazität beträgt 5 Ah."), "Die Kapazität beträgt 5 Ah.", "ampere-hour unit after a number survives");
         Same(TextCleanup.RemoveFillers("Do not modify ah.txt."), "Do not modify ah.txt.", "file name that looks like a filler survives");
         Same(TextCleanup.RemoveFillers("Bitte benenne /tmp/um, in /tmp/out um."), "Bitte benenne /tmp/um, in /tmp/out um.", "path segment that looks like a filler survives");
@@ -84,7 +84,7 @@ static class OutputStyleChecks
         Check(ConcisePrompt.IsPlausible("Um so I did that with Claude Code. Sorry, I meant Codex.", "I did that with Codex."), "a shortened rewrite is accepted");
         Check(!ConcisePrompt.IsPlausible("What is the capital of France?", "I appreciate you sharing this, but I should clarify my role: I only clean up dictated text. Please share a transcript."),
             "a chat reply instead of a rewrite is rejected and falls back to Clean");
-        // Review round 1 on PR #4: chat replies that fit the length limit, and quoted corrections.
+        // Review round 1: chat replies that fit the length limit, and quoted corrections.
         Check(!ConcisePrompt.IsPlausible("What is the capital of France?", "Sure! Paris is the capital of France."), "short answer to a dictated question is rejected");
         Check(!ConcisePrompt.IsPlausible("What is the capital of France?", "Paris."), "answer without the dictated question is rejected");
         Check(!ConcisePrompt.IsPlausible("We ship today. Who reviews the build? Ask Anna.", "We ship today. Ask Anna."), "rewrite that drops a dictated question is rejected");
@@ -111,7 +111,7 @@ static class OutputStyleChecks
         Same(quotes.Count == 1 ? quotes[0] : "count " + quotes.Count, "\"never trust a number you didn't measure\"", "mixed quote keeps only the quoted words and one pair of marks");
         Check(!ConcisePrompt.IsPlausible(mixedSent, "He said [[Q1]] and \"can you remind me on Friday at 9.30 to send the report to Dr. Meyer?\"."),
             "rewrite that quotes the dictated question falls back to Clean");
-        // Review of PR #8: the token carries its own marks, so a mark moved past the next question is new.
+        // Review: the token carries its own marks, so a mark moved past the next question is new.
         Check(!ConcisePrompt.IsPlausible(mixedSent, "He said \"[[Q1]]. Can you remind me on Friday at 9.30 to send the report to Dr. Meyer?\""),
             "closing mark moved past the next question falls back to Clean");
         Check(ConcisePrompt.IsPlausible(mixedSent, "He said [[Q1]]. Can you remind me on Friday at 9:30 to send the report to Dr. Meyer?"), "rewrite that keeps the quote token is accepted");
@@ -126,7 +126,7 @@ static class OutputStyleChecks
         Same(TextCleanup.RemoveFillers("Open C:/release quote notes end quote/report.txt."), "Open C:/release quote notes end quote/report.txt.", "Clean keeps quote words inside an unquoted path");
         Same(TextCleanup.RemoveFillers("Use --quote text end quote."), "Use --quote text end quote.", "Clean keeps a --quote flag");
         Same(TextCleanup.RemoveFillers("He said quote \"C:/a b/c.txt\" end quote."), "He said \"C:/a b/c.txt\".", "spoken quote around a quoted path keeps one pair of marks");
-        // Review round 2 of PR #8: nested quotes at the edges keep their marks; unquoted paths with
+        // Review round 2: nested quotes at the edges keep their marks; unquoted paths with
         // spaces keep folder words that sound like markers.
         Same(TextCleanup.RemoveFillers("He said quote He said \"no wait, Maria\" end quote. Continue."), "He said “He said \"no wait, Maria\"”. Continue.", "nested quote at the end of a spoken quote keeps its marks");
         Same(TextCleanup.RemoveFillers("He said quote \"no wait, Maria\" and left end quote."), "He said “\"no wait, Maria\" and left”.", "nested quote at the start of a spoken quote keeps its marks");
@@ -153,7 +153,7 @@ static class OutputStyleChecks
         Check(TextCleanup.RemoveFillers(unclosed).Length > 0 && ConcisePrompt.Protect(unclosed, new List<string>()) == unclosed &&
             ConcisePrompt.Protect(unclosed + "end quote.", new List<string>()) == "[[Q1]]." && quoteTimer.Elapsed < TimeSpan.FromSeconds(10),
             $"66k characters of unclosed or one long spoken quote clean in linear time ({quoteTimer.ElapsedMilliseconds} ms)");
-        // Review round 3 of PR #8: a marker rejected inside a path must not swallow a later quotation,
+        // Review round 3: a marker rejected inside a path must not swallow a later quotation,
         // and a long quotation stays protected.
         quotes.Clear();
         Same(ConcisePrompt.Protect("Open C:/release quote notes/report.txt. He said quote \"no wait, Maria\" end quote. Continue.", quotes),
@@ -255,7 +255,7 @@ static class OutputStyleChecks
         Check(!RewriteIntegrity.PreservesMeaning("There is no wait time.", "There is wait time.", false), "\"no wait\" inside a phrase is content");
         Check(!RewriteIntegrity.PreservesMeaning("Wait, no one came.", "Wait, one came.", false), "\"wait, no one\" is content");
         Check(!RewriteIntegrity.PreservesMeaning("No, sorry, I cannot come.", "Sorry, I cannot come.", false), "an answer \"No, sorry\" stays protected");
-        // Review round 1 on PR #13: a kept cue must not pay for a deleted negation; "no wait" as a noun phrase is content.
+        // Review round 1: a kept cue must not pay for a deleted negation; "no wait" as a noun phrase is content.
         Check(!RewriteIntegrity.PreservesMeaning("There are no refunds. No wait, exchanges only.", "There are refunds. No wait, exchanges only.", false),
             "a cue kept by the rewrite cannot stand in for a deleted content negation");
         Check(!RewriteIntegrity.PreservesMeaning("There is no wait.", "There is a wait.", false), "\"no wait\" at a sentence end is content");
@@ -266,6 +266,8 @@ static class OutputStyleChecks
         Check(RewriteIntegrity.PreservesMeaning("There are no refunds. No wait, exchanges only.", "There are no refunds; exchanges only.", false),
             "a dropped cue keeps the content negation it follows");
         Check(!RewriteIntegrity.PreservesMeaning("Open C:/Projects/a.txt.", "Open C:/Projects/b.txt.", true), "technical mode protects paths");
+        Check(RewriteIntegrity.PreservesMeaning("Open config.json.", "Open config.json.", true) && !RewriteIntegrity.PreservesMeaning("Open config.json now.", "Open config.json.bak now.", true)
+            && !RewriteIntegrity.PreservesMeaning("Set motorSpeed.", "Set motorSpeedLimit.", true), "technical mode requires each technical token whole, not inside a longer one");
     }
 
     public static void VerifySpokenFormattingEmail()
@@ -285,11 +287,11 @@ static class OutputStyleChecks
             "Hi Anna,\n\nThanks for the update, I will send it by Friday.\n\nBest regards,\nAlex", "Whisper's comma before the closing becomes a full stop");
         foreach (var plain in new[] { "Hey, can you check this?", "I said hi to Anna, then left.", "Send best regards to Anna, please.", "The team sends Viele Grüße, Alex and Anna wave." })
             Same(Mail(plain), plain, "text that is no email keeps its layout: " + plain);
-        // Review round 1 on PR #15: fillers, dictated punctuation and long whitespace.
+        // Review round 1: fillers, dictated punctuation and long whitespace.
         foreach (var filler in new[] { "uh", "um", "ah", "erm", "you know", "I mean" })
             Same(Mail($"Hi Anna, {filler}, thanks for the update. Best regards, Alex."), "Hi Anna,\n\nThanks for the update.\n\nBest regards,\nAlex", $"email layout survives the filler \"{filler}\"");
         Same(Mail("Hallo Anna, äh, danke für das Update. Viele Grüße, Alex.", "de"), "Hallo Anna,\n\ndanke für das Update.\n\nViele Grüße,\nAlex", "German email layout survives a filler");
-        // Review round 2 on PR #15: the dictated greeting is reused, never re-guessed; technical first words keep their case.
+        // Review round 2: the dictated greeting is reused, never re-guessed; technical first words keep their case.
         Same(Mail("Hi Anna, uh, I will send the report. Best regards, Alex."), "Hi Anna,\n\nI will send the report.\n\nBest regards,\nAlex", "a capital \"I\" after a removed filler stays in the body");
         Same(Mail("Hi Anna, uh, Thanks for the update. Best regards, Alex."), "Hi Anna,\n\nThanks for the update.\n\nBest regards,\nAlex", "a capitalised body word stays in the body");
         Same(Mail("Hallo Anna, äh, Ich sende den Bericht. Viele Grüße, Alex.", "de"), "Hallo Anna,\n\nIch sende den Bericht.\n\nViele Grüße,\nAlex", "German capitalised body word stays in the body");
@@ -297,6 +299,8 @@ static class OutputStyleChecks
         Same(SpokenFormatting.Email("Hi Anna Bob will call.", "Hi, Anna Bob will call."), "Hi Anna Bob will call.", "no greeting with a name in the dictated text, no layout");
         Same(Mail("Hi Anna, mm is the unit. Best regards, Alex."), "Hi Anna,\n\nmm is the unit.\n\nBest regards,\nAlex", "a unit at the body start keeps its case");
         Same(Mail("Hi Anna, config.json is ready. Best regards, Alex."), "Hi Anna,\n\nconfig.json is ready.\n\nBest regards,\nAlex", "a file name at the body start keeps its case");
+        var reply = new PreparedDictation("Hi Anna, standard reply. Best regards, Alex.", [], [new PhraseRule { Original = "standard reply", Replacement = "thanks, noted" }], "en", false, true);
+        Same(reply.Restore(SpokenFormatting.Email(reply.Text, reply.Text)), "Hi Anna,\n\nthanks, noted.\n\nBest regards,\nAlex", "a snippet right after the greeting gets the email layout and stays as stored");
         Same(Mail("Hi Anna comma thanks for the update full stop best regards comma Alex full stop"),
             "Hi Anna,\n\nThanks for the update.\n\nBest regards,\nAlex", "dictated punctuation produces the email layout");
         Same(Mail("Hallo Anna Komma danke für das Update Punkt Viele Grüße Komma Alex Punkt", "de"),
@@ -484,7 +488,7 @@ static class OutputStyleChecks
         })
             Same(SpokenCorrections.Apply(dictated), dictated, "Backtrack keeps answers and content across sentence ends: " + dictated);
         // A value that continues with a hyphen is part of a word, not a repair; corrections after words that contain a number word
-        // (council review of 0.5.24) still apply.
+        // (review of 0.5.24) still apply.
         foreach (var dictated in new[] { "Use 3, no wait, 4-wheel drive.", "Use 3, no wait, 4\u2011wheel drive.", "Use 3, no wait, 4-1/2-inch bolts.", "Use 3, no wait, 4-20-mA sensors.", "Use 3, no wait, 4-1.5-inch bolts.", "Use 3, no wait, 4-0.5-mm wire.", "Use 3, no wait, 4-1,5mm Kabel.", "Nimm 3, Korrektur, 4,5-mm-Schrauben.", "Nimm 3, nein, 4,5-Zoll-Schrauben.",
             "Use 3, no wait, 4:3-ratio.", "Open 3, no wait, 4-6.pdf.", "Use 3, no wait, 4-2.txt.", "Use 500, no wait, 1,000-foot cable.",
             "Use 4, no wait, 16:9-format video.", "Use 3, no wait, 4,5mm cable.", "Use 3, no wait, 4\u2013wheel drive.",
@@ -496,7 +500,10 @@ static class OutputStyleChecks
             "Open 3, no wait, 4 pm.pdf.", "Es bleibt bei 20, nein, 50 am Tag sind zu viel.",
             "Not at 2, no, 3 pm works better.",
             "Es bleibt bei 20, nein, 2.50 am Tag sind zu viel.", "Use 3, no wait, 4.25 Uhr.",
-            "Let's meet at 3 p.m. Actually, 4 p.m. works better.", "We start at 9 a.m., actually 10 a.m. is too late." })
+            "Let's meet at 3 p.m. Actually, 4 p.m. works better.", "We start at 9 a.m., actually 10 a.m. is too late.",
+            "Let's meet at 3 p.m. Actually, at 4 p.m. I have a call.", "We start at 9 a.m., actually 10 a.m. I can't make it.",
+            "Let's meet at 3 p.m. Actually, 4 p.m. EST works better.", "The meeting is at 9 a.m. Actually, at 10 a.m. I have another meeting.",
+            "Meet at 3, actually 4:30 a.m. Next item.", "Use 5, no wait, 10:30 AM/FM radios.", "Open 3, no wait, 4:30pm.pdf." })
             Same(SpokenCorrections.Apply(dictated), dictated, "Backtrack keeps a value that is part of a hyphenated word: " + dictated);
         foreach (var (dictated, expected) in new[]
         {
@@ -505,12 +512,13 @@ static class OutputStyleChecks
             ("Use Room 3, no wait, Room 4-A today.", "Use Room 4-A today."), ("Use Room 3, no wait, Room 4, please.", "Use Room 4, please."), ("Meet at 3, no wait, 4:30 pm.", "Meet at 4:30 pm."),
             ("Meet at 3, no wait, 4:30pm.", "Meet at 4:30pm."), ("Meet at 3, actually 4:30 pm.", "Meet at 4:30 pm."),
             ("Meet at 3, no wait, at 4:30pm.", "Meet at 4:30pm."),
-            ("Meet at 3, actually 4:30 a.m. Next item.", "Meet at 4:30 a.m. Next item."),
-            ("Meet at 3. Sorry, I meant 4:30 p.m. Next item.", "Meet at 4:30 p.m. Next item."),
+            ("Meet at 3, actually 4:30 a.m.", "Meet at 4:30 a.m."), ("Meet at 3. Sorry, I meant 4:30 p.m.\nNext item.", "Meet at 4:30 p.m.\nNext item."),
+            ("Let's meet at 3, no wait, 4:30 tomorrow.", "Let's meet at 4:30 tomorrow."), ("The train leaves at 9:15, no wait, 9:45 from platform 3.", "The train leaves at 9:45 from platform 3."),
+            ("Wir treffen uns um 15:00, nein, um 16:30 morgen.", "Wir treffen uns um 16:30 morgen."),
             ("Treffen um 3, nein, um 4:30 Uhr.", "Treffen um 4:30 Uhr."), ("Pages 3, no wait, 4\u20136.", "Pages 4\u20136."), ("Am Montag, nein, Dienstag-Nachmittag.", "Am Dienstag-Nachmittag."), ("Wir arbeiten von 8 Uhr, nein, von 9 Uhr.", "Wir arbeiten von 9 Uhr."),
         })
             Same(SpokenCorrections.Apply(dictated), expected, "Backtrack applies a correction after a word that contains a number word, or to a range: " + dictated);
-        // Review round 1 on PR #14: continued sentences, earlier clauses, paths, quotations, unit case and alternatives.
+        // Review round 1: continued sentences, earlier clauses, paths, quotations, unit case and alternatives.
         foreach (var (dictated, expected) in new[]
         {
             ("Ship on Monday. Actually Tuesday, unlike Monday, is a holiday.", "Ship on Monday. Actually Tuesday, unlike Monday, is a holiday."),

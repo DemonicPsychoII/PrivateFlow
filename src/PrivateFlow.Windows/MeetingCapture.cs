@@ -21,6 +21,8 @@ internal sealed class MeetingCapture : IDisposable
     private IAudioSource? microphone, systemAudio;
     private bool microphoneFellSilent;
     private Task? recognition, stop;
+    // The marks being set, which the final pass waits for so each is in the meeting it saves.
+    private readonly List<Task> marking = [];
     // Why the final pass was cancelled; the first reason given is kept.
     private string? cancelReason;
     private readonly Stopwatch watch = new();
@@ -31,6 +33,10 @@ internal sealed class MeetingCapture : IDisposable
     // Why the chosen output device was not recorded, or null when it was.
     public string? PlaybackFallback { get; private set; }
     public bool MicrophoneSilent => microphoneSilence.Silent;
+    // The marks the meeting record holds; one that could not be saved is not counted.
+    public int MarkCount => Document.Marks.Count;
+    // The number of the last mark set, also for its screenshot's name.
+    private int markNumber;
     public event Action<string>? Changed;
     // The live preview stopped with this reason; the recording goes on.
     public event Action<string>? PreviewStopped;
@@ -114,14 +120,7 @@ internal sealed class MeetingCapture : IDisposable
         {
             await foreach (var audio in recorder.Chunks.ReadAllAsync())
             {
-                if (new DriveInfo(Path.GetPathRoot(archive.Root)!).AvailableFreeSpace < 256 * 1024 * 1024) throw new IOException("less than 256 MB free disk space.");
-                var peak = 0f;
-                foreach (var sample in audio.Samples) peak = Math.Max(peak, Math.Abs(sample));
-                var chunk = new MeetingChunk { File = $"{channel}-{number++:D6}.wav", Channel = channel, Offset = channelOffset + audio.Offset, Duration = audio.Samples.Length / 16000.0, Peak = Math.Round(peak, 6) };
-                var file = archive.ChunkPath(Document.Id, chunk.File); var partial = file + ".partial";
-                using (var writer = new WaveFileWriter(partial, new WaveFormat(16000, 16, 1))) writer.WriteSamples(audio.Samples, 0, audio.Samples.Length);
-                using (var durable = new FileStream(partial, FileMode.Open, FileAccess.Write, FileShare.None)) durable.Flush(true);
-                File.Move(partial, file);
+                var chunk = MeetingChunkFile.Write(archive, Document.Id, channel, number++, channelOffset + audio.Offset, audio.Samples, audio.Samples.Length);
                 await manifest.WaitAsync();
                 try { Document.Chunks.Add(chunk); archive.Save(Document); } finally { manifest.Release(); }
                 pending.Writer.TryWrite(chunk);
@@ -165,6 +164,31 @@ internal sealed class MeetingCapture : IDisposable
         foreach (var segment in channelSegments.Skip(oldCount)) document.Segments.Add(new() { Start = segment.Start, End = segment.End, Text = segment.Text, Speaker = segment.Speaker, Channel = chunk.Channel });
         document.Segments = document.Segments.OrderBy(s => s.Start).ToList(); chunk.Transcribed = true;
     }
+    // Marks this moment of the recording. screenshot, when given, saves the picture of the window in front into the file it is given and
+    // returns why there is none; it is called at once, so it reads the window in front at the moment of the mark. The mark is saved with
+    // or without its picture; a mark the meeting record could not take fails the task.
+    public Task<(MeetingMark Mark, string? NoScreenshot)> MarkAsync(Func<string, Task<string?>>? screenshot)
+    {
+        if (stop is not null) throw new InvalidOperationException("The meeting no longer records.");
+        var mark = new MeetingMark { Time = Math.Round(Seconds, 1) };
+        var marked = MarkCoreAsync(mark, ++markNumber, screenshot);
+        marking.Add(marked);
+        return marked;
+    }
+    private async Task<(MeetingMark Mark, string? NoScreenshot)> MarkCoreAsync(MeetingMark mark, int number, Func<string, Task<string?>>? screenshot)
+    {
+        string? noScreenshot = null;
+        if (screenshot is not null)
+        {
+            var name = MeetingMarks.ScreenshotName(number);
+            try { noScreenshot = await screenshot(archive.ScreenshotPath(Document.Id, name)); if (noScreenshot is null) mark.Screenshot = name; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { noScreenshot = "the picture could not be saved (" + ex.Message + ")."; }
+        }
+        await manifest.WaitAsync();
+        try { archive.SaveMark(Document, mark); }
+        finally { manifest.Release(); }
+        return (mark, noScreenshot);
+    }
     // Stops the capture and runs the final pass, which replaces the preview. finishLater, CancelProcessing or a failing pass leave
     // the meeting Interrupted with its preview and audio, to be finished later.
     public Task StopAsync(bool finishLater = false)
@@ -180,6 +204,8 @@ internal sealed class MeetingCapture : IDisposable
         // A device that does not confirm the stop is closed, which ends its chunks, so the last writes do not wait forever.
         foreach (var recorder in recorders) try { await recorder.StopAsync(); } catch (Exception ex) { CaptureError ??= ex.Message; recorder.Dispose(); }
         await Task.WhenAll(writes);
+        // A mark that failed was reported where it was set, whatever it threw; the stop goes on.
+        foreach (var marked in marking) try { await marked; } catch { }
         pending.Writer.TryComplete();
         if (recognition is not null) await recognition;
         watch.Stop(); Document.Ended = DateTimeOffset.UtcNow;
@@ -226,16 +252,47 @@ internal sealed class MeetingCapture : IDisposable
         if (document.Ended is null && document.Chunks.Count > 0) document.Ended = document.Started.AddSeconds(document.Chunks.Max(chunk => chunk.Offset + chunk.Duration));
         var session = settings.Snapshot(); session.OutputStyle = OutputStyle.Clean;
         try { await FinalizeAsync(archive, document, session, progress, token); }
+        // A meeting saved complete, before the pass or by it, stays complete: a failed pass or save leaves the meeting as it was saved before.
         catch (Exception ex) when (!token.IsCancellationRequested && document.Status != "Complete")
         {
             document.Status = "Interrupted"; document.UnfinishedReason = MeetingArchive.FinalTranscriptFailed(ex.Message); archive.Save(document);
             throw;
         }
     }
+    // Import recording: the file decoded on this PC by Media Foundation into a new meeting's chunks (MeetingImport.Decode), ready for the
+    // final pass. A file that cannot be opened, or whose header no recording has, is refused.
+    public static MeetingDocument ReadRecording(MeetingArchive archive, string path, string languages, bool retainAudio, IProgress<double>? progress, CancellationToken token,
+        string? template = null)
+    {
+        AudioFileReader file;
+        try { file = new AudioFileReader(path); }
+        catch (Exception ex) { throw new ImportRefusedException(MeetingImport.Unreadable(path, ex.Message)); }
+        using (file)
+        {
+            var (samples, length) = MeetingImport.Open(path, file, () => file.TotalTime, WhisperEngine.Mono16Khz);
+            return MeetingImport.Decode(archive, path, samples, length, languages, retainAudio, progress, token, template: template);
+        }
+    }
+    // The file read into a meeting, then the final pass of a recorded meeting, which deletes the audio unless retainAudio. A file without
+    // speech is refused; a refusal, a failure or a cancel leaves no meeting.
+    public static async Task<MeetingDocument> ImportAsync(MeetingArchive archive, string path, Settings settings, string languages, bool retainAudio,
+        IProgress<MeetingProgress>? progress, CancellationToken token, string? template = null)
+    {
+        var reading = MeetingImport.Reading(path);
+        progress?.Report(new(reading, 0));
+        var document = ReadRecording(archive, path, languages, retainAudio, new ProgressCallback<double>(share => progress?.Report(new(reading, MeetingImport.ReadingShare * share))), token, template);
+        try
+        {
+            await RetryAsync(archive, document, settings, token,
+                new ProgressCallback<MeetingProgress>(step => progress?.Report(step with { Share = MeetingImport.ReadingShare + (1 - MeetingImport.ReadingShare) * step.Share })));
+        }
+        catch { MeetingImport.Discard(archive, document); throw; }
+        if (document.Segments.Count == 0) { MeetingImport.Discard(archive, document); throw new ImportRefusedException(MeetingImport.NoSpeech(path)); }
+        return document;
+    }
     private static async Task FinalizeAsync(MeetingArchive archive, MeetingDocument document, Settings settings, IProgress<MeetingProgress>? progress, CancellationToken token)
     {
-        await MeetingTranscriber.FinalizeAsync(archive, document, settings, progress, token);
-        document.Ended ??= DateTimeOffset.UtcNow; document.Status = "Complete"; document.UnfinishedReason = ""; archive.Save(document);
+        await archive.CompleteAsync(document, () => MeetingTranscriber.FinalizeAsync(archive, document, settings, progress, token));
         // The transcript is final and saved; audio a scanner or another program holds open right now is deleted at the next start.
         if (!document.RetainAudio)
             try { archive.DeleteAudio(document.Id); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

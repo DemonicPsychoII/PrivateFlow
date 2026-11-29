@@ -17,8 +17,9 @@ internal static class DictationPipeline
         Action<bool>? waitEnded = null)
     {
         if (settings.OutputStyle == OutputStyle.Exact) return new(raw, TextCleanup.Clean(raw), null);
+        // Code commands belong to Technical mode, so ordinary prose keeps words such as "arrow" or "snake case".
         var prepared = new PreparedDictation(raw, settings.Corrections, settings.Snippets, settings.Language,
-            settings.LiteralMode, settings.SpokenFormatting);
+            settings.LiteralMode, settings.SpokenFormatting, settings.TechnicalMode);
         var clean = TextCleanup.RemoveFillers(prepared.Text);
         string? note = null;
         var result = clean;
@@ -28,14 +29,17 @@ internal static class DictationPipeline
             using var polish = CancellationTokenSource.CreateLinkedTokenSource(token, skipPolish);
             try
             {
+                // The rewrite reads the code the commands wrote, not tokens, and must give it back unchanged.
+                var sent = prepared.WithCode(clean);
                 // Bound rewrite requests independently of audio chunking; a long rewrite cannot
                 // silently return a truncated final transcript.
-                if (clean.Length > 12000) throw new InvalidOperationException("Long transcript uses Clean; select smaller sections for rewriting.");
+                if (sent.Length > 12000) throw new InvalidOperationException("Long transcript uses Clean; select smaller sections for rewriting.");
                 // Only the opt-in Concise style may send transcript text to the API, never audio; failures use Clean.
                 result = settings.OutputStyle == OutputStyle.Concise
-                    ? await ConciseRewriter.RewriteAsync(clean, settings, polish.Token)
-                    : await LocalRewriter.RewriteAsync(clean, settings, waiting, polish.Token, waitEnded);
+                    ? await ConciseRewriter.RewriteAsync(sent, settings, polish.Token)
+                    : await LocalRewriter.RewriteAsync(sent, settings, waiting, polish.Token, waitEnded);
                 if (!prepared.PreservesSnippets(result)) throw new InvalidOperationException("Rewrite changed a snippet.");
+                if (!prepared.PreservesCode(result)) throw new InvalidOperationException("Rewrite changed dictated code.");
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
@@ -44,8 +48,8 @@ internal static class DictationPipeline
             }
         }
         token.ThrowIfCancellationRequested();
-        // Layout last, before snippet bodies return: those stay exactly as stored.
+        // Layout last, before code and snippet bodies return: those stay exactly as written and stored.
         if (settings.SpokenFormatting && !settings.LiteralMode) result = SpokenFormatting.Email(result, prepared.Text);
-        return new(raw, prepared.Restore(result), note);
+        return new(raw, prepared.Restore(prepared.WithCode(result)), note);
     }
 }

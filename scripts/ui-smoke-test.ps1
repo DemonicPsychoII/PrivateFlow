@@ -32,16 +32,17 @@ function Wait-Meetings($taskWindow, $taskCount) {
     for ($taskTry = 0; $taskTry -lt 20; $taskTry++) { $taskNames = Get-Meetings $taskWindow; if ($taskNames.Count -eq $taskCount) { return $taskNames }; Start-Sleep -Milliseconds 50 }
     throw "The History list showed $((Get-Meetings $taskWindow) -join ' | ') instead of $taskCount meetings."
 }
-# A finished meeting in the isolated archive, written before the app starts.
+# A finished meeting in the isolated archive, written before the app starts; returns its start.
 function New-Meeting($taskTitle, $taskDaysAgo, [string[]]$taskLines) {
     $taskId = [Guid]::NewGuid().ToString('N')
-    $taskEnded = [DateTimeOffset]::UtcNow.AddDays(-$taskDaysAgo)
+    $taskEnded = [DateTimeOffset]::UtcNow.AddDays(-$taskDaysAgo); $taskStarted = $taskEnded.AddMinutes(-20)
     $taskIndex = 0
     $taskSegments = @($taskLines | ForEach-Object { $taskStart = 10 * $taskIndex; $taskIndex++; [ordered]@{ Id = [Guid]::NewGuid().ToString('N'); Start = $taskStart; End = $taskStart + 6; Speaker = 'You'; Channel = 'mic'; Text = $_ } })
-    $taskMeeting = [ordered]@{ Id = $taskId; Title = $taskTitle; Started = $taskEnded.AddMinutes(-20).ToString('o'); Ended = $taskEnded.ToString('o'); Status = 'Complete'; Chunks = @(); Segments = $taskSegments }
+    $taskMeeting = [ordered]@{ Id = $taskId; Title = $taskTitle; Started = $taskStarted.ToString('o'); Ended = $taskEnded.ToString('o'); Status = 'Complete'; Chunks = @(); Segments = $taskSegments }
     $taskFolder = Join-Path (Join-Path $taskRoot 'meetings') $taskId
     New-Item -ItemType Directory -Path $taskFolder -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $taskFolder 'meeting.json'), ($taskMeeting | ConvertTo-Json -Depth 5))
+    $taskStarted
 }
 function Wait-Title($taskWindow, $taskTitleId, $taskName) {
     for ($taskTry = 0; $taskTry -lt 20; $taskTry++) {
@@ -80,9 +81,9 @@ function Close-Settings($taskWindow) {
     throw 'Close did not close the settings popup.'
 }
 try {
-    New-Meeting 'Design review' 0 'Can we do the demo before lunch?','Lunch is at 12:30, so eleven would be safer.','The train leaves at twelve thirty.'
-    New-Meeting 'Supplier call' 1 'Call me back at 1230 about the invoice.'
-    New-Meeting 'Weekly sync' 2 'Nothing new this week.'
+    $taskDesignStarted = New-Meeting 'Design review' 0 'Can we do the demo before lunch?','Lunch is at 12:30, so eleven would be safer.','The train leaves at twelve thirty.'
+    $null = New-Meeting 'Supplier call' 1 'Call me back at 1230 about the invoice.'
+    $null = New-Meeting 'Weekly sync' 2 'Nothing new this week.'
     $taskProcess = Start-Process -FilePath $App -ArgumentList '--diagnostic-ui' -PassThru
     $taskWindow = $null
     $taskStartup = [Diagnostics.Stopwatch]::StartNew()
@@ -117,7 +118,9 @@ try {
     Close-Settings $taskWindow
     Open-Page $taskWindow 'History'
     $taskNames = Wait-Meetings $taskWindow 3
-    if (-not ($taskNames[0].StartsWith('Design review, Today '))) { throw "The History list did not start with the newest meeting: $($taskNames -join ' | ')." }
+    # History names the day as of when it lists a meeting: once midnight has passed since its start, as Today or as Yesterday.
+    $taskDays = @('Today') + @(if ($taskDesignStarted.LocalDateTime.Date -lt (Get-Date).Date) { 'Yesterday' })
+    if (-not @($taskDays | Where-Object { $taskNames[0].StartsWith("Design review, $_ ") })) { throw "The History list did not start with the newest meeting: $($taskNames -join ' | ')." }
     if (-not (Find-Element $taskWindow ([Windows.Automation.AutomationElement]::NameProperty) 'Delete expired meetings')) { throw 'Delete expired meetings was not on the History page.' }
     (Find-Prefixed $taskWindow ([Windows.Automation.ControlType]::ListItem) 'Design review').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $taskNotesTab = Find-Prefixed $taskWindow ([Windows.Automation.ControlType]::RadioButton) 'Notes'

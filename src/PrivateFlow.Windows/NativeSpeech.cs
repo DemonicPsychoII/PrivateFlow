@@ -25,8 +25,13 @@ internal sealed class NativeSpeech : IDisposable
     public GpuMemory? LowMemory { get; private set; }
     // The CUDA backend loaded and found a GPU, so the model runs there; a blocked or missing backend leaves it on the processor.
     public bool OnGpu { get; private set; }
+    // The GPU and ggml's call for its free memory, read at the load and again before every final-pass decode; null without CUDA.
+    private nint gpuDevice, baseLibrary;
+    private DeviceMemory? deviceMemory;
+    private FinalPassBeamChoice? beamChoice;
 
-    // canFallBack: the caller can wait or use a smaller model, so a model that does not fit the free GPU memory is refused.
+    // canFallBack: a final pass, which decodes with beams and can wait or use a smaller model, so a model that does not fit the free
+    // GPU memory is refused.
     // loadingWithLowMemory hears, before the slow load starts, that the model loads anyway into too little free GPU memory.
     public NativeSpeech(string engine, string model, bool canFallBack, Action<GpuMemory>? loadingWithLowMemory = null)
     {
@@ -142,7 +147,8 @@ internal sealed class NativeSpeech : IDisposable
             if (speech.Length < 1600) return new([], samples.Length / 16000.0, allowed[0]);
             chosen = DetectLanguage(speech, allowed).MaxBy(pair => pair.Value).Key;
         }
-        var defaults = defaultFull(request.BeamSize > 1 ? 1 : 0);
+        var beamSize = request.BeamSize > 1 ? Math.Min(request.BeamSize, BeamsThatFitNow()) : 0;
+        var defaults = defaultFull(beamSize > 1 ? 1 : 0);
         var language = Marshal.StringToCoTaskMemUTF8(chosen);
         var prompt = Marshal.StringToCoTaskMemUTF8(request.Vocabulary);
         var vad = Marshal.StringToCoTaskMemUTF8(request.VadPath);
@@ -158,9 +164,10 @@ internal sealed class NativeSpeech : IDisposable
             parameters.Vad = request.DetectSpeech ? (byte)1 : (byte)0;
             parameters.VadPath = vad;
             parameters.SuppressNonSpeechTokens = 1;
-            if (request.BeamSize > 1) parameters.BeamSize = request.BeamSize;
+            if (beamSize > 1) parameters.BeamSize = beamSize;
             var code = full(context, parameters, pinned.AddrOfPinnedObject(), samples.Length);
             if (code != 0) throw new InvalidOperationException(SpeechRuntime.ProcessingFailedMessage(code));
+            beamChoice?.Decoded(beamSize);
             var segments = new List<TranscriptSegment>();
             for (var i = 0; i < count(context); i++)
             {
@@ -169,7 +176,7 @@ internal sealed class NativeSpeech : IDisposable
                     TextCleanup.JoinSegments(content)));
             }
             var detected = Marshal.PtrToStringUTF8(Export<LanguageName>("whisper_lang_str")(Export<SegmentCount>("whisper_full_lang_id")(context))) ?? chosen;
-            return new(segments, samples.Length / 16000.0, detected);
+            return new(segments, samples.Length / 16000.0, detected, beamSize);
         }
         finally
         {
@@ -184,19 +191,38 @@ internal sealed class NativeSpeech : IDisposable
     // anyway with a warning. The CUDA backend reports the free memory of the device left by all programs.
     private void CheckGpuMemory(string directory, string model, bool canFallBack)
     {
-        var device = Marshal.GetDelegateForFunctionPointer<DeviceByType>(NativeLibrary.GetExport(backendLibrary, "ggml_backend_dev_by_type"))(GpuDeviceType);
-        if (device == 0) return;
+        gpuDevice = Marshal.GetDelegateForFunctionPointer<DeviceByType>(NativeLibrary.GetExport(backendLibrary, "ggml_backend_dev_by_type"))(GpuDeviceType);
+        if (gpuDevice == 0) return;
         OnGpu = true;
-        var baseLibrary = LoadRuntimeLibrary(System.IO.Path.Combine(directory, "ggml-base.dll"));
-        nuint available, total;
-        try { Marshal.GetDelegateForFunctionPointer<DeviceMemory>(NativeLibrary.GetExport(baseLibrary, "ggml_backend_dev_memory"))(device, out available, out total); }
-        finally { NativeLibrary.Free(baseLibrary); }
-        var memory = new GpuMemory((long)available, (long)total, SpeechRuntime.GpuMemoryNeeded(new System.IO.FileInfo(model).Length));
-        switch (SpeechRuntime.DecideGpuLoad(memory, canFallBack))
+        baseLibrary = LoadRuntimeLibrary(System.IO.Path.Combine(directory, "ggml-base.dll"));
+        deviceMemory = Marshal.GetDelegateForFunctionPointer<DeviceMemory>(NativeLibrary.GetExport(baseLibrary, "ggml_backend_dev_memory"));
+        var shape = ReadShape(model);
+        beamChoice = new(shape);
+        var (available, total) = GpuMemoryNow();
+        var (decision, memory) = SpeechRuntime.DecideSpeechLoad(available, total, new System.IO.FileInfo(model).Length, shape, canFallBack);
+        switch (decision)
         {
             case GpuMemoryDecision.Refuse: throw new GpuMemoryException(SpeechRuntime.GpuMemoryShortMessage(SpeechSetup.ModelName(model), memory), memory);
             case GpuMemoryDecision.LoadWithWarning: LowMemory = memory; break;
         }
+    }
+    private (long Free, long Total) GpuMemoryNow()
+    {
+        deviceMemory!(gpuDevice, out var available, out var total);
+        return ((long)available, (long)total);
+    }
+    private int BeamsThatFitNow()
+    {
+        if (beamChoice is null) return SpeechRuntime.FinalPassBeams;
+        var (available, total) = GpuMemoryNow();
+        return beamChoice.Beams(available, total);
+    }
+    // A file whose header is not a Whisper model's fails to load right after the check; until then it counts as large-v3, the largest.
+    private static WhisperShape ReadShape(string model)
+    {
+        var header = new byte[WhisperShape.HeaderBytes];
+        using var file = System.IO.File.OpenRead(model);
+        return file.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) == header.Length && WhisperShape.Read(header) is { } shape ? shape : WhisperShape.Large;
     }
     // GGML_BACKEND_DEVICE_TYPE_GPU in the pinned v1.9.2 ggml-backend.h.
     private const int GpuDeviceType = 1;
@@ -242,6 +268,7 @@ internal sealed class NativeSpeech : IDisposable
         if (vadContext != 0) { Export<ContextFree>("whisper_vad_free")(vadContext); vadContext = 0; }
         if (context != 0) { free(context); context = 0; }
         NativeLibrary.Free(library); NativeLibrary.Free(backendLibrary);
+        if (baseLibrary != 0) NativeLibrary.Free(baseLibrary);
     }
     private const uint LoadWithAlteredSearchPath = 0x8, FailCriticalErrors = 0x1;
     [DllImport("kernel32.dll")] private static extern uint GetErrorMode();

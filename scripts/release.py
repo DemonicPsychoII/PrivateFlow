@@ -37,7 +37,7 @@ PULL_REQUEST_REFERENCE = re.compile(r'(?<![\w&#/])#\d+(?!\w)')
 # What the package is built from or carries (build.sh and build.ps1 copy the files listed here; release_test.py checks that):
 # a change to any of them is a change to the shipped app, which takes the next version number.
 SHIPPED_PATHS = ('src/PrivateFlow.Windows/', 'src/PrivateFlow.Core/', 'assets/', 'Directory.Build.props', 'global.json', 'README.md', 'LICENSE',
-                 'THIRD_PARTY_NOTICES.md', 'scripts/setup-engine.ps1', 'scripts/setup-rewrite.ps1', 'scripts/settings-file.ps1', 'scripts/models.json',
+                 'THIRD_PARTY_NOTICES.md', 'scripts/setup-engine.ps1', 'scripts/setup-rewrite.ps1', 'scripts/settings-file.ps1', 'scripts/runtime-archives.ps1', 'scripts/models.json',
                  'scripts/install.ps1', 'scripts/uninstall.ps1')
 # The section of changes merged since the last version, numbered when a change to the shipped app is merged (assign-version).
 NEXT_HEADING = re.compile(r'# Private Flow next(?![\w.])(.*)')

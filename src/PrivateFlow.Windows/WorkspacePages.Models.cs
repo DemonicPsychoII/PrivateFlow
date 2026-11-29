@@ -30,7 +30,9 @@ internal sealed partial class WorkspacePages
     // An install or a removal ended, so what is installed may have changed.
     public event Action? ModelsChanged;
     private const string ModelInstallFailedKey = "model-install-failed", ModelRemoveRefusedKey = "model-remove-refused", ModelRemoveFailedKey = "model-remove-failed",
-        NotesInstallRefusedKey = "notes-install-refused", NotesInstallTitle = "Installing the meeting notes model";
+        NotesInstallRefusedKey = "notes-install-refused", NotesInstallTitle = "Installing the meeting notes model",
+        NotesModelForNotesKey = "notes-model-for-notes", NotesModelForPolishKey = "notes-model-for-polish";
+    private System.Windows.Controls.ComboBox? polishChoice;
 
     private WorkspacePage BuildModels()
     {
@@ -123,6 +125,49 @@ internal sealed partial class WorkspacePages
         SetupAsync("setup-rewrite.ps1", NotesInstallTitle, ModelCatalogue.NotesModel, (modelsNotices, NotesStatus.InstallFailedKey, "The meeting notes model was not installed"),
             progressViews[ModelCatalogue.NotesModel], step, partOfRun, "-Part", "notes");
 
+    // Installing the meeting notes model leaves notes rule-based (or with the API) and Local polish on its own model; the Write notes button
+    // on the Notes tab shows only once the model writes the notes. Right after the install, a card offers each switch. Like Install, the
+    // offer acts at once, but what it does is choose the model below, an unsaved change that Save preferences stores like a click there.
+    private void OfferNotesModel()
+    {
+        // The figures are those of the GPU; on the processor the first polish took 14 s, longer than with the Local polish model.
+        if (SpeechSetup.HasNvidiaGpu && ModelList.IsCudaBuild(settings.MeetingNotesEnginePath) && settings.MeetingNotesGpuLayers != 0
+            && settings.LocalPolishModel == LocalPolishModel.PolishModel && ShownPolishModel() == LocalPolishModel.PolishModel)
+            modelsNotices.Report(new(NotesModelForPolishKey, NoticeKind.Note, "Use the meeting notes model for Local polish too?",
+                "On the GPU the first polish took 4.8 to 5.0 s instead of about 10 s with the Local polish model, then 0.42 s; it holds about 3.1 GB of GPU memory while loaded. The choice waits for Save preferences.",
+                Action: new("Use it for Local polish", () =>
+                {
+                    ChoosePolishModel(LocalPolishModel.MeetingNotesModel);
+                    Report("Local polish: the meeting notes model is chosen below. Save preferences stores it.");
+                })));
+        // In front of the pile, as it is the one the install was for.
+        if (settings.MeetingNotesStyle != MeetingNotesStyle.LocalModel && meetings.ShownNotesStyle != MeetingNotesStyle.LocalModel)
+            modelsNotices.Report(new(NotesModelForNotesKey, NoticeKind.Note, "Write meeting notes with the new model?",
+                (settings.MeetingNotesStyle == MeetingNotesStyle.Api ? "Notes are still written through the API." : "Notes are still built by rules, so the Notes tab has no Write notes button.")
+                + " The choice waits for Save preferences.", Action: new("Use it for meeting notes", () =>
+                {
+                    meetings.ChooseNotesStyle(MeetingNotesStyle.LocalModel);
+                    Report("Meeting notes: the meeting notes model is chosen below. Save preferences stores it.");
+                })));
+    }
+    // An offer ends once its choice is shown or saved, or once the model is gone.
+    private void FollowNotesModelOffers()
+    {
+        var installed = MeetingNotesModel.IsInstalled(settings);
+        if (!installed || settings.MeetingNotesStyle == MeetingNotesStyle.LocalModel || meetings.ShownNotesStyle == MeetingNotesStyle.LocalModel) modelsNotices.Clear(NotesModelForNotesKey);
+        if (!installed || settings.LocalPolishModel == LocalPolishModel.MeetingNotesModel || ShownPolishModel() == LocalPolishModel.MeetingNotesModel) modelsNotices.Clear(NotesModelForPolishKey);
+    }
+    // " Models offers to use it for meeting notes and Local polish." while those offers stand, for the line that says the install ended.
+    private string NotesModelOffered(string model)
+    {
+        var uses = new[] { (NotesModelForNotesKey, "meeting notes"), (NotesModelForPolishKey, "Local polish") }.Where(offer => modelsNotices.Notices.Find(offer.Item1) is not null).Select(offer => offer.Item2).ToList();
+        return uses.Count == 0 ? "" : $" Models offers to use {model} for {string.Join(" and ", uses)}.";
+    }
+    private LocalPolishModel ShownPolishModel() =>
+        polishChoice?.SelectedItem is ComboBoxItem { Tag: string shown } ? Enum.Parse<LocalPolishModel>(shown) : settings.LocalPolishModel;
+    private void ChoosePolishModel(LocalPolishModel model) =>
+        polishChoice!.SelectedItem = polishChoice.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == model.ToString());
+
     // What runs now and keeps a model from being removed, or null.
     // The one gate of the page: an install, a removal, Apply or a check runs, and every other one waits until it has finished.
     private bool removing;
@@ -144,18 +189,34 @@ internal sealed partial class WorkspacePages
         if (RemoveRefusal(model) is { } refusal) { Refuse(refusal); return; }
         modelsNotices.Clear(ModelRemoveRefusedKey);
         var file = ModelList.OwnFile(model);
-        var size = ModelList.Size(new FileInfo(file).Length);
-        if (!await ConfirmationDialog.AskAsync(owner, $"Remove {name}?", $"Deletes the model file ({size}) from this PC. Install downloads it again.", "Remove")) return;
+        var modelBytes = new FileInfo(file).Length;
+        // The llama.cpp runtime of a language model goes with it unless another model still runs from it.
+        var runtime = ModelList.RuntimeToRemove(settings, model);
+        var runtimeBytes = runtime is null ? 0 : ModelFiles.FolderBytes(runtime);
+        var question = runtime is null ? $"Deletes the model file ({ModelList.Size(modelBytes)}) from this PC. Install downloads it again."
+            : $"Deletes the model file ({ModelList.Size(modelBytes)}) and its llama.cpp runtime ({ModelList.Size(runtimeBytes)}) from this PC. Install downloads both again.";
+        if (!await ConfirmationDialog.AskAsync(owner, $"Remove {name}?", question, "Remove")) return;
         // Asked again: something may have started while the question was open.
         if (RemoveRefusal(model) is { } later) { Refuse(later); return; }
         removing = true;
         try
         {
-            // A warm local model server holds its file open.
-            if (model.Use is ModelUse.Polish or ModelUse.Notes && !await LocalRewriter.StopIdleAsync()) { Refuse("The local model is in use. Remove it once it has finished."); return; }
+            // A local model server holds its files open: both stay stopped until the files are gone, and a dictation's polish waits meanwhile.
+            using var localModels = model.Use is ModelUse.Polish or ModelUse.Notes ? await LocalRewriter.ReserveAsync(LocalRewriter.RemovalTask) : null;
+            if (model.Use is ModelUse.Polish or ModelUse.Notes && localModels is null) { Refuse("The local model is in use. Remove it once it has finished."); return; }
             // Decided again on the real path right before deleting: a link put in place meanwhile is refused too.
             if (ModelFiles.DeletionRefusal(file, Settings.Root) is { } unsafeFile) { Refuse(unsafeFile); return; }
-            File.Delete(file); Report($"{name} removed; {size} freed.");
+            File.Delete(file);
+            var freed = modelBytes;
+            if (runtime is not null)
+            {
+                void RuntimeKept(string reason) => modelsNotices.Report(new(ModelRemoveFailedKey, NoticeKind.Error, $"The llama.cpp runtime of {name} was not removed", NoticeText.Short(reason), NoticeText.Detail(reason)));
+                if (ModelFiles.RuntimeDeletionRefusal(runtime, Settings.Root) is { } unsafeRuntime) RuntimeKept(unsafeRuntime);
+                else
+                    try { ModelFiles.DeleteRuntime(runtime); freed += runtimeBytes; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { RuntimeKept(ex.Message); }
+            }
+            Report($"{name} removed; {ModelList.Size(freed)} freed.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { modelsNotices.Report(new(ModelRemoveFailedKey, NoticeKind.Error, $"{name} was not removed", NoticeText.Short(ex.Message), NoticeText.Detail(ex.Message))); }
@@ -217,7 +278,7 @@ internal sealed partial class WorkspacePages
     {
         var speech = Description("");
         var openSpeech = Button("Open Speech recognition", () => openSettings(MainWindow.SpeechRecognitionTitle));
-        var polishChoice = Choice("Local polish model", settings.LocalPolishModel.ToString(),
+        var polishChoice = this.polishChoice = Choice("Local polish model", settings.LocalPolishModel.ToString(),
             (nameof(LocalPolishModel.PolishModel), "Local polish model, on the processor"), (nameof(LocalPolishModel.MeetingNotesModel), "Meeting notes model"));
         var notesRunsOn = Choice("Meeting notes model runs on", NotesLayersTag(settings.MeetingNotesGpuLayers), ("-1", "GPU, as many layers as fit"), ("0", "Processor only"));
         // A layer count entered in settings.json by hand stays as it is.
@@ -228,7 +289,6 @@ internal sealed partial class WorkspacePages
             notesRunsOn.SelectedItem = notesRunsOn.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == NotesLayersTag(layers));
         }
         OfferStoredLayers(settings.MeetingNotesGpuLayers);
-        LocalPolishModel ShownPolishModel() => Enum.Parse<LocalPolishModel>((string)((ComboBoxItem)polishChoice.SelectedItem).Tag);
         int ShownLayers() => int.Parse((string)((ComboBoxItem)notesRunsOn.SelectedItem).Tag);
         // The chosen Local polish model without its files: says so, with its install next to it.
         var polishMissingText = Description("");
@@ -256,6 +316,7 @@ internal sealed partial class WorkspacePages
             Show(notesForPolish.Button, shownPolish.Use == ModelUse.Notes && (!polishInstalled || polishInstalling));
             // The CUDA build of llama.cpp is what can choose; the processor build runs on the processor whatever is chosen.
             Show(notesRunsOnRow, File.Exists(settings.MeetingNotesEnginePath) ? ModelList.IsCudaBuild(settings.MeetingNotesEnginePath) : SpeechSetup.HasNvidiaGpu);
+            FollowNotesModelOffers();
         };
         polishChoice.SelectionChanged += (_, _) => { refreshUsedFor(); Changed(); };
         notesRunsOn.SelectionChanged += (_, _) => Changed();
@@ -273,9 +334,10 @@ internal sealed partial class WorkspacePages
         return (speechRow, Stack(
                 Row(Stack(new TextBlock { Text = "Local polish uses", Style = Theme("RowTitle") },
                     Description("The two models are about the same size, so the meeting notes model lets one download serve notes and polish. Measured with the app's own checks: " +
-                        "the meeting notes model polished 33 of 36 test dictations, 0.4 s typical on the GPU, where it holds about 3.1 GB until five idle minutes pass, and 2.5 s on the processor only; " +
-                        "the Local polish model polished 20 of 22 in an earlier test with other cases, 0.5 to 1.6 s on the processor. These times are with the model loaded: the first polish after Private Flow starts, " +
-                        "or after five idle minutes, loads it first, about 10 s for the Local polish model on the processor. A dictation still waits while meeting notes are written.")), polishChoice),
+                        "the meeting notes model polished 33 of 36 test dictations, 0.4 s typical on the GPU, where it holds about 3.1 GB while it stays loaded, and 2.5 s on the processor only; " +
+                        "the Local polish model polished 20 of 22 in an earlier test with other cases, 0.5 to 1.6 s on the processor. These times are with the model loaded. After Private Flow starts, " +
+                        "or once the model was unloaded, it loads while you dictate: about 10 s for the Local polish model on the processor. Keep Local polish warm under Speech recognition sets how long it stays loaded. " +
+                        "A dictation still waits while meeting notes are written.")), polishChoice),
                 polishMissing,
                 notesRunsOnRow,
                 notesStyle));

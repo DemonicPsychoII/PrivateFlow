@@ -89,4 +89,135 @@ static class AudioChecks
             Heard(62.7, 66.3, "The meeting in the film starts at 12.20.", -45)), "a long system segment does not lend its distant words to a remark on the microphone");
         Check(SpeechLanguages.Parse(" ES, en,xx,en,auto") is ["es", "en"] && SpeechLanguages.Parse(null).Count == 0, "meeting languages keep offered languages once, in order");
     }
+
+    public static void VerifyDeviceRefresh()
+    {
+        // Windows' audio endpoint notifications merged into few refreshes (0.5.19 refreshed once per notification: bursts of about 100
+        // property notifications from audio programs held the interface thread for 30 to 40 s). Every refresh here takes 0.33 s, as a real
+        // one took on that PC; the clock moves in 10 ms steps.
+        string Times(RefreshRun run) => string.Join(", ", run.Refreshes.Select(refresh => $"{refresh.Began.TotalSeconds:0.00}-{refresh.Shown.TotalSeconds:0.00} s"));
+        using (var run = new RefreshRun())
+        {
+            for (var notification = 0; notification < 1000; notification++) run.Schedule.Notify(DeviceNotification.Property);
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(run.Refreshes is [{ Began.TotalMilliseconds: >= 500 and < 520 }] && run.MostAtOnce == 1,
+                $"1,000 property notifications at once refresh once, 500 ms after the last ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            for (var notification = 0; notification < 100; notification++) { run.Schedule.Notify(DeviceNotification.Property); run.Pass(TimeSpan.FromMilliseconds(100)); }
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(run.Refreshes is [{ Began.TotalMilliseconds: >= 5000 and < 5020 }, { Began.TotalMilliseconds: >= 10000 and < 10020 }] && run.MostAtOnce == 1,
+                $"100 property notifications spread evenly over 10 s, never 500 ms apart, refresh twice: 5 s after the first and 5 s later ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            // A storm that goes on: a property notification every 100 ms for a minute.
+            for (var notification = 0; notification < 600; notification++) { run.Schedule.Notify(DeviceNotification.Property); run.Pass(TimeSpan.FromMilliseconds(100)); }
+            run.Pass(TimeSpan.FromSeconds(10));
+            var gaps = run.Refreshes.Zip(run.Refreshes.Skip(1), (earlier, later) => later.Began - earlier.Began).ToList();
+            Check(run.Refreshes.Count == 12 && run.Refreshes[0].Began < TimeSpan.FromSeconds(5.02) && gaps.All(gap => gap >= DeviceRefreshSchedule.PropertyInterval && gap < TimeSpan.FromSeconds(5.02))
+                && run.MostAtOnce == 1, $"a storm of one property notification every 100 ms for a minute refreshes every 5 s, the first 5 s after it began, and not again once it ended ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            for (var group = 0; group < 10; group++)
+            {
+                for (var notification = 0; notification < 10; notification++) run.Schedule.Notify(DeviceNotification.Property);
+                run.Pass(TimeSpan.FromSeconds(1));
+            }
+            run.Pass(TimeSpan.FromSeconds(10));
+            var gaps = run.Refreshes.Zip(run.Refreshes.Skip(1), (earlier, later) => later.Began - earlier.Began).ToList();
+            Check(run.Refreshes.Count == 3 && gaps.All(gap => gap >= DeviceRefreshSchedule.PropertyInterval) && run.MostAtOnce == 1,
+                $"100 property notifications in groups of ten, one group a second for 10 s, refresh at most every 5 s ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            foreach (var _ in Enumerable.Range(0, 3)) run.Schedule.Notify(DeviceNotification.Endpoint);
+            run.Pass(TimeSpan.FromSeconds(3));
+            Check(run.Refreshes is [{ Shown.TotalMilliseconds: < 1000 }], $"a device added (added, state and default notifications together) shows within 1 s, in one refresh ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            // Removed while a refresh reads the devices, which may have read them before: shown by the refresh after it.
+            run.Schedule.Notify(DeviceNotification.Endpoint);
+            run.Pass(TimeSpan.FromMilliseconds(260));
+            var removedAt = run.Now; var readingThen = run.Running == 1;
+            run.Schedule.Notify(DeviceNotification.Endpoint);
+            run.Pass(TimeSpan.FromSeconds(3));
+            Check(readingThen && run.Refreshes.Count == 2 && run.Refreshes[1].Began >= run.Refreshes[0].Shown && run.Refreshes[1].Shown - removedAt < TimeSpan.FromSeconds(1),
+                $"a device removed while a refresh reads shows within 1 s, in the refresh after it ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            // A device added while audio programs send property notifications without pause.
+            for (var notification = 0; notification < 30; notification++) { run.Schedule.Notify(DeviceNotification.Property); run.Pass(TimeSpan.FromMilliseconds(100)); }
+            var addedAt = run.Now; run.Schedule.Notify(DeviceNotification.Endpoint);
+            for (var notification = 0; notification < 30; notification++) { run.Schedule.Notify(DeviceNotification.Property); run.Pass(TimeSpan.FromMilliseconds(100)); }
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(run.Refreshes.Count == 2 && run.Refreshes[0].Shown - addedAt < TimeSpan.FromSeconds(1) && run.Refreshes[1].Began - run.Refreshes[0].Began >= DeviceRefreshSchedule.PropertyInterval,
+                $"a device added during a stream of property notifications shows within 1 s; the stream refreshes once after it ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            run.Schedule.Notify(DeviceNotification.Property);
+            run.Pass(TimeSpan.FromSeconds(1));
+            var atRest = run.Refreshes.Count == 1 && run.Refreshes[0].Shown < TimeSpan.FromSeconds(1);
+            // The latest a renamed device can show: renamed right after a refresh began.
+            run.Pass(TimeSpan.FromSeconds(10));
+            run.Schedule.Notify(DeviceNotification.Endpoint);
+            run.Pass(TimeSpan.FromMilliseconds(260));
+            var renamedAt = run.Now; run.Schedule.Notify(DeviceNotification.Property);
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(atRest && run.Refreshes.Count == 3 && run.Refreshes[2].Shown - renamedAt < TimeSpan.FromSeconds(5.5),
+                $"a property change, such as a renamed device, shows within 1 s at rest and within 5.5 s right after a refresh began ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            // Windows sets its clock back, as a time synchronisation can, while a refresh waits and again after one began.
+            run.Schedule.Notify(DeviceNotification.Endpoint);
+            run.Pass(TimeSpan.FromMilliseconds(100));
+            run.CorrectSystemClock(TimeSpan.FromMinutes(-10));
+            run.Pass(TimeSpan.FromSeconds(1));
+            run.Schedule.Notify(DeviceNotification.Property);
+            run.CorrectSystemClock(TimeSpan.FromMinutes(-10));
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(run.Refreshes is [{ Shown.TotalMilliseconds: < 1000 }, { Began.TotalMilliseconds: >= 5250 and < 5270 }],
+                $"with the system clock set back ten minutes while a refresh waits and again after one, an added device still shows within 1 s and a property change refreshes 5 s after that refresh began ({Times(run)})");
+        }
+        using (var run = new RefreshRun())
+        {
+            run.Schedule.Dispose();
+            run.Schedule.Notify(DeviceNotification.Endpoint); run.Schedule.Notify(DeviceNotification.Property);
+            run.Pass(TimeSpan.FromSeconds(10));
+            Check(run.Refreshes.Count == 0, "after the listener is disposed, notifications refresh nothing");
+        }
+    }
+
+    // A DeviceRefreshSchedule on a manual clock whose refresh takes RefreshTime and records when it began and when its lists were shown.
+    private sealed class RefreshRun : IDisposable
+    {
+        private static readonly TimeSpan RefreshTime = TimeSpan.FromMilliseconds(330), Step = TimeSpan.FromMilliseconds(10);
+        private readonly ManualClock clock = new();
+        private readonly long origin;
+        public List<(TimeSpan Began, TimeSpan Shown)> Refreshes { get; } = [];
+        public int Running { get; private set; }
+        public int MostAtOnce { get; private set; }
+        public DeviceRefreshSchedule Schedule { get; }
+        public RefreshRun()
+        {
+            origin = clock.GetTimestamp();
+            Schedule = new(() =>
+            {
+                var began = Now; Running++; MostAtOnce = Math.Max(MostAtOnce, Running);
+                var shown = new TaskCompletionSource();
+                clock.CreateTimer(_ => { Running--; Refreshes.Add((began, Now)); shown.TrySetResult(); }, null, RefreshTime, Timeout.InfiniteTimeSpan);
+                return shown.Task;
+            }, clock);
+        }
+        public TimeSpan Now => clock.GetElapsedTime(origin);
+        public void CorrectSystemClock(TimeSpan correction) => clock.CorrectSystemClock(correction);
+        public void Pass(TimeSpan time) { for (var passed = TimeSpan.Zero; passed < time; passed += Step) clock.Advance(Step); }
+        public void Dispose() => Schedule.Dispose();
+    }
 }

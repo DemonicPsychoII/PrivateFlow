@@ -132,6 +132,9 @@ static class JobSelectionChecks
             "the dictation evaluation script selects the clips and the dictation jobs and not the meeting ones");
         Check(Names(Engine("scripts/settings-file.ps1")).Contains("engine/setup/sample"), "the settings step setup-engine.ps1 loads selects the engine setup jobs");
         Check(Names(Engine("src/PrivateFlow.Windows/App.xaml.cs")).Contains("engine/smoke-test"), "App.xaml.cs, which runs --transcribe-file, selects the smoke test");
+        var workerEntry = Names(Engine("src/PrivateFlow.Windows/EntryPoint.cs"));
+        Check(workerEntry.IsSupersetOf(["engine/smoke-test", "engine/worker-faults"]) && workerEntry.Any(job => job.Contains("/dictation/")) && workerEntry.Any(job => job.Contains("/meeting/")),
+            "EntryPoint.cs, which starts the speech worker, selects the engine jobs");
         Check(Engine("src/PrivateFlow.Core/ExtractiveNotes.cs").Selected.All(choice => !choice.Job.Contains("/dictation/")), "a notes change selects no dictation accuracy job");
         Check(Engine("scripts/export-public.ps1", "tests/PrivateFlow.Tests/OutputStyleChecks.cs").Selected.Count == 0, "a publication script or a pure check file selects no engine job");
         var choice = Pure("src/PrivateFlow.Core/ExtractiveNotes.cs").Selected.First(each => each.Job == "pure/extractive-notes");
