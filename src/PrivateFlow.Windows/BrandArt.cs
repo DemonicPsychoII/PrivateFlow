@@ -7,14 +7,13 @@ using Color = System.Windows.Media.Color;
 
 namespace PrivateFlow.Windows;
 
-internal enum BrandState { Idle, Recording, Processing }
+internal enum BrandState { Idle, Recording, Meeting, Processing }
 
-// The Private Flow mark: five white wave bars on a black rounded square, the same shape
-// language as the recording pill. Drawn as vectors so tray, window and exe icons stay crisp
-// at every size; assets/PrivateFlow.ico is exported from here with --export-icon.
+// All shell and tray sizes share the speech bubble and waveform in a 32-unit coordinate system.
 internal static class BrandArt
 {
-    private static readonly double[] Bars = [.36, .7, 1, .7, .36];
+    private static readonly Geometry Bubble = Geometry.Parse("M6,6 H26 A3,3 0 0 1 29,9 V20 A3,3 0 0 1 26,23 H13 L7,28 V23 H6 A3,3 0 0 1 3,20 V9 A3,3 0 0 1 6,6 Z");
+    private static readonly double[] Bars = [0, 6, 10, 5, 0];
     private static readonly int[] IconSizes = [16, 20, 24, 32, 40, 48, 64, 256];
     private static readonly Dictionary<(BrandState, int), System.Drawing.Icon> trayCache = new();
 
@@ -23,32 +22,28 @@ internal static class BrandArt
         var visual = new DrawingVisual();
         using (var g = visual.RenderOpen())
         {
-            var radius = size * .22;
-            g.DrawRoundedRectangle(Brushes.Black, new System.Windows.Media.Pen(new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)), Math.Max(1, size / 32.0)),
-                new Rect(.5, .5, size - 1, size - 1), radius, radius);
-            // Whole-pixel bar geometry keeps the 16 px tray icon sharp. Whole pixels only center
-            // when the free space is even: five equal bars of odd width sat 1 px left in the
-            // 16 px icon, so the middle bar takes the spare pixel and heights match size parity.
-            var width = Math.Max(1, Math.Round(size * .09));
-            var gap = Math.Max(1, Math.Round(size * .07));
-            var middle = width + (size - Bars.Length * width) % 2;
-            var x = (size - (Bars.Length - 1) * (width + gap) - middle) / 2;
-            var maxHeight = size * .58;
-            for (var i = 0; i < Bars.Length; i++)
+            g.PushTransform(new ScaleTransform(size / 32.0, size / 32.0));
+            var fill = state switch
             {
-                var level = state == BrandState.Processing ? .45 + .55 * (Math.Sin(i * .9 - phase) + 1) / 2 * Bars[i] : Bars[i];
-                var height = Math.Max(width, Math.Round(maxHeight * level));
-                height += (size - height) % 2;
-                var barWidth = i == Bars.Length / 2 ? middle : width;
-                g.DrawRoundedRectangle(Brushes.White, null, new Rect(x, (size - height) / 2, barWidth, height), barWidth / 2, barWidth / 2);
-                x += barWidth + gap;
-            }
-            if (state == BrandState.Recording)
+                BrandState.Recording => Color.FromRgb(255, 59, 59),
+                BrandState.Meeting => Color.FromRgb(255, 139, 66),
+                BrandState.Processing => Color.FromRgb(142, 183, 255),
+                _ => Color.FromRgb(82, 199, 180)
+            };
+            g.DrawGeometry(new SolidColorBrush(fill), null, Bubble);
+            var ink = new SolidColorBrush(Color.FromRgb(4, 32, 28));
+            for (var index = 0; index < Bars.Length; index++)
             {
-                var dot = Math.Max(3, size * .2);
-                g.DrawEllipse(new SolidColorBrush(Color.FromRgb(255, 69, 58)), new System.Windows.Media.Pen(Brushes.Black, Math.Max(1, size / 24.0)),
-                    new System.Windows.Point(size - dot * .75, dot * .75), dot / 2, dot / 2);
+                var height = state == BrandState.Processing ? 2 + 4 * (1 + Math.Sin(index * 1.4 - phase)) : Bars[index];
+                g.DrawRoundedRectangle(ink, null, new Rect(7.8 + index * 3.5, 13.3 - height / 2, 2.4, height + 2.4), 1.2, 1.2);
             }
+            if (state is BrandState.Recording or BrandState.Meeting)
+            {
+                var outline = new System.Windows.Media.Pen(Brushes.White, 1.5);
+                if (state == BrandState.Recording) g.DrawEllipse(ink, outline, new System.Windows.Point(26, 7), 4, 4);
+                else g.DrawRoundedRectangle(ink, outline, new Rect(21, 3, 9, 8), 1, 1);
+            }
+            g.Pop();
         }
         var bitmap = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(visual);

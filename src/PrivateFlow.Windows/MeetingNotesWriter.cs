@@ -6,7 +6,7 @@ namespace PrivateFlow.Windows;
 // Notice is the yellow hint for extractive notes, shown with them by default and after a fallback.
 // Model names the model that wrote the notes and where it ran, null for extractive notes. Run says how a press of Write notes ended
 // that stored no notes: failed (with FallbackReason), cancelled, or the model found nothing to note; null when notes were written.
-public sealed record MeetingNotesResult(string Text, bool Written, int Dropped, string? FallbackReason, string? Notice, string? Model = null, NotesRun? Run = null);
+public sealed record MeetingNotesResult(string Text, bool Written, int Dropped, string? FallbackReason, string? Notice, string? Model = null, NotesRun? Run = null, NoteAction[]? Actions = null);
 
 // The pinned model the Local model notes style downloads, Qwen3.5-4B Q4_K_M (Apache-2.0), chosen in the notes evaluation of 2026-11-17
 // (docs/VALIDATION.md). Its setup is optional: the History page can offer it with its size, and nothing is downloaded before the user asks.
@@ -31,9 +31,13 @@ public static class MeetingNotesWriter
     public static string Destination(Settings settings) => settings.MeetingNotesStyle == MeetingNotesStyle.Api
         ? $"{settings.RewriteModel} at {(Uri.TryCreate(settings.RewriteEndpoint, UriKind.Absolute, out var endpoint) ? endpoint.Authority : settings.RewriteEndpoint)}"
         : LocalDestination;
+    public static IReadOnlyList<NotesPart> Parts(MeetingDocument document, Settings settings) =>
+        ModelNotes.Parts(document, settings.MeetingNotesStyle == MeetingNotesStyle.LocalModel
+            ? ModelNotes.MaximumLocalTranscriptCharacters(settings.MeetingNotesContextTokens) : ModelNotes.MaximumTranscriptCharacters);
+
     // A complete function, given the system prompt and the request, replaces the model so the verification never reaches one.
     public static async Task<MeetingNotesResult> WriteAsync(MeetingDocument document, Settings settings, CancellationToken cancellation,
-        Func<string, string, CancellationToken, Task<string>>? complete = null)
+        Func<string, string, CancellationToken, Task<string>>? complete = null, int confirmedRequests = 1, IProgress<(int Current, int Count)>? progress = null)
     {
         if (settings.MeetingNotesStyle == MeetingNotesStyle.Extractive)
             return new(MeetingArchive.Notes(document), false, 0, null, MeetingArchive.ExtractiveNotice(document));
@@ -44,19 +48,31 @@ public static class MeetingNotesWriter
             if (local && ModelNotes.UnsuitableLocalModel(settings.MeetingNotesModelPath, Size(settings.MeetingNotesModelPath)) is { } unsuitable) throw new InvalidOperationException(unsuitable);
             var length = ModelNotes.Transcript(document).Length;
             var maximum = local ? ModelNotes.MaximumLocalTranscriptCharacters(settings.MeetingNotesContextTokens) : ModelNotes.MaximumTranscriptCharacters;
-            if (length > maximum)
+            var parts = Parts(document, settings);
+            if (parts.Count == 0)
                 throw new InvalidOperationException($"The transcript is too long for {(local ? "the local model" : "one request")} ({length:N0} characters, at most {maximum:N0}).");
+            if (!local && parts.Count > 1 && confirmedRequests != parts.Count)
+                throw new InvalidOperationException($"Confirm all {parts.Count} requests before sending this meeting.");
             var model = local ? Path.GetFileNameWithoutExtension(settings.MeetingNotesModelPath) + " on this PC" : settings.RewriteModel + " through the API";
             // The template changes only the instructions of the prompt; the request carries what it carried before.
             var template = NotesTemplates.Of(document);
-            var answer = complete is not null ? await complete(ModelNotes.SystemFor(template), ModelNotes.Request(document), cancellation)
-                : local ? await LocalRewriter.WriteNotesAsync(settings, ModelNotes.SystemFor(template), ModelNotes.Request(document), ModelNotes.MaximumLocalAnswerTokens,
-                    TimeSpan.FromSeconds(Math.Clamp(300 + length / 10.0, 600, 1800)), ModelNotes.AnswerSchemaFor(template), cancellation)
-                : await ChatEndpoint.CompleteAsync(settings, ModelNotes.SystemFor(template), ModelNotes.Request(document), 8192,
-                    TimeSpan.FromSeconds(Math.Clamp(30 + length / 500.0, 60, 240)), cancellation);
-            var notes = ModelNotes.Read(answer, document, model, template);
+            var answers = new List<(string Answer, NotesPart? Part)>();
+            foreach (var part in parts)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                progress?.Report((answers.Count + 1, parts.Count));
+                var request = ModelNotes.Request(document, part.Transcript);
+                var answer = complete is not null ? await complete(ModelNotes.SystemFor(template), request, cancellation)
+                : local ? await LocalRewriter.WriteNotesAsync(settings, ModelNotes.SystemFor(template), request, ModelNotes.MaximumLocalAnswerTokens,
+                    TimeSpan.FromSeconds(Math.Clamp(300 + part.Transcript.Length / 10.0, 600, 1800)), ModelNotes.AnswerSchemaFor(template), cancellation)
+                : await ChatEndpoint.CompleteAsync(settings, ModelNotes.SystemFor(template), request, 8192,
+                    TimeSpan.FromSeconds(Math.Clamp(30 + part.Transcript.Length / 500.0, 60, 240)), cancellation);
+                answers.Add((answer, part));
+            }
+            cancellation.ThrowIfCancellationRequested();
+            var notes = ModelNotes.Combine(answers, document, model, template);
             if (notes.NothingFound) return new(MeetingArchive.Notes(document), false, 0, null, MeetingArchive.ExtractiveNotice(document), model, new(NotesRunOutcome.NothingFound, model, template));
-            return new(notes.Text, true, notes.Dropped + notes.NotTimes + notes.DueDatesLeftOut, null, null, model);
+            return new(notes.Text, true, notes.Dropped + notes.NotTimes + notes.DueDatesLeftOut, null, null, model, Actions: notes.Actions);
         }
         catch (Exception ex)
         {

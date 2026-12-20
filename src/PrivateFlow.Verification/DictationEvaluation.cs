@@ -56,6 +56,7 @@ internal sealed record StyleReport(string Style, string Final, string? Notice, E
 internal sealed record CaseReport(string Name, string Language, string Detected, bool WrongLanguage, string Source, IReadOnlyList<string> Tags, double Seconds, double ProcessingSeconds,
     string Raw, IReadOnlyList<StyleReport> Styles, IReadOnlyList<CheckReport> Checks)
 {
+    public IReadOnlyList<SpeechTiming>? SpeechStages { get; init; }
     public IReadOnlyList<double>? ProcessingRepetitions { get; init; }
     public PolishReport? Polish { get; init; }
 }
@@ -97,7 +98,7 @@ internal static class DictationEvaluation
             var folder = Path.Combine(Settings.Root, "evaluation-dictation"); Directory.CreateDirectory(folder);
             var repeat = Math.Max(1, suite.Repeat);
             // Every recording is transcribed before any style runs, so the speech model's GPU memory is measured without a Local polish server beside it.
-            var transcribed = new List<(DictationCase Entry, Settings Session, SpeechResult Speech, List<double> Calls)>();
+            var transcribed = new List<(DictationCase Entry, Settings Session, SpeechResult Speech, List<double> Calls, List<SpeechTiming> Stages)>();
             using (gpu.Measure("dictation", "greedy", SpeechSetup.ModelName(settings.ModelPath)))
                 foreach (var entry in suite.Cases)
                 {
@@ -107,19 +108,23 @@ internal static class DictationEvaluation
                     session.Corrections = entry.Corrections; session.Snippets = entry.Snippets;
                     var clip = entry.Clip.StartsWith("noise:", StringComparison.Ordinal) ? Noise(folder, double.Parse(entry.Clip[6..], System.Globalization.CultureInfo.InvariantCulture)) : entry.Clip;
                     var calls = new List<double>(); SpeechResult? speech = null;
+                    var stages = new List<SpeechTiming>();
                     for (var repetition = 0; repetition < repeat; repetition++)
                     {
                         var watch = Stopwatch.StartNew();
-                        var heard = await WhisperEngine.TranscribeRecordingAsync(clip, session, CancellationToken.None);
+                        SpeechResult heard;
+                        SpeechWorker.Measured += stages.Add;
+                        try { heard = await WhisperEngine.TranscribeRecordingAsync(clip, session, CancellationToken.None); }
+                        finally { SpeechWorker.Measured -= stages.Add; }
                         calls.Add(Math.Round(watch.Elapsed.TotalSeconds, 3)); speech ??= heard;
                     }
                     // The same language resolution as a live dictation: libraries then use the detected language.
                     if (session.Language == "auto" && SpeechLanguages.IsSpoken(speech!.Language)) session.Language = speech.Language;
-                    transcribed.Add((entry, session, speech!, calls));
+                    transcribed.Add((entry, session, speech!, calls, stages));
                 }
             var cases = new List<CaseReport>(); var conciseSent = 0; double? firstPolishSeconds = null;
             using (localPolishInstalled ? gpu.Measure("Local polish", "polish", Path.GetFileNameWithoutExtension(polishModelPath)) : null)
-                foreach (var (entry, session, speech, transcriptionCalls) in transcribed)
+                foreach (var (entry, session, speech, transcriptionCalls, stages) in transcribed)
                 {
                     var styles = new List<StyleReport>(); var finals = new Dictionary<OutputStyle, string>(); PolishReport? polish = null;
                     foreach (var style in Styles)
@@ -152,7 +157,7 @@ internal static class DictationEvaluation
                     var checks = entry.Checks.Select(check => new CheckReport(check.Description, check.Style, Holds(check, finals[Enum.Parse<OutputStyle>(check.Style)]))).ToList();
                     cases.Add(new(entry.Name, entry.Language, speech.Language, SpeechLanguages.IsSpoken(entry.Language) && speech.Language != entry.Language, entry.Source, entry.Tags,
                         Math.Round(speech.Seconds, 2), Math.Round(Timing.Median(transcriptionCalls) ?? 0, 3), speech.Text, styles, checks)
-                        { ProcessingRepetitions = transcriptionCalls.Count > 1 ? transcriptionCalls : null, Polish = polish });
+                        { SpeechStages = stages, ProcessingRepetitions = transcriptionCalls.Count > 1 ? transcriptionCalls : null, Polish = polish });
                 }
             LocalPolishReport? localPolish = null;
             if (localPolishInstalled)
@@ -181,6 +186,8 @@ internal static class DictationEvaluation
             Functional($"Keep speech model warm {(settings.KeepModelWarm ? "on keeps" : "off unloads")} the worker after a dictation", WhisperEngine.IsWarm == settings.KeepModelWarm);
             var flipped = settings.Snapshot(); flipped.KeepModelWarm = !settings.KeepModelWarm;
             var longest = suite.Cases.Where(entry => !entry.Clip.StartsWith("noise:", StringComparison.Ordinal)).MaxBy(entry => new FileInfo(entry.Clip).Length);
+            // The model and beams that finished the file, as a meeting report names them, so a job that shared the GPU sees a fallback.
+            object? fileTranscription = null;
             if (longest is not null)
             {
                 (SpeechResult Result, FinalModel Model) transcription;
@@ -190,6 +197,7 @@ internal static class DictationEvaluation
                     window.Model = GpuMemorySampler.PassModels(transcription.Model.Name, transcription.Model.Fallback, SpeechSetup.ModelName(flipped.MeetingModelPath));
                 }
                 var file = transcription.Result;
+                fileTranscription = new { FinalPassModel = transcription.Model.Name, FinalPassFallback = transcription.Model.Fallback, FinalPassBeams = file.Beams };
                 Functional($"Keep speech model warm {(flipped.KeepModelWarm ? "on keeps" : "off unloads")} the worker after a dictation", WhisperEngine.IsWarm == flipped.KeepModelWarm);
                 Functional("File transcription returns ordered segments inside the recording and exports them as subtitles",
                     file.Segments.Count > 0 && file.Segments.Zip(file.Segments.Skip(1)).All(pair => pair.First.Start <= pair.Second.Start)
@@ -208,7 +216,7 @@ internal static class DictationEvaluation
                 Passed = true, Created = DateTimeOffset.Now, Model = Path.GetFileName(settings.ModelPath), Backend = SpeechSetup.Processor(settings.EnginePath) == "GPU" ? "CUDA" : "CPU",
                 suite.LanguageMode, settings.SpeechDetection, settings.KeepModelWarm, LocalPolishInstalled = localPolishInstalled, ModelLoadSeconds = Math.Round(modelLoadSeconds, 2),
                 Repeat = repeat, StubRequests = stub.Requests, FailedChecks = cases.Sum(entry => entry.Checks.Count(check => !check.Passed)) + functional.Count(check => !check.Passed),
-                LocalPolish = localPolish, GpuMemory = gpu.Report(), Functional = functional, Groups = groups, Cases = cases
+                LocalPolish = localPolish, GpuMemory = gpu.Report(), FileTranscription = fileTranscription, Functional = functional, Groups = groups, Cases = cases
             }, options));
             System.Windows.Application.Current.Shutdown(0);
         }

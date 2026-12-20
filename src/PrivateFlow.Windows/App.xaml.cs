@@ -6,13 +6,15 @@ namespace PrivateFlow.Windows;
 public partial class App : System.Windows.Application
 {
     private Mutex? instance;
+    private EventWaitHandle? showRequest;
+    private RegisteredWaitHandle? activation;
     // The diagnostic instance of the verification host (src/PrivateFlow.Verification): capture, shortcuts and insertion stay off. The app
     // itself never sets it.
     internal static bool DiagnosticMode { get; set; }
     // The test build's audio library in place of the microphone; null in normal use.
     internal static LibraryAudio? LibraryAudio { get; private set; }
     // The verification and evaluation modes are in PrivateFlow.Verification.exe, which is built beside the package and not part of it.
-    private static readonly string[] VerificationSwitches = ["--verify-workspace", "--diagnostic-ui", "--verify-overlay", "--verify-insert", "--insert-fixture",
+    private static readonly string[] VerificationSwitches = ["--verify-recording", "--verify-history", "--verify-queued-dictation", "--verify-workspace", "--diagnostic-ui", "--verify-overlay", "--verify-insert", "--insert-fixture",
         "--evaluate-meeting", "--evaluate-dictation", "--evaluate-recordings", "--write-notes", "--build-audio-library", "--verify-imports", "--verify-worker-faults"];
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -53,7 +55,18 @@ public partial class App : System.Windows.Application
             return;
         }
         instance = new Mutex(true, "Local\\PrivateFlow-" + Environment.UserName, out var first);
-        if (!first) { System.Windows.MessageBox.Show("Private Flow is already running. Open it from the system tray."); Shutdown(); return; }
+        var showName = "Local\\PrivateFlow-Show-" + Environment.UserName;
+        if (!first)
+        {
+            if (EventWaitHandle.TryOpenExisting(showName, out var existing))
+            {
+                using (existing) existing.Set();
+            }
+            else System.Windows.MessageBox.Show("Private Flow is starting. Open it from the system tray.");
+            Shutdown();
+            return;
+        }
+        showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, showName);
         MainWindow window;
         while (true)
         {
@@ -66,9 +79,13 @@ public partial class App : System.Windows.Application
             }
         }
         MainWindow = window;
-        // Start in the tray. The handle is still created so the shortcut registers and works
-        // while hidden. --show opens the window for the UI smoke test, which needs it on screen.
-        if (startArguments is ["--show"]) window.Show();
+        activation = ThreadPool.RegisterWaitForSingleObject(showRequest, (_, _) =>
+            window.Dispatcher.BeginInvoke(window.OpenWindow), null, Timeout.Infinite, false);
+        if (startArguments is ["--show"] or ["--welcome"])
+        {
+            window.Show();
+            if (startArguments is ["--welcome"]) window.Dispatcher.BeginInvoke(window.Welcome);
+        }
         else new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
         window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, WarmUpPress);
     }
@@ -90,5 +107,5 @@ public partial class App : System.Windows.Application
         }
         catch (Exception ex) { System.IO.File.WriteAllText(output, "ERROR: " + ex.Message); Shutdown(1); }
     }
-    protected override void OnExit(ExitEventArgs e) { WhisperEngine.Shutdown(); LocalRewriter.Shutdown(); instance?.Dispose(); base.OnExit(e); }
+    protected override void OnExit(ExitEventArgs e) { WhisperEngine.Shutdown(); LocalRewriter.Shutdown(); activation?.Unregister(null); showRequest?.Dispose(); instance?.Dispose(); base.OnExit(e); }
 }

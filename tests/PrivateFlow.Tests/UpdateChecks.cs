@@ -121,10 +121,13 @@ static class UpdateChecks
 
     public static void VerifyInstaller()
     {
-        if (!OperatingSystem.IsWindows()) { Check(true, "PowerShell installer checks run on Windows"); return; }
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
         while (repository is not null && !File.Exists(Path.Combine(repository.FullName, "scripts", "install.ps1"))) repository = repository.Parent;
         if (repository is null) throw new Exception("The checkout was not found.");
+        Check(File.ReadLines(Path.Combine(repository.FullName, "scripts", "Install Private Flow.cmd"))
+            .Contains("\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File \"%~dp0scripts\\install.ps1\""),
+            "the double-click launcher runs the bundled installer with a process-only execution policy and quotes its path");
+        if (!OperatingSystem.IsWindows()) { Check(true, "PowerShell installer checks run on Windows"); return; }
         Check(File.ReadAllText(Path.Combine(repository.FullName, "scripts", "install.ps1")).Contains("\"" + PrivateFlow.Core.UpdateGate.InstallerMutexPrefix + "$env:USERNAME\""),
             "install.ps1 holds the mutex under the name the app checks before it starts, so a copy started by hand during an install is refused");
         Check(File.ReadAllText(Path.Combine(repository.FullName, "scripts", "install.ps1")).Contains(UpdateServer.LegacyNotice),"the proactive app notice and installer fallback give the same update-source explanation and recovery command");
@@ -305,6 +308,7 @@ static class UpdateChecks
                 if (-not (Test-ReleaseSignature ([Text.Encoding]::UTF8.GetBytes($signedText)) $signatureText $publicKey) -or (Test-ReleaseSignature ([Text.Encoding]::UTF8.GetBytes($signedText)) $signatureText 'AAAA')) { throw 'Test-ReleaseSignature does not decide by the key.' }
                 $inventoryPackage = Join-Path $DataRoot 'inventory-package'; New-Item -ItemType Directory -Force (Join-Path $inventoryPackage 'scripts') | Out-Null
                 Copy-Item $executable (Join-Path $inventoryPackage 'PrivateFlow.exe')
+                [IO.File]::WriteAllText((Join-Path $inventoryPackage 'Install Private Flow.cmd'), 'fixture')
                 [IO.File]::WriteAllText((Join-Path $inventoryPackage 'scripts\models.json'), '{"Models":[]}')
                 [IO.File]::WriteAllBytes((Join-Path $inventoryPackage 'NAudio.dll'), [byte[]](4,5))
                 function Write-Inventory([string]$Version = '0.5.6', [string[]]$Skip = @(), [string]$Header = '# Private Flow package inventory: fixture') {

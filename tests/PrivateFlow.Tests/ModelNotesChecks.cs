@@ -12,14 +12,14 @@ static class ModelNotesChecks
                 Segments = [new() { Start = 3725, Speaker = "Ben", Text = "I will send the report by 12:30." }, new() { Start = 5.4, Speaker = "Ana", Text = "We decided to ship Lumen on Friday." },
                     new() { Start = 5.9, Speaker = "Remote speaker", Text = "Agreed." }, new() { Start = 65, Speaker = "Carla", Text = "¿Quién revisa el presupuesto?" }] };
             var request = ModelNotes.Request(planning);
-            Check(planning.Segments.All(segment => request.Contains($"[{ModelNotes.Timestamp(segment)}] {segment.Speaker}: {segment.Text}\n")) && request.IndexOf("[01:05] Carla:") < request.IndexOf("[62:05] Ben:")
+            Check(request.Contains("[00:05#1] Ana:") && request.Contains("[00:05#2] Remote speaker:") && request.IndexOf("[01:05] Carla:") < request.IndexOf("[62:05] Ben:")
                 && request.Contains("Languages spoken: English, Spanish") && request.Contains("Vocabulary: Lumen"), "the notes request contains every row in order with its timestamp, the languages and the vocabulary");
             string Citation(int index) => new EvidenceHit(planning.Id, planning.Title, planning.Segments[index], 0).Citation;
             var written = ModelNotes.Read("""
                 Here are the notes:
                 ```json
                 {"summary": ["The team planned the Lumen release.", " ", "Ben reports at 12:30."],
-                 "decisions": [{"text": "Ship Lumen on Friday.", "citations": ["[00:05]"]}, {"text": "Hire two people.", "citations": ["09:99"]}, {"text": "Invented.", "citations": ["10:00"]}],
+                 "decisions": [{"text": "Ship Lumen on Friday.", "citations": ["[00:05#1]"]}, {"text": "Hire two people.", "citations": ["09:99"]}, {"text": "Invented.", "citations": ["10:00"]}],
                  "actionItems": [{"text": "Send the report.", "owner": "Ben", "due": "12:30", "citations": ["62:05"]}, {"text": "No source.", "citations": []}, null],
                  "openQuestions": [{"text": "Who reviews the budget?", "citations": ["1:05", "10:00"]}],
                  "timesMentioned": [{"time": "12:30", "text": "Report due.", "citations": ["62:05"]}]}
@@ -27,10 +27,13 @@ static class ModelNotesChecks
                 """, planning, "test-model");
             Check(written.Dropped == 5 && written.Text.StartsWith("Written by the model test-model from the transcript. Check every point against the transcript before relying on it.\n5 points without a matching transcript row were left out.\n\nSummary\nThe team planned the Lumen release. Ben reports at 12:30.\n\n")
                 && !new[] { "Hire two people", "Invented", "No source", "Who reviews" }.Any(written.Text.Contains), "points citing no row, an invented or malformed timestamp are dropped and counted");
-            var fullWidthCitation = ModelNotes.Read("""{"summary": [], "decisions": [{"text": "Ship Lumen on Friday.", "citations": ["[00:05]"]}, {"text": "Hire two people.", "citations": ["[０:05]"]}], "actionItems": [], "openQuestions": [], "timesMentioned": []}""", planning, "test-model");
+            const string repeated = """{"summary":["Summary"],"decisions":[],"openQuestions":[],"timesMentioned":[],"actionItems":[{"text":"Send the report","citations":["62:05"]}]}""";
+            var deduplicated = ModelNotes.Combine([(repeated, null), (repeated, null)], planning, "test-model", NotesTemplates.Of(planning));
+            Check(deduplicated.Actions?.Length == 1, "identical model actions citing the same evidence appear once");
+            var fullWidthCitation = ModelNotes.Read("""{"summary": [], "decisions": [{"text": "Ship Lumen on Friday.", "citations": ["[00:05#1]"]}, {"text": "Hire two people.", "citations": ["[０:05]"]}], "actionItems": [], "openQuestions": [], "timesMentioned": []}""", planning, "test-model");
             Check(fullWidthCitation.Dropped == 1 && fullWidthCitation.Text.Contains("- Ship Lumen on Friday.") && !fullWidthCitation.Text.Contains("Hire two people"),
                 "a timestamp in full-width digits cites no row: its point is dropped and counted, and the other points are read");
-            Check(written.Text.Contains($"Decisions\n- Ship Lumen on Friday. {Citation(1)} {Citation(2)}\n\n") && written.Text.Contains($"Action items — check owner and due date against the cited rows\n- Send the report. · Owner: Ben · Due: 12:30 {Citation(0)}\n\n")
+            Check(written.Text.Contains($"Decisions\n- Ship Lumen on Friday. {Citation(1)}\n\n") && written.Text.Contains($"Action items — check owner and due date against the cited rows\n- Send the report. · Owner: Ben · Due: 12:30 {Citation(0)}\n\n")
                 && written.Text.Contains("Open questions\nNone identified.\n\n") && written.Text.EndsWith($"Times mentioned\n- 12:30 · Report due. {Citation(0)}"), "kept points carry the app's citation of every row at their timestamp");
             void Unusable(string answer, string reason, string description)
             { try { ModelNotes.Read(answer, planning, "test-model"); Check(false, description); } catch (InvalidOperationException ex) { Same(ex.Message, reason, description); } }
@@ -50,6 +53,33 @@ static class ModelNotesChecks
             unsetKey.RewriteEndpoint = "";
             var withoutEndpoint = await PrivateFlow.Windows.MeetingNotesWriter.WriteAsync(planning, unsetKey, CancellationToken.None);
             Check(!withoutEndpoint.Written && withoutEndpoint.FallbackReason!.StartsWith("No API base URL configured.") && withoutEndpoint.Text == ModelNotes.Fallback(planning, withoutEndpoint.FallbackReason), "without an endpoint API notes use the extractive fallback and explain why without making a request");
+            var overlap = ModelNotes.Read("""
+                {"summary": [], "decisions": [], "openQuestions": [], "timesMentioned": [], "actionItems": [
+                {"text":"Check this · Due: Friday","due":"Friday","citations":["00:05#2"]},
+                {"text":"Ambiguous","citations":["00:05"]}]}
+                """, planning, "test-model");
+            planning.WrittenNotes = new() { Text = overlap.Text, Actions = overlap.Actions };
+            Check(overlap.Dropped == 1 && overlap.DueDatesLeftOut == 1 && ActionItems.Of(planning) is [{ Due: null, Rows: [var only] }]
+                && only == planning.Segments[2].Id && !MeetingCalendar.Write(planning, DateTimeOffset.UtcNow)!.Contains("\nDUE"),
+                "overlapping speakers need distinct citations and literal deadline labels never create calendar deadlines");
+            planning.WrittenNotes = null;
+            var longMeeting = new MeetingDocument { Segments = [new() { Start = 1, End = 2, Text = new string('a', 60_000) },
+                new() { Start = 3, End = 4, Text = new string('b', 60_000) }] };
+            var calls = 0;
+            Task<string> AnswerPart(string system, string request, CancellationToken cancellation)
+            {
+                calls++;
+                var time = request.Contains("[00:01]") ? "00:01" : "00:03";
+                return Task.FromResult($$"""{"summary":["Summary"],"decisions":[],"openQuestions":[],"timesMentioned":[],"actionItems":[{"text":"Task {{time}}","citations":["{{time}}"]}]}""");
+            }
+            var limit = ModelNotes.Transcript(longMeeting).Length;
+            Check(ModelNotes.Parts(longMeeting, limit).Count == 1 && ModelNotes.Parts(longMeeting, limit + 1).Count == 1
+                && ModelNotes.Parts(longMeeting, limit - 1).Count == 2, "one request at or below the exact limit, two immediately above it");
+            var refused = await PrivateFlow.Windows.MeetingNotesWriter.WriteAsync(longMeeting, unsetKey, CancellationToken.None, AnswerPart);
+            Check(!refused.Written && calls == 0, "no part of a long API meeting is sent before confirming the request count");
+            var combined = await PrivateFlow.Windows.MeetingNotesWriter.WriteAsync(longMeeting, unsetKey, CancellationToken.None, AnswerPart, 2);
+            Check(combined.Written && calls == 2 && combined.Actions?.Length == 2 && longMeeting.Segments.All(row => combined.Text.Contains(row.Id)),
+                "confirmed parts include both ends with original evidence");
             var tooLong = await PrivateFlow.Windows.MeetingNotesWriter.WriteAsync(new MeetingDocument { Segments = [new() { Text = new string('a', ModelNotes.MaximumTranscriptCharacters) }] }, unsetKey, CancellationToken.None);
             Check(!tooLong.Written && tooLong.FallbackReason!.StartsWith("The transcript is too long for one request") && tooLong.Text.Contains(ExtractiveNotes.Header), "a transcript too long for one request falls back before anything is sent");
             var empty = await PrivateFlow.Windows.MeetingNotesWriter.WriteAsync(new MeetingDocument(), unsetKey, CancellationToken.None);
@@ -100,11 +130,11 @@ static class ModelNotesChecks
                 && !new[] { "2.5", "version 3.10", "1.2.3", "this week", "a week before release", "next month", "March", "Q3", "2027", "3 minutes", "3 amounts", "", null }.Any(ModelNotes.IsClockTimeOrDate),
                 "only clock times, weekdays, dates with their day and numeric dates count as times; version numbers, durations and vague spans do not");
             var vagueTimes = ModelNotes.Read("""
-                {"summary": ["Planning."], "decisions": [], "actionItems": [], "openQuestions": [], "timesMentioned": [{"time": "12:30", "text": "Report due.", "citations": ["62:05"]}, {"time": "2.5", "text": "Version.", "citations": ["00:05"]},
-                 {"time": "this week", "text": "Soon.", "citations": ["00:05"]}, {"time": "Friday", "text": "Lumen ships.", "citations": ["00:05"]}, {"text": "No time.", "citations": ["00:05"]}]}
+                {"summary": ["Planning."], "decisions": [], "actionItems": [], "openQuestions": [], "timesMentioned": [{"time": "12:30", "text": "Report due.", "citations": ["62:05"]}, {"time": "2.5", "text": "Version.", "citations": ["00:05#1"]},
+                 {"time": "this week", "text": "Soon.", "citations": ["00:05#1"]}, {"time": "Friday", "text": "Lumen ships.", "citations": ["00:05#1"]}, {"text": "No time.", "citations": ["00:05#1"]}]}
                 """, planning, "test-model");
             Check(vagueTimes.NotTimes == 3 && vagueTimes.Dropped == 0 && vagueTimes.Text.Contains("\n3 mentioned times were left out because they were not a clock time, date or weekday.\n")
-                && vagueTimes.Text.EndsWith($"Times mentioned\n- 12:30 · Report due. {Citation(0)}\n- Friday · Lumen ships. {Citation(1)} {Citation(2)}"), "times that are no clock time or date are left out and counted apart from uncited points");
+                && vagueTimes.Text.EndsWith($"Times mentioned\n- 12:30 · Report due. {Citation(0)}\n- Friday · Lumen ships. {Citation(1)}"), "times that are no clock time or date are left out and counted apart from uncited points");
             Check(ModelNotes.System.Contains("Never list version numbers, durations, amounts or vague spans"), "the prompt asks for clock times and dates only");
             var mostlySpanish = new MeetingDocument { Languages = "es,en", Segments = [new() { Text = "Vale, lanzamos la campaña el 3 de diciembre y no a finales de noviembre." },
                 new() { Start = 5, Text = "Okay, that works for me." }, new() { Start = 9, Text = "Entonces el evento es online, no en Valencia." }] };

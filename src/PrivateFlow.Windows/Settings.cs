@@ -103,6 +103,9 @@ public sealed class Settings
     public uint MarkShortcutModifiers { get; set; }
     public uint MarkShortcutKey { get; set; }
     // Starts and ends a voice memo, a dictation that is saved and never pasted; key 0 leaves it unset, which is the default.
+    public bool SaveDictationAudio { get; set; }
+    public uint SwitchOutputShortcutModifiers { get; set; }
+    public uint SwitchOutputShortcutKey { get; set; }
     public uint MemoShortcutModifiers { get; set; }
     public uint MemoShortcutKey { get; set; }
     // The system-audio half of the meeting wave, one of SystemAudioColors.Presets.
@@ -194,6 +197,14 @@ public sealed class Settings
                 || memoShortcut == new ActivationShortcut(settings.MeetingShortcutModifiers, settings.MeetingShortcutKey)
                 || memoShortcut == new ActivationShortcut(settings.MarkShortcutModifiers, settings.MarkShortcutKey))
             { settings.MemoShortcutModifiers = 0; settings.MemoShortcutKey = 0; }
+            var changeOutput = new ActivationShortcut(settings.SwitchOutputShortcutModifiers, settings.SwitchOutputShortcutKey);
+            if (changeOutput.Key != 0 && (!changeOutput.IsValid || changeOutput == dictationShortcut || changeOutput == meetingShortcut
+                || changeOutput == markShortcut || changeOutput == memoShortcut || changeOutput == new ActivationShortcut(settings.ShortcutModifiers, settings.ShortcutKey)
+                || settings.Profiles.Any(profile => changeOutput == new ActivationShortcut(profile.ShortcutModifiers, profile.ShortcutKey))))
+            {
+                settings.DroppedShortcuts.Add(("the output switch shortcut", changeOutput));
+                settings.SwitchOutputShortcutModifiers = settings.SwitchOutputShortcutKey = 0;
+            }
             foreach (var profile in settings.Profiles.Where(profile => profile.ShortcutKey != 0 && !new ActivationShortcut(profile.ShortcutModifiers, profile.ShortcutKey).IsValid))
             {
                 settings.DroppedShortcuts.Add(($"the profile “{profile.Name}”", new(profile.ShortcutModifiers, profile.ShortcutKey)));
@@ -314,6 +325,12 @@ public sealed class Settings
     // Raised once the stored values changed, so views that show them refresh.
     public event Action? Saved;
     public Settings Snapshot() => JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(this))!;
+    // Takes the named stored values from another settings object, as copies of its own.
+    public void Take(Settings from, IReadOnlyCollection<string> names)
+    {
+        var copy = from.Snapshot();
+        foreach (var property in Stored.Where(property => names.Contains(property.Name))) property.SetValue(this, property.GetValue(copy));
+    }
     public void ApplyProfile(DictationProfile profile, bool explicitSelection)
     {
         Language = profile.Language; Vocabulary = profile.Vocabulary;

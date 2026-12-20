@@ -90,13 +90,15 @@ public sealed class PreparedDictation
     // replacement gets the words as spoken and the rule's replacement.
     private static string Replace(string text, IEnumerable<PhraseRule> rules, string language, Func<string, string, string> replacement)
     {
+        // Invariant regex case matching folds to lowercase, including ẞ and ß which OrdinalIgnoreCase distinguishes.
+        static string PhraseKey(string phrase) => phrase.Trim().ToLowerInvariant();
         var active = rules.Where(r => !string.IsNullOrWhiteSpace(r.Original) &&
             (r.Language is "" or "auto" || r.Language == language)).OrderByDescending(r => r.Original.Length)
-            .GroupBy(r => r.Original.Trim(), StringComparer.OrdinalIgnoreCase).Select(g => g.First()).ToArray();
+            .GroupBy(r => PhraseKey(r.Original)).Select(g => g.First()).ToArray();
         if (active.Length == 0) return text;
-        var byPhrase = active.ToDictionary(r => r.Original.Trim(), StringComparer.OrdinalIgnoreCase);
+        var byPhrase = active.ToDictionary(r => PhraseKey(r.Original));
         var pattern = @"(?<![\p{L}\p{N}_/\\\ue700\ue701])(?:" + string.Join("|", active.Select(r => Regex.Escape(r.Original.Trim()))) + @")(?![\p{L}\p{N}_/\\\ue700\ue701])";
-        return Regex.Replace(text, pattern, m => replacement(m.Value, byPhrase[m.Value].Replacement), RegexOptions.IgnoreCase,
+        return Regex.Replace(text, pattern, m => replacement(m.Value, byPhrase[PhraseKey(m.Value)].Replacement), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
             TimeSpan.FromSeconds(1));
     }
 }

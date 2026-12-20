@@ -30,6 +30,7 @@ public sealed class AudioWindows
     private int count, levelCount;
     private long total, offset;
     private double squares;
+    public bool KeepShortTail { get; set; }
     public bool Completed { get; private set; }
     public long Total => Interlocked.Read(ref total);
     public double Seconds => Total / 16000.0;
@@ -61,7 +62,7 @@ public sealed class AudioWindows
     {
         if (Completed) return;
         Completed = true;
-        try { if (error is null && count >= 160) Publish(count); }
+        try { if (error is null && (count >= 160 || KeepShortTail && count > 0)) Publish(count); }
         catch (Exception ex) { error = ex; }
         chunks.Writer.TryComplete(error);
         if (error is null) stopped.TrySetResult(); else stopped.TrySetException(error);

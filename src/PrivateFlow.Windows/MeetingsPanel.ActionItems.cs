@@ -16,7 +16,7 @@ namespace PrivateFlow.Windows;
 // owner, due date, the meeting and a link to the cited row, and a done mark the user sets, stored in that meeting's own file.
 internal sealed partial class MeetingsPanel
 {
-    private readonly RadioButton actionItemsEntry = new() { Style = WorkspacePages.Theme("Tab"), GroupName = "HistoryView", Margin = new(8, 8, 8, 0), HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch };
+    private readonly RadioButton actionItemsEntry = new() { Style = WorkspacePages.Theme("Tab"), GroupName = "HistoryView", Padding = new(2, 3, 2, 3), HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch };
     private readonly RadioButton openItemsTab = ActionItemsFilter("Open"), allItemsTab = ActionItemsFilter("All");
     private readonly TextBlock actionItemsSummary = new() { Style = WorkspacePages.Theme("RowDescription") };
     private readonly TextBlock actionItemsEmpty = new() { Style = WorkspacePages.Theme("HintNote"), Margin = new(0, 40, 0, 28) };
@@ -34,8 +34,7 @@ internal sealed partial class MeetingsPanel
 
     private FrameworkElement BuildActionItems()
     {
-        actionItemsEntry.Content = WorkspacePages.Stack(new TextBlock { Text = "Action items", FontWeight = FontWeights.SemiBold },
-            new TextBlock { Text = "From the notes of every meeting", FontSize = 12, Foreground = WorkspacePages.Theme<Brush>("Muted"), Margin = new(0, 2, 0, 0) });
+        actionItemsEntry.Content = "Action items";
         AutomationProperties.SetName(actionItemsEntry, "Action items of all meetings");
         actionItemsEntry.Checked += (_, _) => OpenActionItems();
         openItemsTab.IsChecked = true;
@@ -64,20 +63,31 @@ internal sealed partial class MeetingsPanel
         Board.Refresh();
         _ = ReadActionItemsAsync();
     }
-    private void CloseActionItems() { actionItemsEntry.IsChecked = false; Show(actionItemsPane, false); }
-    private void FollowActionItems() { if (ShowingActionItems) _ = ReadActionItemsAsync(); }
+    private void CloseActionItems() { meetingsEntry.IsChecked = true; actionItemsEntry.IsChecked = false; Show(actionItemsPane, false); }
+    private void FollowActionItems() { if (ShowingActionItems || History.IsVisible) _ = ReadActionItemsAsync(); }
     // Every kept meeting but the one recording now, which cannot be opened.
     private MeetingDocument[] ActionItemMeetings() => [.. documents.Where(document => document.Id != capture?.Document.Id)];
 
+    private int actionReadVersion;
     private async Task ReadActionItemsAsync()
     {
+        var version = ++actionReadVersion;
         var (reading, changed) = actionItemsCache.Begin(ActionItemMeetings());
         ActionItemsCache.Found[] read = [];
         if (changed.Length > 0)
         {
             meetingsBeingRead = changed.Length; RenderActionItems();
             // The page edits the shown meeting in place, so the worker reads copies.
-            var copies = changed.Select(found => (Document: JsonSerializer.Deserialize<MeetingDocument>(JsonSerializer.Serialize(found.Document))!, found.Key)).ToArray();
+            var copies = new List<(MeetingDocument Document, string Key)>(changed.Length);
+            var copying = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var found in changed)
+            {
+                copies.Add((JsonSerializer.Deserialize<MeetingDocument>(JsonSerializer.SerializeToUtf8Bytes(found.Document))!, found.Key));
+                if (copying.ElapsedMilliseconds < 20) continue;
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                if (version != actionReadVersion || quitting) return;
+                copying.Restart();
+            }
             read = await Task.Run(() => ActionItemsCache.Read(copies));
             // A newer read started meanwhile reads these meetings again and shows what it finds.
             if (!actionItemsCache.Keep(reading, read)) return;
@@ -100,9 +110,11 @@ internal sealed partial class MeetingsPanel
     }
     private void RenderActionItems()
     {
-        if (!ShowingActionItems) return;
         var (all, shown) = ListedActionItems();
         var open = all.Count(item => !item.Done); var meetings = all.Select(item => item.MeetingId).Distinct().Count();
+        actionItemsEntry.Content = $"Action items {open}";
+        AutomationProperties.SetName(actionItemsEntry, $"Action items of all meetings, {open} open");
+        if (!ShowingActionItems) return;
         static string Count(int count, string one, string many) => count == 1 ? $"1 {one}" : $"{count} {many}";
         actionItemsSummary.Text = meetingsBeingRead > 0 ? $"Reading the notes of {Count(meetingsBeingRead, "meeting", "meetings")}…"
             : all.Count == 0 ? "No action items yet." : $"{Count(open, "open item", "open items")} of {all.Count}, from {Count(meetings, "meeting", "meetings")}";
@@ -166,6 +178,7 @@ internal sealed partial class MeetingsPanel
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
             { historyNotices.Report(new(DoneNotSavedKey, NoticeKind.Error, "The done mark was not saved", ex.Message)); }
+        if (!ShowingActionItems && selected?.Id == item.MeetingId) UpdateNotes();
         RenderActionItems();
     }
     // What the action items view shows, for the verification.

@@ -4,7 +4,9 @@ A personal tool published as is, without a support or maintenance promise.
 
 A private Windows voice workspace. Press **Ctrl + Alt + Space** once, speak,
 then press again to transcribe and paste into the window selected at start.
-The shortcut is configurable, also as Ctrl + Alt with a letter such as
+Under Settings → Shortcuts, select the shortcut field and press the new
+combination. Escape cancels. Backspace removes an optional shortcut.
+A conflict appears below the field. You can also use Ctrl + Alt with a letter such as
 Ctrl + Alt + M. On a keyboard with AltGr, such as German, Windows takes AltGr as
 Ctrl + Alt, so a warning card under Shortcuts says when AltGr types a character with that key
 (AltGr + M types µ); while Private Flow runs, that character cannot be typed with
@@ -21,27 +23,47 @@ when you press its notes button with the API notes style. Windows 10/11 x64; Mac
 
 ## Dictation
 
-The tray app starts hidden. Double-click its icon to open Private Flow. One
+The first installation opens a welcome message with your dictation shortcut,
+privacy settings and speech setup. **Run check** uses generated speech.
+Automatic startup stays in the tray. Open Private Flow from the Start menu or
+double-click its tray icon. One
 window holds everything: the sidebar lists Dictate, Meetings, History and
-Vocabulary. The settings button (the gear) at the bottom of the sidebar, next to the
-status line, opens Settings over the dimmed window: Microphone and speakers, Shortcuts,
+Vocabulary. **Settings** below the speech engine status opens over the dimmed window. Its sections are Microphone and speakers, Shortcuts,
 Language and pasting, Text style, Profiles per app, Meeting defaults, Models,
 Speech recognition and About and updates, with their own search;
 Escape or the close button closes it. Press `/` to search; the sidebar search
 also finds settings and opens Settings at the matching section. The header
-shows where you are and the page's actions. Every setting in Settings, and the
-chips under the Dictate and Meetings composers, works the same way: a changed
-value shows **Unsaved changes** with **Discard** and **Save preferences** in
-the header, and a dot on the settings button, until you save or discard it. The
-next dictation uses the values shown; everything else changes when saved.
-Install, Apply, Set up, Run check, Update and Delete act at once. Unsaved values
-never act elsewhere: meetings, Delete expired meetings, Write notes and setup use
-the stored ones. Leaving
-Settings, opening a page from outside it, Quit or a confirmed Update with unsaved changes asks
-**Save your changes?** first: **Save** stores them, **Don't save** discards
-them and Escape goes back. When something cannot be saved, Settings stays open
-at its section and says why on an error card there. Quit and a confirmed
-Update then ask the same about unsaved transcript edits on the History page:
+shows where you are and the page's actions. At its right end, and at the top of
+Settings, a badge says where your audio and text go: a shield with **On this PC**
+when no API or automatic notes folder is selected. **Notes folder** or
+**Network notes** identifies automatic Markdown exports. A sync service can copy
+even local files. The API symbol shows **API in use** in red
+while the Concise text style is chosen, a profile uses it, or meeting notes are
+written through the API. A choice counts as soon as it is made. Concise with Literal mode sends nothing and keeps the shield. Hover over
+the badge to read what is sent and where; press it to open the setting. In
+Settings the same two symbols stand beside each text style and each way to write
+meeting notes, and the text style chip under the Dictate composer carries the
+one that applies to the next dictation. The badge is about your audio and text:
+the check for updates and the download of models are separate. Every setting in Settings, and the
+chips under the Dictate and Meetings composers, works the same way: a change is
+stored as you make it, and a text field when you leave it. The header of
+Settings then says **Saved** and offers **Undo**, which takes the last change
+back; the chips apply at once without it. A value that cannot be stored, such
+as a number of days outside 1 to 3650 or a second profile with the same name,
+is not stored: an error card in its section says why, the stored value stays in
+use, and **Use the stored value** on the card shows it again; your other
+changes are stored meanwhile. For an invalid API setting, the message appears
+below the field. Press Escape in that field to restore its saved value. A dot on the settings button stands for such a
+value. Settings stays open at that section until the value is corrected or the
+stored one is taken back, also when you open a page from outside, Quit or
+confirm an Update. A dictation and a meeting run with the stored values, never
+with one that is shown and not stored. While a dictation or a file
+transcription runs, the settings are locked: what you change then is stored
+when it ends, or at once when you quit. **Undo** is no longer offered once
+something else, such as a setup, has replaced the value it would bring back.
+Install, Apply, Set up, Run check, Update and Delete act at once.
+Quit and a confirmed
+Update ask about unsaved transcript edits on the History page:
 **Save** saves them, **Don't save** discards them and Escape keeps Private Flow
 running with them. While a meeting records or its transcript is finished, edits
 cannot be saved, so Save keeps Private Flow running. When Save cannot save them,
@@ -67,17 +89,15 @@ first dictation, has no x; neither has "No sound from the microphone" while a
 meeting records, which ends by itself when sound returns. A long reason is cut
 after its first sentence; the card's tooltip has all of it. Cards about one
 meeting belong to it on the History page: they stay while another meeting is
-selected and show again when it is. The status line at the bottom of the
-sidebar shows progress and confirmations such as "Recording • 12s" or
-"Preferences saved". A warning or an error raised on a page you do not see takes
-its place, naming the page ("System audio from the Windows default. See
-Meetings."; a click opens it), and that page gets a dot in the sidebar (on the
-settings button for a settings section) until you open it or the notice ends.
+selected and show again when it is. The recording page shows the time and sound level, and the
+sidebar marks the page while it records. Progress and confirmations stay
+separate from the link in the sidebar to the latest unseen warning or error.
+A dot marks the affected page or Settings until you open it or the notice ends.
 With the window hidden, the tray notice says it as before.
 
 Under Settings → Microphone and speakers, choose **Follow Windows default
 microphone** or a specific microphone; dictation and meetings use the same one.
-The endpoint ID is saved with preferences; connecting or removing a device
+The endpoint ID is stored with the preferences; connecting or removing a device
 refreshes the list within a second, and a renamed device shows within about five
 seconds. A disconnected pinned microphone produces an error, rather than
 silently switching to another device. The same page holds the **Output device**
@@ -110,7 +130,7 @@ Four text styles are available under Settings → Text style:
   never saved in settings. The default endpoint is the configured configured API.
 - **Local polish:** optional llama.cpp/Qwen rewriting entirely on this PC. It
   runs the Local polish model (Qwen3-4B) on the processor, or, chosen under
-  Settings → **Models**, in the Local processing models card, the meeting notes model (Qwen3.5-4B) on the
+  Settings → **Models**, under How they run, the meeting notes model (Qwen3.5-4B) on the
   GPU, so one download can serve both features. Install either under Models.
   Chosen without its model, a card under Text style says so and leads there.
   The model loads while you dictate, so the first polish after a start or after
@@ -155,7 +175,7 @@ unavailable, the text stays on the clipboard, a card on Dictate names why (for
 example "the selected window is no longer in front" or "Ctrl, Alt, Shift or
 Windows was still held") and a tray notification offers manual paste. That text
 is kept out of the clipboard history too, so a later copy replaces it; Copy text
-on Dictate brings it back. Uncheck Auto-paste and Save preferences
+on Dictate brings it back. Uncheck Auto-paste
 to review instead. Session IDs reject cancelled or stale results. Outlook, Word,
 Excel, PowerPoint, OneNote and Teams keep the dictated text on the clipboard for
 3 s, remote-desktop clients (mstsc, Windows App, Citrix, VMware, AnyDesk,
@@ -164,13 +184,48 @@ TeamViewer) for 5 s, other apps for 0.4 s, because they read it late.
 If the microphone delivers silence for the first 3 seconds (muted, wrong input
 channel or device), Private Flow warns once in the tray while recording continues.
 
-The latest original/final result and a line difference stay in RAM. **Recover
-the last result** on Dictate or in the tray restores it; Clear or exit forgets it.
-No persistent dictation history is enabled; only voice memos are kept (below). **Transcribe file** processes local
+The Dictate card shows the paste target while you record and where the result
+went when you finish. Expand the change count to compare the original words
+with the result. Both stay in memory. In the menu next to **Export**, choose
+**Recover the last result** to restore it or **Clear** to forget it. The tray
+also offers recovery. Exiting forgets the result.
+Ordinary text dictations have no persistent history. **Transcribe file** processes local
 audio with the meeting final pass (cuts at pauses, a language per stretch of
 speech) and opens a review result without pasting; a card says when the speech
 model stood in for large-v3 or too little GPU memory left 5 beams instead of 8.
 Export text/Markdown or the original timestamped speech as SRT.
+
+### Record a WAV instead of text
+
+On **Dictate**, choose **Output · Text** to switch to **Output · WAV**, or turn
+on **Save dictation as WAV** under **Settings → Shortcuts**. This choice stays
+in effect until you change it. Start and stop with the usual dictation shortcut
+or use hold to talk. The pill shows **WAV**. Each recording saves one uniquely
+named 16 kHz mono PCM file in **Recordings** under
+`%LOCALAPPDATA%\PrivateFlow`. Open **Recordings** on Dictate to find or delete
+files. They stay there until you delete them or uninstall. WAV output never
+transcribes, sends anything to an API, creates a test clip or changes your
+previous text. Memos and meetings work as before.
+
+With **Auto-paste** off, the complete file path goes on the clipboard. Press
+**Ctrl + V** where you want the path. With it on, the same safeguards as for
+text apply, including restoring the clipboard after a successful paste. If the
+target changes, Private Flow copies the path for manual paste. If the clipboard
+cannot be read safely for insertion, find the file in **Recordings**. A path
+refers to a file on this PC. Pasting it does not attach or upload the file.
+
+Set **Switch Text / WAV** under **Settings → Shortcuts** to change the default
+while idle or switch only the current dictation while recording. The shortcut
+is unset by default. When set, Private Flow buffers microphone audio in memory
+and waits until Stop to begin text recognition. Longer dictations can take
+longer to finish. The final choice applies to the whole recording, including
+silence and everything before the switch. **Esc** during recording discards it.
+WAV and switchable dictations stop at one hour to limit memory use. At that
+limit, or after a WAV save retry, Private Flow skips automatic paste. If a
+save fails, fix the folder permissions or free disk space and choose **Retry**.
+**Cancel** discards the recording.
+Choose Text and clear the switch shortcut with Backspace for recognition while
+you speak.
 
 ### Voice memos
 
@@ -201,9 +256,9 @@ separated by commas, semicolons or line breaks adds each term. A term already in
 the list, in any case, is not added twice and is named below the field. Select
 terms with a click, Ctrl+click, Shift+click, their boxes or Ctrl+A, and remove
 them with **Delete selected** or the Delete key. Like the other preferences, the
-list is kept with **Save preferences**, and **Discard** brings deleted terms back.
-Text still typed in the field counts too: **Save preferences** adds it to the
-list, a dictation uses it, and **Discard** clears it.
+list is stored as it changes, and **Undo** in the header brings the terms of the
+last deletion back. Text still typed in the field is a term only once it is
+added.
 A term cannot contain a comma or a semicolon; to change one, delete it and add it
 again.
 **Add a term pack** adds ready-made terms for a field of work in one step:
@@ -212,12 +267,21 @@ JTAG, SWD and firmware terms), Medical devices in English, German or Spanish
 (IEC 62304, IEC 60601, ISO 13485, ISO 14971, MDR, FDA, SOUP and risk-management
 terms) and Software development (pull request, merge request, CI, repository,
 commit). Terms already in the list are skipped and named, so adding a pack twice
-changes nothing, and the terms wait for **Save preferences** like typed ones.
+changes nothing, and the terms are stored like added ones.
 A pack adds terms only, which the recognizer favors; it adds no corrections, so
 nothing you dictate is rewritten. The recognizer reads only the end of a long
 list, about 220 tokens: some 60 short English terms, fewer German or Spanish
 ones. A pack therefore goes to the top of the list, so your own names keep their
-place at its end; delete the pack terms you do not need.
+place at its end. Select important names and choose **Prioritize selected** to
+move them to the end. The list shows an approximate cutoff for long vocabularies.
+Token counts depend on spelling and the meeting context.
+
+Numbered terms can make the recognizer join separate spoken numbers.
+A long list can also cause it to miss words. If no term matches and the
+recognizer hears a possible merged number, it checks that stretch of audio
+once more on this PC without hints. With more than 60 terms it can also
+recheck speech with no matching term, number or negation. This can take
+extra time. Check important numbers and negations before using the text.
 Corrections replace whole spoken phrases;
 snippets insert plain text once, with longest-match precedence and protected
 bodies that bypass polishing. Quotes and technical tokens remain literal.
@@ -294,8 +358,8 @@ used, and Clean is pasted with "Used Clean: Rewrite changed dictated code."
 Profiles capture language, style, vocabulary, insertion and formatting options.
 A profile chosen in the tray or by its shortcut applies to the following
 dictations until you end it with its chip on Dictate ("Profile Code active ×")
-or quit; your own preferences stay as they are, nothing becomes unsaved, and
-Save preferences never stores a profile's values in them.
+or quit; your own preferences stay as they are, and a profile's values are
+never stored in them.
 Choose one in the tray, or select its row under Settings → **Profiles per app** and set its shortcut and
 options under Selected profile (the table names languages and styles in words,
 the shortcut shows as "Ctrl + Alt + P" or "Not set"). The
@@ -308,27 +372,34 @@ matching never activates API Concise; explicit profile selection can.
 
 The Meetings page looks like the Dictate page: the meeting shortcut as key caps
 (or, while none is set, a link to set one under Settings → Shortcuts), one card
-with the meeting title, the transcript, the mirrored wave and the round record
-control, and chips under it for the microphone, the system audio, the languages,
+with the transcript and **Start meeting**, and chips under it for the microphone, the system audio, the languages,
 whether the audio is kept and the notes template (see Notes templates below).
 **Start meeting** explicitly starts microphone
 and/or Windows system-audio capture. It runs separately from dictation, shows a
 recording indicator, and never pastes into another app. Each channel saves durable local
-WAV chunks about every 20 seconds. The live transcript is a preview. **Stop and
+WAV chunks about every 20 seconds. The recording card shows the two levels, sources and elapsed time.
+The live transcript is a preview. **Stop and
 finish** then runs a final pass over the saved audio of each channel: Silero
 finds the pauses, each stretch of speech is written in the most likely of the
 meeting's **Languages** (English, German and Spanish by default; one language
 fixes it), neighbouring stretches in one language are decoded together, and the
-result replaces the preview. Each transcript row ends at the end of a sentence. Show audio the
+result replaces the preview. A meeting starts without a name: when its final
+transcript is saved while you watch the Meetings page, it opens on History with
+its title, "Meeting", selected, so typing names it and Enter saves; Escape keeps
+the title. A meeting finished behind another page, a hidden window, Settings or
+a question, one with a problem card on the Meetings page and one stopped with
+**Stop, finish later** stay where they are and wait on History, where the
+pencil names them. Each transcript row ends at the end of a sentence. Show audio the
 microphone picks up from the loudspeakers is dropped only when the system channel
 says the same words at the same moment and the microphone row is at least 10 dB
 quieter than the speech on the microphone; a reply that repeats what was just
 said ("At 12:30?") stays, and with headphones nothing is dropped. When the
 evidence is unclear, the row stays. Two people on the system channel are not
 separated: they share the Remote speaker label. The names and terms on the
-**Vocabulary** page, the replacements of short corrections and the meeting title
+**Vocabulary** page and the replacements of short corrections
 give Whisper the spellings to prefer, the same vocabulary dictation uses, so
-names need to be typed only once. A meeting recorded with its own vocabulary
+names need to be typed only once; a **Re-transcribe** of a meeting you named
+takes its title as well. A meeting recorded with its own vocabulary
 keeps it for Re-transcribe, and a separate meeting vocabulary in an older
 settings file is merged into the shared one once. The transcript itself is not rewritten:
 corrections, names and numbers stay as Whisper wrote them, and a time written
@@ -362,7 +433,14 @@ the final message, the tray notification and the top of the notes say so, as
 above. Dictation keeps normal priority: a dictation that waits for one of them
 raises it to normal until the dictation's turn.
 
-System audio comes from the **Output device** under Settings → Microphone and
+To isolate one application on Windows build 20348 or later, open **PC audio**
+and choose its name and process number. This records the application and its child
+processes across output devices, including other tabs that share those processes.
+It cannot separate sounds already mixed inside the app. If that application
+closes or capture fails, the meeting stops. Choose a new source explicitly before
+restarting. Application selection lasts for this session.
+
+By default, system audio comes from the **Output device** under Settings → Microphone and
 speakers: **Follow Windows default output** (the default, also for older settings
 files) records whatever device Windows plays through when the meeting
 starts; a chosen device is recorded while it is connected. When the chosen
@@ -386,11 +464,11 @@ colour; a channel that is not recorded or delivers nothing stays flat. The same
 wave sits in the card on the Meetings page, flat while no meeting records, and
 the tray shows the recording mark. The pill closes when the capture stops.
 **System audio colour** under Settings → Microphone and speakers offers eight swatches (the accent blue by default);
-a saved colour applies at once, also while recording.
+a chosen colour applies at once, also while recording.
 
-**Settings → Shortcuts → Meeting shortcut** starts and stops a meeting from anywhere. It is
+**Settings → Shortcuts → Start or finish a meeting** starts and stops a meeting from anywhere. It is
 not set by default; click the field and press a combination (Backspace removes
-it), then Save preferences. It must differ from the dictation, mark and memo
+it). It must differ from the dictation, mark and memo
 shortcuts and is
 refused when another app uses it, as the dictation shortcut is. Pressed while
 idle, it starts a meeting with the current choices on the Meetings page (chips,
@@ -401,7 +479,7 @@ records or transcribes, or while a transcript is being finished; a tray notice
 says why.
 
 **Mark a moment.** While a meeting records, **Mark moment** on the Meetings page
-and the mark shortcut (**Settings → Shortcuts → Mark shortcut**, not set by
+and the mark shortcut (**Settings → Shortcuts → Mark a moment**, not set by
 default, with the same rules as the meeting shortcut and different from it and
 from the dictation and memo shortcuts) flag the current moment. The meeting pill lights
 up briefly in the accent colour; the status line, or a tray notice while the
@@ -430,7 +508,7 @@ The work runs in the background: **Continue in background** hides the window
 (closing or minimizing it does the same), and a small window with a taskbar
 progress button takes over; a tray notification reports the result.
 **Cancel finishing** stops the pass and keeps the live preview and the audio.
-**Stop; finish later** ends the capture without the pass. A capture that stops on
+**Stop, finish later** ends the capture without the pass. A capture that stops on
 its own (device removed, disk full) is still finished with what was saved.
 
 **Import recording**, next to the wave in the card on the Meetings page, makes a
@@ -460,8 +538,10 @@ Delete meeting.
 
 A meeting that was not finished (cancelled, failed, Quit or a crash) is listed
 under **Unfinished meetings** with the size of the audio kept for it, and
-announced in the tray at start. **Finish transcripts** finishes all of them in
-one action; **Delete their audio** keeps the live preview as the transcript. A
+announced in the tray at start. Use **Finish transcript** beside a meeting to
+finish it and name it in History. Its menu also lets you delete its audio,
+keeping the live preview as the transcript. With several unfinished meetings,
+the menu also offers **Finish all transcripts** and **Delete all unfinished audio**. A
 failed pass is not retried automatically: it would load the large model on the
 GPU without being asked and fail again for the same cause.
 
@@ -493,10 +573,10 @@ The **History** page lists past meetings on the left with their date, length
 and, for an unfinished one, why it ended unfinished; the meeting being recorded
 is listed but cannot be opened. The selected meeting shows on the right under
 its title with two tabs, **Transcript** (speaker labels and text editable in
-place, **Save edits**) and **Notes**, next to **Copy transcript** (**Copy notes**
-on the Notes tab), **Export** and a menu with **Re-transcribe** and
-**Delete meeting**. One search box in the page header searches every meeting:
-the list then shows only the meetings with hits and how many, the transcript
+place, **Save edits**) and **Notes**, next to **Copy**, **Export** and a menu
+with **Re-transcribe** and **Delete meeting**. The box above the meeting list
+searches every meeting.
+The list then shows only the meetings with hits and how many, the transcript
 highlights the hit rows and opens at the first with the rows around it, and
 **Only this meeting** limits the search to the selected one. A search that
 leaves out the shown meeting opens the first meeting with hits, unless the shown
@@ -505,8 +585,8 @@ one has unsaved edits: then it stays shown and a card above it says why. After
 after how the meeting ended.
 Clearing the box lists everything again and clears Only this meeting. Unsaved
 edits are compared with the meeting as saved, the speaker and the text of each
-row apart: **Save edits** is the prominent
-button only while there are some, and choosing another meeting then asks
+row separately. The first edit reveals a bar with the number of unsaved edits,
+**Discard** and **Save edits**. Choosing another meeting then asks
 whether to discard them (Cancel keeps the meeting open with its edits).
 When saved edits write a name or a technical term that is not in the
 vocabulary yet, such as "Lindqvist" in place of "Lindquist" or "STM32" in
@@ -515,8 +595,7 @@ covers every edit of the meeting since its first save after Private Flow
 started: a row saved back to what the recognizer wrote leaves the card, which
 closes once nothing is left, and Re-transcribe or Finish transcripts closes
 it. Its link adds the names and terms at once to the saved ones on the
-Vocabulary page, as Learn correction saves its correction; unsaved changes
-there stay unsaved. It adds them as vocabulary only, which the recognizer
+Vocabulary page, as Learn correction saves its correction. It adds them as vocabulary only, which the recognizer
 favors and Local polish and Concise prefer as spellings when they rewrite a
 dictation (Concise sends the whole vocabulary to your API with each dictation), and no correction rule; for a correction, use **Learn correction**
 or the corrections on the Vocabulary page.
@@ -540,8 +619,8 @@ or **Cancel** keeps the old title, and so does choosing another meeting. The
 list, the search, exports, the notes (also those a model wrote, whose citations
 name the meeting) and the next **Re-transcribe** use the new title. Renaming
 waits while a meeting records or a transcript is finished, and while notes are
-being written for that meeting. **Copy transcript** puts the transcript on the
-clipboard as the TXT export writes it, and **Copy notes** the notes as the
+being written for that meeting. **Copy** puts the transcript on the
+clipboard as the TXT export writes it, or on the Notes tab the notes as the
 Markdown export writes them, with the rows as shown, also edits not saved yet;
 Copy saves nothing. Like Copy text on Dictate it puts plain text on the
 clipboard as a normal copy, which Windows keeps in the clipboard history when
@@ -565,7 +644,7 @@ the other actions that change a meeting, it waits while a meeting records or a
 transcript is finished. A mark names its item by the transcript rows the item
 cites and by its text, ignoring case and spacing, so it holds when the notes are
 built or written again with the same item, also with another owner or due date,
-and holds again after Back to rule-based notes. An item worded differently, or
+and holds again after switching back to rules. An item worded differently, or
 citing other rows, as after Re-transcribe or an edit of the quoted row, shows as
 open again. The list is built from the meetings the History page has loaded, off
 the interface thread, and reads the notes again only of meetings that changed.
@@ -598,18 +677,22 @@ Meeting notes: **Rules on this PC** (the default), **Local model** (the meeting
 notes model on this PC; nothing leaves it) or **API** (the Concise API
 connection, which receives the title, languages, vocabulary and transcript text
 of that one meeting, never audio); in the settings file this is `MeetingNotesStyle`
-(`Extractive`, `LocalModel`, `Api`). The Notes tab then offers a button for the
-selected meeting that names where the text goes, such as "Write notes with
-gpt-6-luna at notes.example", with the port when it is not the scheme's default
-("notes.example:8443"), or "Write notes with the local model"; nothing is sent
-before it is pressed for that meeting. While the model writes, the tab shows the
+(`Extractive`, `LocalModel`, `Api`). On the Notes tab, **Write again** lists
+the writers for this meeting. Opening the menu sends nothing. The API entry
+names the model and destination, including a non-default port, and explains
+what it sends. Choose that entry to request notes for this meeting.
+For a long meeting the menu shows the number of parts. Before sending more
+than one API request, Private Flow asks you to confirm the count and destination.
+Each request can incur a charge. Local processing also works in parts. A
+single row larger than the context needs to be shortened first. Simultaneous rows
+have separate citation identifiers, so a deadline must appear in the cited row.
+The line above the notes identifies the writer of the current draft. While the model writes, the tab shows the
 progress and a Cancel, and the rest of the app stays usable; with the local
 model the progress line adds that a Local polish dictation waits until the notes
 are done and locks the page meanwhile, as every dictation locks the Meetings and
 History pages until it is done, and that Cancel on the Dictate page keeps the
 dictation's Clean text and unlocks the page. Notes a model wrote are stored with the meeting with the model and the
-time, shown on later visits and exported as the Markdown notes; **Back to
-rule-based notes** discards them, and an edited or new transcript is marked as
+time, shown on later visits and exported as the Markdown notes; **Write again → Rules on this PC** asks before discarding them, and an edited or new transcript is marked as
 newer than the notes. The model answers in JSON; every point must cite transcript rows that
 exist, times must be clock times, weekdays or dated days, and anything else is
 left out and counted. An action item keeps its due date only where the rows it
@@ -624,8 +707,10 @@ item stays. A wrong due date
 thus becomes a missing one. At most 20 times are listed; when the list reaches that
 cap, the notes say "Times mentioned stop at 20; the transcript may name more."
 The notes language is the one most of the spoken text is in; speaker labels
-such as "You" do not count. On any failure the extractive notes are shown with
-the reason.
+such as "You" do not count. If a request fails, you see the reason. Existing written notes
+remain available until every part succeeds. Choose **Preview rules without replacing notes**
+to read the rule-based notes alongside them. Copy and Export keep using the saved
+notes. Without earlier written notes the rules supply the fallback.
 
 **Notes templates.** A meeting's notes have the sections of its template:
 **General** (the summary, decisions, action items, open questions and times
@@ -731,15 +816,13 @@ without an NVIDIA GPU. Nothing is downloaded before the press. It runs the
 pinned, hash-verified `setup-rewrite.ps1 -Part notes` with its progress in both
 places, **Cancel installing** stops it and removes the partial download (a new
 try downloads it again), a failure is shown with the script's first error
-without the user's folders, it waits while a meeting records, and once installed the Notes tab offers **Write notes with the
-local model**. Installed while notes are still built by rules or written through
+without the user's folders, it waits while a meeting records, and once installed the Notes tab offers **Write again → Meeting notes model on this PC**. Installed while notes are still built by rules or written through
 the API, for example by **Install recommended**, a card under Models offers
 **Use it for meeting notes**; on a PC with an NVIDIA GPU another offers **Use it
 for Local polish**, with its cost: the first polish took 4.8 to 5.0 s on the GPU
 instead of about 10 s with the Local polish model, then 0.42 s, and it holds
 about 3.1 GB of GPU memory while loaded. Each offer chooses the model in the
-Local processing models card, and **Save preferences** stores it like any
-other choice there. The script can also be run by hand. Notes with a missing model
+How they run section, where it is stored like any other choice. The script can also be run by hand. Notes with a missing model
 fail at once with the reason; they neither wait for a running Local polish
 dictation nor stop its warm server. The model
 is loaded only while notes are written and unloaded right after, with all
@@ -807,18 +890,29 @@ while it is as Private Flow wrote it: once you or another app changed it, also
 its header, it is left as it is and a card on the meeting says so; delete or
 rename it to have the notes written again. A file of yours or of another
 meeting with the same name stays, and the meeting gets `date title (2).md`
-instead. The folder must exist, lie outside Private Flow's data folder and be
+instead. When you rename a meeting that has a file there, the file is renamed
+with it, to the first free name of the new title, and then takes the notes with
+the new title. A file changed since Private Flow wrote it is renamed too and
+keeps its content. Nothing in the folder is deleted, and while another program
+holds the file open a card says that it could not be renamed. The folder must exist, lie outside Private Flow's data folder and be
 reached without a link or junction on its path; otherwise saving the setting is
 refused, and a write that fails later shows a card with the reason. Deleting a
 meeting, and uninstalling, keep these files. A network folder gets the notes
 directly, and so does a cloud folder whose sync app does not mark it as a link.
 A folder inside OneDrive is refused, also one kept on this device: OneDrive
 marks its folders the way Windows marks a link. Choose a folder outside
-OneDrive. Renaming a meeting gives its notes a new file and
-leaves the old one.
-Retention is configurable under Settings → Meeting defaults; **Delete expired
-meetings** on the History page explicitly deletes completed meetings older than
-that period. Unfinished meetings are kept. **Delete meeting** removes its local
+OneDrive. Choose **Retry** after restoring access to a folder or file.
+To restore a backup, choose **Import recording** on Meetings and select the
+Private Flow backup ZIP. Confirm to create a separate local meeting. Existing
+meetings stay unchanged. A backup can contain screenshots and retained or
+unfinished audio, so store it privately. If Windows blocks audio cleanup after a
+completed meeting with retention off, the backup excludes that audio. Choose
+**Retry cleanup** after closing other programs using the recording. History
+reports unreadable meetings and leaves their folders intact.
+
+Set retention under Settings → Meeting defaults. If any completed meetings
+are older than that period, **Review** below the History list shows the
+confirmation before deleting them. Unfinished meetings are kept. **Delete meeting** removes its local
 folder with its audio and screenshots.
 
 ## Install and setup
@@ -860,7 +954,7 @@ It removes a default installation and nothing else: the program folder
 (`PrivateFlow.new-*`, `PrivateFlow.old-*`), the data folder
 `%LOCALAPPDATA%\PrivateFlow` with everything in it (settings, the cloud reader
 token, models and runtimes, downloads, **saved meetings with their transcripts,
-notes and audio**, **your voice memos** in `memos.json`, and any file you put there yourself), the dictations kept as
+notes and audio**, **your WAV dictations** in `Recordings`, **your voice memos** in `memos.json`, and any file you put there yourself), the dictations kept as
 test clips in `%USERPROFILE%\PrivateFlowEvaluation\dictation-clips` (their audio
 and corrected text; the folder above it stays), the Start-menu shortcut
 and the autostart entry when they start this installation, and the installer's
@@ -963,7 +1057,7 @@ API meeting notes use extractive notes, with a visible fallback reason.
 and which model it uses (Automatic, large-v3-turbo, medium or base); **Apply**
 downloads what is missing and switches. It also holds **Set up Local polish** (the same
 install as under Models), the speech detection switch, the keep-warm choices for the speech model and Local polish and the engine and model paths
-(**Save preferences** stores them), shows the status of the
+(stored when you leave the field), shows the status of the
 engine and models and what may leave this PC, runs the synthetic speech check
 with cold/warm timings, and exports metadata-only diagnostics. Diagnostics
 exclude audio, transcripts, prompts, credentials, endpoints and private paths.
@@ -1010,15 +1104,13 @@ models; where speech recognition was chosen by hand (another processor or
 model, or paths entered by hand) the card says so and the press asks first,
 naming what changes. One install, removal, Apply or check runs at a time on the
 Models page and under Speech recognition, with Cancel on its bar; every other
-Install, Remove and Apply is disabled until it has finished. Below it, the models stand in two cards,
-**Transcription models** and **Local processing models**, which list every
-model Private Flow can download: Whisper large-v3-turbo, medium and base for
+Install, Remove and Apply is disabled until it has finished. The table lists every model Private Flow can download, including Whisper large-v3-turbo, medium and base for
 dictation, large-v3 for the final pass of meetings and files, the Silero voice
 detector, the Local polish model and the meeting notes model. Each row names
 what it is for, its download size and the size of its file on disk, whether it
 is installed and what uses it, and where it runs, read from the configuration in
 use: the speech engine build, the GPU layers the polish and notes servers are
-started with. **Install** (with the size) and **Remove** sit side by side.
+started with. Choose **Install** beside a model. An installed model has **Remove** in its menu.
 Install runs the same pinned setup script as everywhere else, shows the shared
 progress bar and turns into **Cancel installing** while it runs; a speech model
 is only downloaded and verified, and **Apply** under Speech recognition switches
@@ -1068,7 +1160,7 @@ the Silero detector into the models folder without changing a setting.
 `-Part notes`, run by **Install the meeting notes model**, installs the meeting
 notes model the same way. Run by Private Flow, the setup scripts never write
 `settings.json`: they hand back what they installed and the app stores it like
-any other save, so preferences saved during a setup stay. Run by hand from a
+any other change, so preferences changed during a setup stay. Run by hand from a
 terminal, they write `settings.json` themselves only while no Private Flow runs
 on that data folder, holding its `settings.lock`; while one runs, they stop
 before downloading anything: close Private Flow, or install from Settings →
@@ -1086,8 +1178,8 @@ outside Git. There is no telemetry or silent cloud fallback.
 A `settings.json` whose content is not valid settings, for example after a
 mistyped value in a hand edit, is never overwritten: Private Flow renames it to
 `settings.json.unreadable-<date and time>` beside it, starts with the default
-preferences and says so on Dictate, with the reason, until preferences are
-saved. Correct the kept file and rename it back while Private Flow is closed to
+preferences and says so on Dictate, with the reason, until a preference is
+changed and stored. Correct the kept file and rename it back while Private Flow is closed to
 use it again. A `settings.json` that another program holds open or that cannot
 be accessed is not touched: Private Flow says so at start and offers to try
 again or quit, instead of starting with the defaults.

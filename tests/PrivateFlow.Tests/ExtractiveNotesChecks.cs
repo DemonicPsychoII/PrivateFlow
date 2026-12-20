@@ -188,6 +188,13 @@ static class ExtractiveNotesChecks
                 "Send it by 2026-03-12.", "Bis 12.03.2026 bitte.", "Due by 12/03/2026 at 10:30." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))),
                 "9:00, Friday / 12:30, martes / 3. April, 16:00 /  /  /  /  / 12.03.2026 / Thursday, 4 pm / 2026-03-12 / 12.03.2026 / 10:30, 12/03/2026",
                 "times mentioned are clock times, weekdays and dates; version numbers, vague spans and the digits of a numeric date are not");
+            foreach (var clock in new[] { "Move the call to 1.35.", "Go back to 6.20.", "The clock says 7.45.", "The alarm is set for 2.45.", "Tomorrow 11.25?", "Friday 11.25.", "Meet 2.45 p.m." })
+                Check(ExtractiveNotes.TimesIn(clock).Count > 0, $"dotted clock time survives punctuation in {clock}");
+            Check(ExtractiveNotes.TimesIn("The latter arrives at 10.50pm.").Contains("10.50pm"), "the time keeps its explicit afternoon marker");
+            Check(!ExtractiveNotes.TimesIn("We tested Python 3.12. The voltage is 3.30.").Any(), "decimals without clock cues stay out of times");
+            foreach (var other in new[] { "3.14.", "Yes, 2.10.", "Upgrade to 2.10.", "Update to 3.12.", "Der Preis steigt um 3, 50 Euro." })
+                Check(!ExtractiveNotes.TimesIn(other).Any(), $"unconfirmed decimals, software releases and prices stay out of times in {other}");
+            Check(!ExtractiveNotes.TimesIn("Upgrade to 8.0.10. Version 3.14.").Any(), "sentence-final versions stay out of clock times");
             Same(string.Join(" / ", new[] { "By 2026-03-12 500 copies will be ready.", "Upgrade to 8.0.10 1200 users will follow.", "Bis 12.03.2026 1500 Stück.", "Send it at 4:30 a.m.",
                 "Send it at 04:30.", "Um 10:30 am Freitag.", "Um 4 am Montag.", "By March 12, 2027.", "Antes del 12 de marzo de 2027." }.Select(text => string.Join(", ", ExtractiveNotes.TimesIn(text)))),
                 "2026-03-12 /  / 12.03.2026 / 4:30 a.m. / 04:30 / 10:30, Freitag / Montag / March 12, 2027 / 12 de marzo de 2027",

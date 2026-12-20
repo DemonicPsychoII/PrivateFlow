@@ -109,10 +109,11 @@ static class MeetingMarkChecks
         {
             // The meeting record keeps the marks; damaged ones never hide the meeting, and a picture outside its own names is never followed.
             var archive = new MeetingArchive(Path.Combine(root, "meetings"));
-            var stored = Marked(); stored.Ended = DateTimeOffset.UtcNow.AddDays(-40); archive.Save(stored);
+            var stored = Marked(); stored.RetainAudio = true; stored.Ended = DateTimeOffset.UtcNow.AddDays(-40); archive.Save(stored);
             var picture = archive.ScreenshotPath(stored.Id, "mark-001.png");
-            File.WriteAllBytes(picture, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-            File.WriteAllBytes(archive.ChunkPath(stored.Id, "mic-000000.wav"), new byte[64]);
+            File.WriteAllBytes(picture, Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="));
+            using (var writer = new NAudio.Wave.WaveFileWriter(archive.ChunkPath(stored.Id, "mic-000000.wav"), new NAudio.Wave.WaveFormat(16000, 16, 1)))
+                writer.WriteSamples(new float[1600], 0, 1600);
             var loaded = archive.Load(stored.Id);
             Check(loaded.Marks is [{ Time: 42.3, Screenshot: "mark-001.png" }, { Time: 120, Screenshot: "" }], "the marks and their screenshot names survive saving and loading");
             foreach (var name in new[] { "../mark-001.png", "mark-1.png", "mark-001.png.partial", "notes.md", "C:\\mark-001.png" })
@@ -142,12 +143,26 @@ static class MeetingMarkChecks
             {
                 var notesEntry = zip.GetEntry(MeetingArchive.BackupNotes);
                 using var reader = notesEntry is null ? null : new StreamReader(notesEntry.Open());
-                Check(zip.GetEntry("meeting.json") is not null && zip.GetEntry("mark-001.png") is { Length: 8 } && zip.GetEntry("mic-000000.wav") is not null
+                Check(zip.GetEntry("meeting.json") is not null && zip.GetEntry("mark-001.png") is { Length: > 57 } && zip.GetEntry("mic-000000.wav") is not null
                     && reader?.ReadToEnd() is { } notesText && notesText.Contains("- 00:42 · Screenshot mark-001.png · "),
                     "the Meeting backup holds the meeting record, its audio, the screenshots of its marks and notes.md naming them");
                 Check(zip.Entries.Select(entry => entry.FullName).Order(StringComparer.Ordinal).SequenceEqual(["mark-001.png", "meeting.json", "mic-000000.wav", MeetingArchive.BackupNotes]),
                     "the Meeting backup leaves out unfinished writes, a screenshot no mark names and a notes.md in the folder: " + string.Join(", ", zip.Entries.Select(entry => entry.FullName)));
             }
+            var goodBackup = File.ReadAllBytes(backup);
+            var goodPicture = File.ReadAllBytes(picture);
+            File.Delete(picture);
+            foreach (var missing in new[] { true, false })
+            {
+                if (!missing) File.WriteAllBytes(picture, goodPicture[..8]);
+                try { archive.Export(stored.Id, backup); Check(false, "invalid marked picture rejects export"); }
+                catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException)
+                { Check(goodBackup.SequenceEqual(File.ReadAllBytes(backup)), "a missing or damaged picture preserves the previous backup"); }
+            }
+            File.WriteAllBytes(picture, goodPicture);
+            var recovered = archive.Restore(backup);
+            Check(File.ReadAllBytes(archive.ScreenshotPath(recovered.Id, "mark-001.png")).SequenceEqual(goodPicture), "the previous backup restores its screenshot");
+            archive.Delete(recovered.Id);
             File.Delete(backup);
             foreach (var name in stray) File.Delete(Path.Combine(folder, name));
 
@@ -184,6 +199,7 @@ static class MeetingMarkChecks
             archive.DeleteAudio(stored.Id);
             Check(File.Exists(picture) && archive.AudioBytes(stored.Id) == 0, "deleting a meeting's audio keeps the screenshots of its marks");
             File.WriteAllBytes(archive.ChunkPath(stored.Id, "mic-000000.wav"), new byte[64]);
+            loaded.RetainAudio = false; archive.Save(loaded);
             Check(archive.DeleteLeftoverAudio(archive.List()) == 1 && File.Exists(picture), "audio left from an earlier run is deleted, the screenshots stay");
             var kept = Marked(); kept.Ended = DateTimeOffset.UtcNow; archive.Save(kept);
             var keptPicture = archive.ScreenshotPath(kept.Id, "mark-001.png"); File.WriteAllBytes(keptPicture, [1]);
@@ -215,7 +231,7 @@ static class MeetingMarkChecks
             Check(new[] { nameof(PrivateFlow.Windows.Settings.MarkShortcutModifiers), nameof(PrivateFlow.Windows.Settings.MarkShortcutKey) }
                     .All(name => PrivateFlow.Windows.PreferenceSections.Table.Single(setting => setting.Name == name).Section == PrivateFlow.Windows.PreferenceSections.Shortcuts)
                 && PrivateFlow.Windows.PreferenceSections.Table.Single(setting => setting.Name == nameof(PrivateFlow.Windows.Settings.MarkScreenshots)).Section == PrivateFlow.Windows.PreferenceSections.MeetingDefaults,
-                "Save preferences stores the mark shortcut under Shortcuts and the screenshot option under Meeting defaults");
+                "the mark shortcut is a preference of Shortcuts and the screenshot option one of Meeting defaults");
         }
         finally
         {

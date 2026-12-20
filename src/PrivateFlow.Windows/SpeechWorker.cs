@@ -14,7 +14,9 @@ internal sealed record SpeechRequest(string Language, string Vocabulary, string 
 // one it loaded anyway. Loading marks the message a worker sends before such a load, ahead of the one that says it is ready; OnGpu in
 // that ready message says the model runs on the GPU.
 internal sealed record WorkerReply(SpeechResult? Result, string? Error, Dictionary<string, double>? LanguageProbabilities = null, float[]? SpeechProbabilities = null,
-    GpuMemory? Memory = null, bool Loading = false, bool OnGpu = false);
+    GpuMemory? Memory = null, bool Loading = false, bool OnGpu = false, double PreprocessingMilliseconds = 0, double DecodeMilliseconds = 0, int Threads = 0);
+
+internal sealed record SpeechTiming(double QueueMilliseconds, double StartupMilliseconds, double PreprocessingMilliseconds, double DecodeMilliseconds, int Threads);
 // A model the worker did not load because the GPU memory it needs is held by other work; loading it anyway would move it to
 // system memory, where recognition runs many times slower.
 internal sealed class GpuMemoryException(string message, GpuMemory memory) : InvalidOperationException(message)
@@ -53,14 +55,18 @@ internal sealed class SpeechWorker : IDisposable
     public async Task<SpeechResult> TranscribeAsync(float[] samples, Settings settings, CancellationToken cancellation, string languages = "", int beamSize = 0) =>
         (await RequestAsync(samples, settings, new(settings.Language, settings.Vocabulary, settings.VadModelPath, settings.SpeechDetection, languages, beamSize), cancellation)).Result
         ?? throw new InvalidOperationException("Speech worker failed.");
+    internal static event Action<SpeechTiming>? Measured;
     public async Task<WorkerReply> RequestAsync(float[] samples, Settings settings, SpeechRequest request, CancellationToken cancellation)
     {
         // The worker stops reading a longer message, which would leave this side writing until the request's time limit.
         if (samples.Length > MaximumSamples) throw new InvalidOperationException("Invalid speech chunk length.");
+        var clock = Stopwatch.StartNew();
         await EnterAsync(cancellation);
+        var queued = clock.Elapsed.TotalMilliseconds;
         try
         {
             await EnsureStartedAsync(settings, cancellation);
+            var startup = clock.Elapsed.TotalMilliseconds - queued;
             priority.Apply(process, FinalPassLoads);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(SpeechRuntime.SpeechRequestLimit(samples.Length / (double)SpeechSegmentation.SampleRate, modelBytes, onGpu, OtherModelLeft));
@@ -70,6 +76,8 @@ internal sealed class SpeechWorker : IDisposable
             await PipeProtocol.WriteBytesAsync(pipe!, bytes, timeout.Token);
             var result = await PipeProtocol.ReadJsonAsync<WorkerReply>(pipe!, timeout.Token);
             if (result.Error is not null) throw new InvalidOperationException(result.Error);
+            if (request.Operation == SpeechOperation.Transcribe)
+                Measured?.Invoke(new(queued, startup, result.PreprocessingMilliseconds, result.DecodeMilliseconds, result.Threads));
             lastUse = Clock.GetUtcNow();
             if (!settings.KeepModelWarm) Stop();
             return result;
@@ -103,7 +111,7 @@ internal sealed class SpeechWorker : IDisposable
         if (IsWarm && engine == settings.EnginePath && model == settings.ModelPath) return;
         Stop();
         // The stopped worker's GPU memory is free only once it has ended.
-        await exited;
+        await exited.WaitAsync(TimeSpan.FromSeconds(10), cancellation);
         if (!File.Exists(settings.EnginePath) || !File.Exists(settings.ModelPath)) throw new InvalidOperationException("Run speech setup first.");
         var bytes = new FileInfo(settings.ModelPath).Length;
         var name = "PrivateFlow-speech-" + Guid.NewGuid().ToString("N");
@@ -218,7 +226,7 @@ internal sealed class SpeechWorker : IDisposable
     // Kill only requests the end; the driver releases the worker's GPU memory once it has ended.
     private static async Task EndedAsync(Process running)
     {
-        try { await running.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+        try { await running.WaitForExitAsync(); }
         catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
         finally { running.Dispose(); }
     }
@@ -228,9 +236,13 @@ internal sealed class SpeechWorker : IDisposable
     public async Task<IDisposable> ReserveAsync(CancellationToken token)
     {
         await gate.WaitAsync(token);
-        Stop();
-        await exited;
-        return new GateLease(gate);
+        try
+        {
+            Stop();
+            await exited.WaitAsync(TimeSpan.FromSeconds(10), token);
+            return new GateLease(gate);
+        }
+        catch { gate.Release(); throw; }
     }
     private sealed class GateLease(SemaphoreSlim held) : IDisposable
     {

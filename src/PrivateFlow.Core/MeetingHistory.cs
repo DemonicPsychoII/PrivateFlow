@@ -11,6 +11,7 @@ public sealed class MeetingWrittenNotes
     public string Text { get; set; } = "";
     // Which model wrote them and where it ran, as MeetingNotesResult.Model gives it, such as "gpt-6-luna through the API".
     public string Model { get; set; } = "";
+    public NoteAction[]? Actions { get; set; }
     public DateTimeOffset Written { get; set; }
     // The fingerprint of the transcript they were written from; edits or a new transcript afterwards make them stale.
     public string Transcript { get; set; } = "";

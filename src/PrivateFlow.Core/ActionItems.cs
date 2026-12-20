@@ -54,6 +54,19 @@ public static partial class ActionItems
     // export writes. Done is not set here; Across sets it from the meeting's marks.
     public static IReadOnlyList<ActionItem> Of(MeetingDocument document)
     {
+        if (document.WrittenNotes?.Actions is { } structured)
+        {
+            var day = DueDates.MeetingDay(document);
+            var segments = document.Segments.DistinctBy(segment => segment.Id).ToDictionary(segment => segment.Id);
+            return [.. structured.Where(action => action is { Text.Length: > 0, Rows.Length: > 0 } && action.Rows.All(id => Guid.TryParseExact(id, "N", out _))).Select(action =>
+            {
+                var cited = action.Rows.Select(id => segments.GetValueOrDefault(id)).OfType<MeetingSegment>().ToArray();
+                var due = action.Due is { Length: > 0 } date && DueDates.Supported(date, cited.Select(row => row.Text), day) ? date : null;
+                var first = cited.FirstOrDefault(row => row.HasTime);
+                return new ActionItem(document.Id, document.Title, document.Started, action.Text, action.Owner, due, due is null ? null : DueDay(due, day),
+                    action.Rows, first is null ? null : $"[{MeetingMarks.Clock(first.Start)} · {first.Speaker}]");
+            })];
+        }
         var lines = MeetingHistory.Notes(document).Split('\n');
         var heading = Array.FindIndex(lines, NotesTemplates.IsActionHeading);
         if (heading < 0) return [];
@@ -117,7 +130,7 @@ public static partial class ActionItems
     {
         var source = new StringBuilder().Append(document.Title).Append('\n').Append(document.Started.ToString("O", CultureInfo.InvariantCulture)).Append('\n')
             .Append(document.Vocabulary).Append('\n').Append(document.Template).Append('\n').Append(JsonSerializer.Serialize(NotesTemplates.Of(document))).Append('\n')
-            .Append(document.WrittenNotes?.Text).Append('\n');
+            .Append(document.WrittenNotes?.Text).Append(JsonSerializer.Serialize(document.WrittenNotes?.Actions)).Append('\n');
         foreach (var segment in document.Segments)
             source.Append(segment.Id).Append(' ').Append(segment.Start.ToString("R", CultureInfo.InvariantCulture)).Append(' ').Append(segment.Speaker).Append(' ').Append(segment.Text).Append('\n');
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source.ToString())));

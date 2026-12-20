@@ -21,9 +21,8 @@ internal static partial class WorkspaceVerification
         string notesFolder, string output, Action<bool, string> check)
     {
         main.ShowPage("Meetings"); await Task.Delay(150);
-        var transcript = Descendants(meetings).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "Meeting transcript");
         var importButton = Descendants(meetings).OfType<Button>().Single(button => AutomationProperties.GetName(button) == "Import recording");
-        var cancel = Descendants(meetings).OfType<Button>().Single(button => button.Content as string == "Stop; finish later");
+        var cancel = Descendants(meetings).OfType<Button>().Single(button => button.Content as string == "Stop, finish later");
         var buttonReady = importButton.IsVisible && importButton.IsEnabled;
         Capture(main, Path.Combine(output, "meetings-import-button.png"));
         var before = archive.List().Select(document => document.Id).ToHashSet();
@@ -41,7 +40,7 @@ internal static partial class WorkspaceVerification
             && imported.Ended == new DateTimeOffset(written) && Math.Abs((imported.Started - new DateTimeOffset(written).AddSeconds(-seconds)).TotalSeconds) < 0.01
             && archive.AudioBytes(imported.Id) == 0 && File.Exists(file) && File.ReadAllBytes(file).SequenceEqual(original) && File.GetLastWriteTimeUtc(file) == written
             && reading.StartsWith("Importing the recording · Reading “Vendor call.wav”") && transcribing.Contains("· Vendor call.wav") && cancelOffered
-            && transcript.Text.Contains(MeetingImport.Speaker + ": ") && cancel.Content as string == "Stop; finish later",
+            && meetings.SelectedMeeting?.Segments.FirstOrDefault()?.Speaker == MeetingImport.Speaker && cancel.Content as string == "Stop, finish later",
             $"in the window, Import recording on the Meetings page reads a file into a meeting named after it, shows each step of the final pass with Cancel import, and saves the final transcript with its rows labelled Speaker and the time of the file, without keeping audio; the file is unchanged ({reading} | {transcribing} | {imported.Status} {imported.Started:O})");
         var notesFile = Path.Combine(notesFolder, NotesFolder.FileStem(imported) + ".md");
         var importedNotes = Directory.GetFiles(notesFolder).Select(Path.GetFileName).ToArray();
@@ -51,18 +50,18 @@ internal static partial class WorkspaceVerification
 
         main.ShowPage("History"); await Task.Delay(200);
         var history = Descendants(main).OfType<ListBox>().Single(list => AutomationProperties.GetName(list) == "Past meetings");
-        var selected = history.SelectedItem is ListBoxItem { Tag: MeetingDocument shown } && shown.Id == imported.Id;
+        var selected = history.SelectedItem is MeetingDocument shown && shown.Id == imported.Id;
         var details = Descendants(main).OfType<TextBlock>().Any(block => block.IsVisible && block.Text.EndsWith(" · imported from “Vendor call.wav”"));
         Capture(main, Path.Combine(output, "history-imported-meeting.png"));
         var search = Descendants(main).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == "Search meetings");
-        search.Text = "delete the file"; await Task.Delay(150);
+        search.Text = "delete the file"; await WaitForSearchAsync(meetings); await Task.Delay(150);
         var hits = meetings.SearchHitCount(imported.Id);
         search.Text = ""; await Task.Delay(100);
         Descendants(main).OfType<RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(150);
         var notes = meetings.NotesState;
         Capture(main, Path.Combine(output, "history-imported-notes.png"));
         Descendants(main).OfType<RadioButton>().Single(tab => tab.Content as string == "Transcript").IsChecked = true; await Task.Delay(100);
-        check(selected && details && hits > 0 && notes.Text.Length > 0 && notes.WriteButton is { Length: > 0 } && notes.Notices.Any(notice => notice.Key == NotesStatus.RuleBasedKey),
+        check(selected && details && hits > 0 && notes.Text.Length > 0 && notes.WriteButton is { Length: > 0 } && notes.WrittenBy == RulesAttribution && meetings.NotesInstallState.Description == NotesTemplates.Of(imported).RuleNotice,
             $"in the window, the imported meeting is selected in History, says which file it came from, is found by the search and has notes on the Notes tab with Write notes like a recorded meeting ({hits} hits; {notes.WriteButton})");
 
         // Cancel import during the final pass leaves no meeting and writes no notes.
@@ -104,7 +103,7 @@ internal static partial class WorkspaceVerification
             $"in the window, a file that cannot be read, one without audio, a silent one and one without speech are each refused with a card that says why, and none leaves a meeting or notes in the notes folder ({string.Join(" | ", refusals)})");
         meetings.MeetingNotices.Clear("meeting-import-refused");
         archive.Delete(imported.Id);
-        meetings.Refresh();
+        await meetings.RefreshAsync();
         foreach (var path in new[] { file, garbage, empty, silent, hum }) File.Delete(path);
     }
 }

@@ -109,19 +109,33 @@ static class SettingsChecks
             File.WriteAllText(file, "{\"SettingsVersion\":5,\"MarkShortcutModifiers\":2,\"MarkShortcutKey\":78,\"MemoShortcutModifiers\":2,\"MemoShortcutKey\":78}");
             Check(PrivateFlow.Windows.Settings.Load() is { MemoShortcutKey: 0, MemoShortcutModifiers: 0, MarkShortcutModifiers: 2, MarkShortcutKey: 0x4e, DroppedShortcuts.Count: 0 },
                 "a memo shortcut equal to the mark shortcut is dropped, as one equal to the meeting shortcut is, and the mark shortcut, which came first, stays");
-            // Each of the four shortcut fields refuses the combination another one shows and names that one; its own combination and one no
+            var waveSettings = new PrivateFlow.Windows.Settings();
+            Check(!waveSettings.SaveDictationAudio && waveSettings.SwitchOutputShortcutKey == 0, "text is the default and switching has no shortcut");
+            waveSettings.SaveDictationAudio = true;
+            waveSettings.SwitchOutputShortcutModifiers = 2;
+            waveSettings.SwitchOutputShortcutKey = 0x4e;
+            waveSettings.SaveAs(waveSettings);
+            Check(PrivateFlow.Windows.Settings.Load().Snapshot() is { SaveDictationAudio: true, SwitchOutputShortcutModifiers: 2, SwitchOutputShortcutKey: 0x4e },
+                "the recording choice and switch shortcut survive restart");
+            waveSettings.SaveDictationAudio = false;
+            waveSettings.MemoShortcutModifiers = 2;
+            waveSettings.MemoShortcutKey = 0x4e;
+            waveSettings.SaveAs(waveSettings);
+            Check(PrivateFlow.Windows.Settings.Load() is { SaveDictationAudio: false, SwitchOutputShortcutKey: 0, MemoShortcutKey: 0x4e },
+                "an existing shortcut takes priority and the explicit return to text survives restart");
+            // Each of the five shortcut fields refuses the combination another one shows and names that one; its own combination and one no
             // field shows are free.
             var fieldShortcuts = new (string Owner, ActivationShortcut Shortcut)[] { (PrivateFlow.Windows.PreferenceSections.DictationOwner, new(0, 0x74)),
                 (PrivateFlow.Windows.PreferenceSections.MeetingOwner, new(0, 0x75)), (PrivateFlow.Windows.PreferenceSections.MarkOwner, new(0, 0x76)),
-                (PrivateFlow.Windows.PreferenceSections.MemoOwner, new(0, 0x77)) };
+                (PrivateFlow.Windows.PreferenceSections.MemoOwner, new(0, 0x77)), (PrivateFlow.Windows.PreferenceSections.SwitchOutputOwner, new(0, 0x78)) };
             string? TakenBy(string field, ActivationShortcut candidate) => PrivateFlow.Windows.PreferenceSections.ShortcutTakenBy(field, candidate,
-                fieldShortcuts[0].Shortcut, fieldShortcuts[1].Shortcut, fieldShortcuts[2].Shortcut, fieldShortcuts[3].Shortcut);
+                fieldShortcuts[0].Shortcut, fieldShortcuts[1].Shortcut, fieldShortcuts[2].Shortcut, fieldShortcuts[3].Shortcut, fieldShortcuts[4].Shortcut);
             var wronglyNamed = (from field in fieldShortcuts from other in fieldShortcuts
                                 let expected = other.Owner == field.Owner ? null : other.Owner
                                 where TakenBy(field.Owner, other.Shortcut) != expected
                                 select $"{field.Owner} given {other.Owner}").Concat(fieldShortcuts.Where(field => TakenBy(field.Owner, new(0, 0x7b)) is not null).Select(field => field.Owner + " given F12")).ToList();
             Check(wronglyNamed.Count == 0 && PrivateFlow.Windows.PreferenceSections.ShortcutTakenBy(PrivateFlow.Windows.PreferenceSections.MemoOwner, new(0, 0x76), new(0, 0x74), null, null, null) is null,
-                $"the dictation, meeting, mark and memo shortcut fields each refuse the combinations of the other three, named, and an unset shortcut takes none ({string.Join("; ", wronglyNamed)})");
+                $"the dictation, meeting, mark, memo and output switch shortcut fields each refuse the combinations of the other four, named, and an unset shortcut takes none ({string.Join("; ", wronglyNamed)})");
             File.WriteAllText(file, "{\"SettingsVersion\":5,\"ShortcutModifiers\":3,\"ShortcutKey\":77,\"MeetingShortcutModifiers\":1,\"MeetingShortcutKey\":115}");
             settings = PrivateFlow.Windows.Settings.Load();
             Check(settings is { ShortcutModifiers: 3, ShortcutKey: 0x4d, MeetingShortcutKey: 0 } && settings.DroppedShortcuts.SequenceEqual([("the meeting shortcut", new ActivationShortcut(1, 0x73))]),
@@ -302,9 +316,6 @@ static class SettingsChecks
                     && PrivateFlow.Windows.PreferenceSections.ControlProblem([.. withSection, nameof(PrivateFlow.Windows.Settings.SpeechSetupVersion)]) == "SpeechSetupVersion has a control but no section",
                     "the window's controls must cover every setting of a section exactly once and no setting without a section");
                 var twoSections = stored.Snapshot(); twoSections.Language = "de"; twoSections.MeetingRetentionDays = 7; twoSections.SystemAudioColor = "#3FB950";
-                Check(PrivateFlow.Windows.PreferenceSections.Describe(PrivateFlow.Windows.PreferenceSections.Changed(twoSections, stored)) == "Your changes under Microphone and speakers, Language and pasting and Meeting defaults are not saved yet."
-                    && PrivateFlow.Windows.PreferenceSections.Describe([PrivateFlow.Windows.PreferenceSections.Shortcuts]) == "Your changes under Shortcuts are not saved yet.",
-                    "the question before unsaved preferences are lost names the sections in the order of the settings popup");
                 var badDays = stored.Snapshot(); badDays.MeetingRetentionDays = 0;
                 var clash = stored.Snapshot(); clash.ShortcutModifiers = 3; clash.ShortcutKey = 0x50;
                 var unnamed = stored.Snapshot(); unnamed.Profiles[0].Name = " ";
@@ -313,7 +324,7 @@ static class SettingsChecks
                     && PrivateFlow.Windows.PreferenceSections.Problem(clash, stored) == (PrivateFlow.Windows.PreferenceSections.Profiles, "The profile “Code” has the dictation shortcut. Choose another one for it.")
                     && PrivateFlow.Windows.PreferenceSections.Problem(unnamed, stored)?.Message == "Profile names must be unique, and every profile needs a language."
                     && PrivateFlow.Windows.PreferenceSections.Problem(otherChange, badStored) is null && PrivateFlow.Windows.PreferenceSections.Problem(stored.Snapshot(), stored) is null,
-                    "Save preferences refuses invalid retention days, an unnamed profile and a profile shortcut equal to the new dictation shortcut, naming the section; an unchanged section is not checked");
+                    "a change is refused for invalid retention days, an unnamed profile and a profile shortcut equal to the new dictation shortcut, naming the section; an unchanged section is not checked");
                 var reserved = stored.Snapshot(); reserved.Profiles[0].ShortcutModifiers = 1; reserved.Profiles[0].ShortcutKey = 0x73;
                 var twins = stored.Snapshot(); twins.Profiles.Add(new() { Name = "Mails", ShortcutModifiers = 3, ShortcutKey = 0x50 });
                 Check(PrivateFlow.Windows.PreferenceSections.Problem(reserved, stored)?.Message == "The shortcut of the profile “Code” cannot be used: Alt + F4 closes the window in front; it cannot be a shortcut."
@@ -323,7 +334,28 @@ static class SettingsChecks
                 var noLanguage = stored.Snapshot(); noLanguage.Profiles[0].Language = "fr";
                 Check(PrivateFlow.Windows.PreferenceSections.Problem(sameNames, stored) == (PrivateFlow.Windows.PreferenceSections.Profiles, "Profile names must be unique, and every profile needs a language.")
                     && PrivateFlow.Windows.PreferenceSections.Problem(noLanguage, stored)?.Message == "Profile names must be unique, and every profile needs a language.",
-                    "Save preferences refuses two profiles named alike in any case and spacing, and a profile language other than auto/en/de/es");
+                    "a change is refused for two profiles named alike in any case and spacing, and for a profile language other than auto/en/de/es");
+                // A notes folder that is gone, or days edited by hand, concern only a change of those settings.
+                var folderGone = stored.Snapshot(); folderGone.WriteNotesToFolder = true; folderGone.NotesFolder = Path.Combine(testRoot, "notes-folder-that-is-gone"); folderGone.MeetingRetentionDays = 0;
+                var screenshotsOff = folderGone.Snapshot(); screenshotsOff.MarkScreenshots = !folderGone.MarkScreenshots; screenshotsOff.RetainMeetingAudio = !folderGone.RetainMeetingAudio;
+                var otherFolder = folderGone.Snapshot(); otherFolder.NotesFolder = Path.Combine(testRoot, "another-folder-that-is-missing");
+                var switchedOff = folderGone.Snapshot(); switchedOff.WriteNotesToFolder = false;
+                var daysChanged = folderGone.Snapshot(); daysChanged.MeetingRetentionDays = 4000;
+                Check(PrivateFlow.Windows.PreferenceSections.Problem(screenshotsOff, folderGone) is null && PrivateFlow.Windows.PreferenceSections.Problem(switchedOff, folderGone) is null
+                    && PrivateFlow.Windows.PreferenceSections.Problem(otherFolder, folderGone) is (PrivateFlow.Windows.PreferenceSections.MeetingDefaults, var folderMessage) && folderMessage.StartsWith("Notes folder: ", StringComparison.Ordinal)
+                    && PrivateFlow.Windows.PreferenceSections.Problem(daysChanged, folderGone) == (PrivateFlow.Windows.PreferenceSections.MeetingDefaults, "Keep completed meetings for: choose 1 to 3650 days."),
+                    "with a stored notes folder that is gone and stored days out of range, other meeting defaults change freely and the notes can be turned off; only another unusable folder and other days out of range are refused");
+                // Profiles edited by hand into a state no change would be let into concern only a change of the profiles, or of a
+                // shortcut one of them has.
+                var twinsStored = stored.Snapshot(); twinsStored.Profiles.Add(new() { Name = " code ", ShortcutModifiers = 3, ShortcutKey = 0x51 });
+                var holdToTalk = twinsStored.Snapshot(); holdToTalk.ShortcutBehavior = holdToTalk.ShortcutBehavior == PrivateFlow.Core.ShortcutBehavior.HoldToTalk ? PrivateFlow.Core.ShortcutBehavior.Toggle : PrivateFlow.Core.ShortcutBehavior.HoldToTalk;
+                var freeMeetingShortcut = twinsStored.Snapshot(); freeMeetingShortcut.MeetingShortcutModifiers = 3; freeMeetingShortcut.MeetingShortcutKey = 0x52;
+                var takenMeetingShortcut = twinsStored.Snapshot(); takenMeetingShortcut.MeetingShortcutModifiers = 3; takenMeetingShortcut.MeetingShortcutKey = 0x51;
+                var renamedTwin = twinsStored.Snapshot(); renamedTwin.Profiles[^1].Language = "de";
+                Check(PrivateFlow.Windows.PreferenceSections.Problem(holdToTalk, twinsStored) is null && PrivateFlow.Windows.PreferenceSections.Problem(freeMeetingShortcut, twinsStored) is null
+                    && PrivateFlow.Windows.PreferenceSections.Problem(takenMeetingShortcut, twinsStored)?.Message.EndsWith(" has the meeting shortcut. Choose another one for it.", StringComparison.Ordinal) == true
+                    && PrivateFlow.Windows.PreferenceSections.Problem(renamedTwin, twinsStored)?.Message == "Profile names must be unique, and every profile needs a language.",
+                    "with two stored profiles named alike, hold to talk and a free meeting shortcut are stored; a meeting shortcut one of the profiles has, and a change of the profiles that leaves the names alike, are refused");
             }
             PrivateFlow.Windows.Settings Migrated(string backendFolder, string model, bool hasNvidiaGpu)
             {

@@ -15,6 +15,7 @@ internal static class PackageCheck
     // The modes that moved here from the app, with the number of arguments the app took for each.
     internal static readonly Dictionary<string, int> MovedModes = new()
     {
+        ["--verify-recording"] = 0, ["--verify-history"] = 0, ["--verify-queued-dictation"] = 0,
         ["--verify-workspace"] = 1, ["--diagnostic-ui"] = 0, ["--verify-overlay"] = 1, ["--verify-insert"] = 1, ["--insert-fixture"] = 1,
         ["--evaluate-meeting"] = 2, ["--evaluate-dictation"] = 2, ["--evaluate-recordings"] = 2, ["--write-notes"] = 2, ["--build-audio-library"] = 2, ["--verify-imports"] = 2, ["--verify-worker-faults"] = 1,
     };

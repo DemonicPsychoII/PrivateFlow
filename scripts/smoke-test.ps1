@@ -8,7 +8,7 @@ $taskRoot = Join-Path $(if ($env:PRIVATE_FLOW_EVAL_OUTPUT) { $env:PRIVATE_FLOW_E
 New-Item -ItemType Directory -Force -Path $taskRoot | Out-Null
 $taskData = Join-Path $taskRoot 'data'
 New-Item -ItemType Directory -Force -Path $taskData | Out-Null
-$taskOwnerData = $(if ($env:PRIVATE_FLOW_DATA_DIR) { $env:PRIVATE_FLOW_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'PrivateFlow' })
+$taskOwnerData = $(if ($env:PRIVATE_FLOW_VERIFY_ENGINE_ROOT) { $env:PRIVATE_FLOW_VERIFY_ENGINE_ROOT } elseif ($env:PRIVATE_FLOW_DATA_DIR) { $env:PRIVATE_FLOW_DATA_DIR } else { Join-Path $env:LOCALAPPDATA 'PrivateFlow' })
 $taskOwnerSettingsFile = Join-Path $taskOwnerData 'settings.json'
 if (-not (Test-Path -LiteralPath $taskOwnerSettingsFile -PathType Leaf)) { throw "No Private Flow settings at $taskOwnerSettingsFile. Run scripts\setup-engine.ps1 first." }
 $taskOwnerSettings = Get-Content -LiteralPath $taskOwnerSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json

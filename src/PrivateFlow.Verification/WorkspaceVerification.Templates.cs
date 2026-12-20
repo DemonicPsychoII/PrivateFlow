@@ -53,7 +53,9 @@ internal static partial class WorkspaceVerification
         var recorded = archive.List().Single(document => !known.Contains(document.Id));
         check(chipLockedWhileRecording && recorded.Template == "stand-up" && nextChip.IsEnabled && panel.NextTemplate == "stand-up",
             "a meeting started on the Meetings page is stored with the template chosen there, the chip waits while it records, and the choice stays for the next meeting");
-        archive.Delete(recorded.Id); panel.ChooseNextTemplate(NotesTemplates.GeneralId); panel.Refresh();
+        check(recorded.Title == MeetingVocabulary.DefaultTitle && ((TextBlock)main.FindName("PageTitle")).Text == "Meetings",
+            "a meeting stopped to finish later keeps the default title and the Meetings page stays shown, where it waits under Unfinished meetings");
+        archive.Delete(recorded.Id); panel.ChooseNextTemplate(NotesTemplates.GeneralId); await panel.RefreshAsync();
 
         // On History: a meeting with the general notes changed to the stand-up template, then written by a stand-in model.
         var started = DateTimeOffset.Now.AddHours(-2);
@@ -64,11 +66,18 @@ internal static partial class WorkspaceVerification
                 ("You", "Today I'll write the release notes."), ("Remote speaker", "The migration script is merged."), ("You", "No blockers on my side.") }
                 .Select((row, index) => new MeetingSegment { Start = 12 * index + 5, End = 12 * index + 10, Speaker = row.Item1, Channel = row.Item1 == "You" ? "mic" : "system", Text = row.Item2 })]
         };
-        archive.Save(standUp); panel.Refresh();
+        archive.Save(standUp); await panel.RefreshAsync();
         main.ShowPage("History"); await Task.Delay(150);
         var history = Descendants(main).OfType<ListBox>().Single(list => AutomationProperties.GetName(list) == "Past meetings");
-        ListBoxItem Entry() => history.Items.OfType<ListBoxItem>().Single(item => ((MeetingDocument)item.Tag).Id == standUp.Id);
-        history.SelectedItem = Entry(); await Task.Delay(150);
+        MeetingDocument StandUp() => history.Items.OfType<MeetingDocument>().Single(item => item.Id == standUp.Id);
+        ListBoxItem Entry()
+        {
+            var document = StandUp();
+            history.ScrollIntoView(document);
+            history.UpdateLayout();
+            return (ListBoxItem)history.ItemContainerGenerator.ContainerFromItem(document);
+        }
+        history.SelectedItem = StandUp(); await Task.Delay(150);
         Descendants(main).OfType<RadioButton>().Single(tab => tab.Content as string == "Notes").IsChecked = true; await Task.Delay(100);
         var shownChip = Chip("Notes template of this meeting");
         var generalShown = panel.NotesState.Text.StartsWith(ExtractiveNotes.SummaryHeading) && AutomationProperties.GetName(shownChip) == "Notes template of this meeting: General notes"
@@ -87,9 +96,9 @@ internal static partial class WorkspaceVerification
         var details = Descendants(main).OfType<TextBlock>().Any(block => block.IsVisible && block.Text == MeetingHistory.Describe(standUp, DateTimeOffset.Now) + " · Stand-up");
         check(generalShown && archive.Load(standUp.Id).Template == "stand-up" && rules.Text.StartsWith(template.Sections[0].RuleHeading + "\n- You: “Yesterday I finished the export to the archive.” [")
             && rules.Text.Contains("\n\nBlocker candidates — verify against the cited rows\n- Remote speaker: “I'm blocked on the API keys, I'm waiting for IT.” [") && !rules.Text.Contains("No blockers")
-            && rules.Notices.Count == 1 && rules.Notices[0].Key == NotesStatus.RuleBasedKey && rules.Notices[0].Text == template.RuleNotice
+            && rules.Notices.Count == 0 && panel.NotesInstallState.Description == template.RuleNotice
             && AutomationProperties.GetName(shownChip) == "Notes template of this meeting: Stand-up notes" && AutomationProperties.GetName(Entry()).Contains("· Stand-up") && details
-            && ((TextBlock)main.FindName("Status")).Text == "“Team stand-up” now has Stand-up notes.",
+            && ((TextBlock)main.FindName("Outcome")).Text == "“Team stand-up” now has Stand-up notes.",
             "on the Notes tab, choosing the stand-up template saves it with the meeting at once, the rule-based notes show done items, next steps and blockers with each person and row, under the template's own caveat, and the list and the meeting's details name the template");
         var notesFile = Path.Combine(templateNotesFolder, NotesFolder.FileStem(standUp) + ".md");
         check(File.Exists(notesFile) && File.ReadAllText(notesFile) == NotesFolder.Content(archive.Load(standUp.Id)) && File.ReadAllText(notesFile).Contains(template.Sections[0].RuleHeading),
@@ -103,7 +112,7 @@ internal static partial class WorkspaceVerification
         };
         try
         {
-            Press(Descendants(main).OfType<Button>().Single(button => button.Content as string == "Write notes with test-model at notes.invalid"));
+            ChooseWriter(panel, ApiWriter);
             await WaitAsync(() => !panel.NotesState.Running, 10); await Task.Delay(150);
             Capture(main, Path.Combine(output, "history-template-model-notes.png"));
             var written = panel.NotesState;
@@ -121,15 +130,15 @@ internal static partial class WorkspaceVerification
             check(other.WrittenBy is not null && other.Text == written.Text && other.Notices.Select(notice => notice.Key).SequenceEqual([NotesStatus.OtherTemplateKey])
                 && other.Notices[0] is { Kind: NoticeKind.Note, Title: "Written as Stand-up notes" } && archive.Load(standUp.Id) is { Template: "safety-review", WrittenNotes.Template: "stand-up" },
                 "changing the template of a meeting whose notes a model wrote keeps those notes and says in a note card that they have the stand-up sections");
-            Press(Descendants(main).OfType<Button>().Single(button => button.Content as string == "Back to rule-based notes")); await Task.Delay(100);
+            ChooseWriter(panel, RuleWriter); await Task.Delay(100);
             var question = Descendants(main).OfType<Border>().Single(border => AutomationProperties.GetName(border) == ConfirmationDialog.AutomationName);
             Press(Descendants(question).OfType<Button>().Single(button => button.Content as string == "Discard written notes"));
-            await WaitAsync(() => panel.NotesState.WrittenBy is null, 5); await Task.Delay(150);
+            await WaitAsync(() => panel.NotesState.WrittenBy == RulesAttribution, 5); await Task.Delay(150);
             Capture(main, Path.Combine(output, "history-template-safety.png"));
             var safety = NotesTemplates.Find("safety-review")!;
             var back = panel.NotesState;
             check(back.Text.StartsWith(safety.Sections[0].RuleHeading + "\n") && back.Text.Contains("\n\nOpen items — owner is the speaker or the person addressed, due date only as spoken\n- Today I'll write the release notes. · Owner: You · Due: Today [")
-                && back.Notices.Select(notice => notice.Key).SequenceEqual([NotesStatus.RuleBasedKey]) && back.Notices[0].Text == safety.RuleNotice,
+                && back.Notices.Count == 0 && panel.NotesInstallState.Description == safety.RuleNotice,
                 "back to the rule-based notes, the meeting shows the safety review's hazards, mitigations and open items under that template's caveat");
         }
         finally { panel.CompleteNotes = null; }
@@ -167,7 +176,7 @@ internal static partial class WorkspaceVerification
         check(offered[^1] == "New template…" && emptyRefused && NotesTemplateEditor.Shown is null && own is not null && !NotesTemplates.IsBuiltIn(own.Id)
             && archive.Load(standUp.Id).Template == own.Id && AutomationProperties.GetName(shownChip) == "Notes template of this meeting: Retrospective notes"
             && ownRules.Text.StartsWith("Went well candidates — verify against the cited rows\n- Remote speaker: “The migration script is merged.” [")
-            && ownRules.Notices.Select(notice => notice.Text).SequenceEqual([own.RuleNotice])
+            && ownRules.Notices.Count == 0 && panel.NotesInstallState.Description == own.RuleNotice
             && ownRules.Text.Contains("\n\nWe change — owner is the speaker or the person addressed, due date only as spoken\n- ")
             && new UserNotesTemplateStore(Settings.Root).Load().Templates.Select(stored => stored.Name).SequenceEqual(["Retrospective"]),
             "New template… on the Notes tab opens the editor, which refuses a template without a name and stays open with the reason; saved, the template is stored in the data folder, chosen for the meeting and its rule-based notes list the sentences with its words and the action items, under its own caveat card"
@@ -203,7 +212,7 @@ internal static partial class WorkspaceVerification
             };
             try
             {
-                Press(Descendants(main).OfType<Button>().Single(button => button.Content as string == "Write notes with test-model at notes.invalid"));
+                ChooseWriter(panel, ApiWriter);
                 await WaitAsync(() => !panel.NotesState.Running, 10); await Task.Delay(150);
                 var ownWritten = panel.NotesState;
                 check(ownSystem == ModelNotes.SystemFor(own) && ownSystem.Contains("- sectionA: what the team says went well.\n")
@@ -234,7 +243,7 @@ internal static partial class WorkspaceVerification
                 && AutomationProperties.GetName(shownChip) == "Notes template of this meeting: General notes",
                 "while the user's template is chosen its menu offers Edit and Delete; deleted after the confirmation, it is gone from the data folder and the meeting shows the general notes");
         }
-        archive.Delete(standUp.Id); panel.Refresh();
+        archive.Delete(standUp.Id); await panel.RefreshAsync();
         main.ShowPage(pageBefore); await Task.Delay(150);
     }
 }

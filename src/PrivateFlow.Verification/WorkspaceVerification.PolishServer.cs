@@ -243,6 +243,14 @@ internal static partial class WorkspaceVerification
 
         // While meeting notes hold the lock, the early start starts nothing and the dictation waits for the notes as before.
         var blocked = Polishing("blocked", "answer");
+        var held = await LocalRewriter.EnterAsync(LocalRewriter.NotesTask, null, Timeout.InfiniteTimeSpan, CancellationToken.None);
+        var failedCallback = LocalRewriter.EnterAsync(LocalRewriter.PolishTask, null, TimeSpan.FromSeconds(2), CancellationToken.None,
+            entered => throw new InvalidOperationException("fixture callback failed"));
+        held.Dispose();
+        try { using var unexpected = await failedCallback; check(false, "waiting callback failure propagated"); }
+        catch (InvalidOperationException failure) when (failure.Message == "fixture callback failed") { }
+        using (await LocalRewriter.EnterAsync(LocalRewriter.NotesTask, null, TimeSpan.FromSeconds(2), CancellationToken.None))
+            check(LocalRewriter.Running == LocalRewriter.NotesTask, "a failed waiting callback releases the local model for the next job");
         var notes = await LocalRewriter.EnterAsync(LocalRewriter.NotesTask, null, Timeout.InfiniteTimeSpan, CancellationToken.None);
         bool blockedAsked, waitingForNotes; int startedWhileNotes; string? waitedFor = null; Task<DictationResult> blockedPolish;
         try
@@ -359,7 +367,6 @@ internal static partial class WorkspaceVerification
         var withStandIn = stored.Snapshot();
         withStandIn.LocalRewriteEnginePath = Environment.ProcessPath!; withStandIn.LocalRewriteModelPath = model; withStandIn.LocalPolishModel = LocalPolishModel.PolishModel;
         var styleBefore = stored.OutputStyle;
-        var behaviorChoice = Element<System.Windows.Controls.ComboBox>("ShortcutBehaviorChoice");
         var literal = Element<System.Windows.Controls.CheckBox>("Literal");
         // A dictation records until end, given the timer the time to start the server; how many servers started meanwhile.
         async Task<int> Recording(Func<Task> end, ActivationShortcut? held = null, double seconds = 1)
@@ -378,9 +385,9 @@ internal static partial class WorkspaceVerification
             literal.IsChecked = true; await Task.Delay(100);
             var inLiteralMode = await Recording(main.Dictation.CancelAsync);
             literal.IsChecked = false;
-            behaviorChoice.SelectedItem = Element<System.Windows.Controls.ComboBoxItem>("HoldToTalkOption");
+            Element<System.Windows.Controls.RadioButton>("HoldToTalkOption").IsChecked = true;
             var onTap = await Recording(main.Dictation.CancelAsync, new ActivationShortcut(0, 0x77));
-            behaviorChoice.SelectedItem = Element<System.Windows.Controls.ComboBoxItem>("ToggleOption");
+            Element<System.Windows.Controls.RadioButton>("ToggleOption").IsChecked = true;
             double escapeGap = -1; var loadingAfterEscape = false;
             var inToggle = await Recording(async () =>
             {
@@ -399,12 +406,13 @@ internal static partial class WorkspaceVerification
             LocalRewriter.Shutdown();
             await WaitAsync(() => LocalRewriter.Running is null && !StandInRuns(), 15);
             literal.IsChecked = stored.LiteralMode;
-            behaviorChoice.SelectedItem = Element<System.Windows.Controls.ComboBoxItem>(stored.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? "HoldToTalkOption" : "ToggleOption");
+            Element<System.Windows.Controls.RadioButton>(stored.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? "HoldToTalkOption" : "ToggleOption").IsChecked = true;
             Element<System.Windows.Controls.RadioButton>(styleBefore switch { OutputStyle.Exact => "OutputExact", OutputStyle.Concise => "OutputConcise", OutputStyle.LocalPolish => "OutputLocal", _ => "OutputClean" }).IsChecked = true;
             main.SharedSettings.SaveAs(stored); main.Workspace.RefreshSpeechEngine(); await Task.Delay(150);
         }
-        check(LocalRewriter.Running is null && !StandInRuns() && main.UnsavedPreferenceSections.Count == 0,
-            $"after the check no stand-in runs, the local models are free and the window shows the stored preferences again (unsaved: {string.Join(", ", main.UnsavedPreferenceSections)})");
+        await StoredAsync(main);
+        check(LocalRewriter.Running is null && !StandInRuns() && main.UnsavedPreferenceSections.Count == 0 && Settings.Differences(stored, Settings.Load()).Count == 0,
+            $"after the check no stand-in runs, the local models are free, the preferences stored are those from before and the window shows them (not stored: {string.Join(", ", main.UnsavedPreferenceSections)}; changed: {string.Join(", ", Settings.Differences(stored, Settings.Load()))})");
     }
 
     // Debugs every stand-in that reports its start and answers its exit report only after StandInExitSeconds: Windows ends a debugged

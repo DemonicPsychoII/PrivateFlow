@@ -80,6 +80,7 @@ static class LibraryAudioChecks
 
     public static async Task VerifyAudioWindows()
     {
+        await DictationRecordingChecks.Verify();
         // 45 s of a tone that pauses for 300 ms every 4 s, as a microphone delivers it.
         var windows = new AudioWindows();
         var samples = Enumerable.Range(0, 45 * 16000).Select(sample => sample % 64000 < 4800 ? 0f : (float)Math.Sin(sample * 0.05) * 0.3f).ToArray();

@@ -18,7 +18,7 @@ namespace PrivateFlow.Windows;
 public partial class MainWindow : Window, IDictationView
 {
     // The invariant of the window and of every part sharing this object: it holds exactly what settings.json stores, never a value only
-    // shown. Dictation, meetings, Delete expired meetings, Write notes and setup all read it, so unsaved values live only in the controls:
+    // shown. Dictation, meetings, Delete expired meetings, Write notes and setup all read it, so a value not stored yet lives only in its control:
     // ShownPreferences builds them on a copy, a dictation takes such a copy, and Settings.SaveAs takes them over only once the file
     // is written. Every change of this object goes through Settings.SaveAs, also what a setup installed (SpeechSetup.InstallAsync).
     private readonly Settings settings = LoadAsRunningInstance();
@@ -33,12 +33,18 @@ public partial class MainWindow : Window, IDictationView
     private readonly DictationController dictation;
     private readonly UpdateController updates;
     private readonly WorkspacePages pages;
-    // A page of the main window, or a section of the settings popup. ShowsPreferences places the unsaved-preferences actions in its header.
-    // Notices are the page's cards; a failed save of the preferences shows there.
+    // A page of the main window, or a section of the settings popup. ShowsPreferences places Saved and Undo in its header after a change;
+    // the chips of Dictate and Meetings apply at once without them. Notices are the page's cards; a value that could not be stored shows there.
     private sealed record NavigationItem(string Title, string Group, Geometry Icon, FrameworkElement Page, UIElement? Actions, bool ShowsPreferences, string Keywords, bool InSettings = false,
         NoticeStack? Notices = null) : INotifyPropertyChanged
     {
         // The sidebar lists settings sections only as search results, under Settings.
+        private string? recordingTime;
+        public string? RecordingTime
+        {
+            get => recordingTime;
+            set { if (value == recordingTime) return; recordingTime = value; PropertyChanged?.Invoke(this, new(nameof(RecordingTime))); PropertyChanged?.Invoke(this, new(nameof(MarkerStatus))); }
+        }
         public string SidebarGroup => InSettings ? "Settings" : "";
         public override string ToString() => Title;
         // The dot next to the entry while the page holds a warning or an error the user has not seen: red for an error, yellow for a warning.
@@ -48,7 +54,7 @@ public partial class MainWindow : Window, IDictationView
             set { if (Equals(marker, value)) return; marker = value; PropertyChanged?.Invoke(this, new(nameof(Marker))); PropertyChanged?.Invoke(this, new(nameof(MarkerStatus))); }
         }
         private Brush? marker;
-        public string MarkerStatus => marker is null ? "" : "Has a notice you have not seen";
+        public string MarkerStatus => (RecordingTime is null ? "" : "Recording " + RecordingTime) + (marker is null ? "" : " Has a notice you have not seen");
         public event PropertyChangedEventHandler? PropertyChanged;
         // An entry is itself: lists find their entries by hash, which must not change when the marker does.
         public bool Equals(NavigationItem? other) => ReferenceEquals(this, other);
@@ -78,10 +84,8 @@ public partial class MainWindow : Window, IDictationView
     private int? markShortcut;
     private ActivationShortcut? activeMemoShortcut, pendingMemoShortcut;
     private int? memoShortcut;
-    private const string MemoShortcutHelp = "Starts and ends a voice memo, which is saved on the Dictate page and never pasted. Not set: click the field and press a combination; Backspace removes it.";
-    private const string DictationShortcutHelp = "Starts and ends recording. Click the field and press a combination with Ctrl, Alt or Win, or a function key.";
-    private const string MeetingShortcutHelp = "Starts a meeting with the choices on the Meetings page and stops it as Stop and finish does. Not set: click the field and press a combination; Backspace removes it.";
-    private const string MarkShortcutHelp = "Marks the current moment of the meeting that records, from any app, with a screenshot of the window in front when that is turned on under Meeting defaults. Not set: click the field and press a combination; Backspace removes it.";
+    private ActivationShortcut? activeSwitchOutputShortcut, pendingSwitchOutputShortcut;
+    private int? switchOutputShortcut;
     private readonly List<int> profileShortcuts = [];
     // The names and terms as the Vocabulary page shows them, saved with the other preferences.
     private ObservableCollection<VocabularyRow> vocabularyRows = [];
@@ -97,18 +101,23 @@ public partial class MainWindow : Window, IDictationView
     public MainWindow()
     {
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        outcomeTimer.Tick += (_, _) => { outcomeTimer.Stop(); Outcome.Visibility = Visibility.Collapsed; };
         Settings.RemoveLeftoverWrites();
         foreach (var (stack, page) in new[] { (DictateNotices, "Dictate"), (AudioNotices, "Microphone and speakers"), (ShortcutsNotices, ShortcutsTitle), (DictationNotices, "Language and pasting"),
             (OutputNotices, "Text style"), (AboutNotices, "About and updates") }) board.Add(stack.Notices, page);
         board.Changed += ShowUnseen;
         devices = new(Dispatcher);
         devices.Changed += ShowEndpoints;
+        settings.Saved += ForgetReplacedChange;
         settings.Saved += UpdateUnsaved;
+        AddHandler(Keyboard.LostKeyboardFocusEvent, new KeyboardFocusChangedEventHandler(SettingsFieldLeft), true);
         settings.Saved += ShowActiveProfile;
         ownPreferenceControls = OwnPreferenceControls();
         foreach (var control in ownPreferenceControls) control.Show(settings);
+        activeSwitchOutputShortcut = pendingSwitchOutputShortcut;
         (activeShortcut, activeMeetingShortcut, activeMarkShortcut, activeMemoShortcut) = (pendingShortcut, pendingMeetingShortcut, pendingMarkShortcut, pendingMemoShortcut);
-        ShortcutFeedback.Text = DictationShortcutHelp; MeetingShortcutFeedback.Text = MeetingShortcutHelp; MarkShortcutFeedback.Text = MarkShortcutHelp; MemoShortcutFeedback.Text = MemoShortcutHelp;
         ShowAltGrWarnings();
         tray = new TrayIcon(OpenWindow, OpenUpdate, Quit);
         tray.AddMenuItem("Recover the last result", RecoverLast);
@@ -121,7 +130,7 @@ public partial class MainWindow : Window, IDictationView
         {
             UpdateButton.Content = "Update available";
             UpdateButton.ToolTip = $"Update {UpdateController.Describe(offer)}. Download it from {(offer.FromRelease ? "GitHub releases" : "your update server")} and restart.";
-        }, message => Status.Text = message, notice => AboutNotices.Report(notice));
+        }, ShowOutcome, notice => AboutNotices.Report(notice));
         RefreshDevices();
         WhisperEngine.ClearStaleTemporaryFiles();
         VersionText.Text = $"Version {typeof(App).Assembly.GetName().Version?.ToString(3)} (beta). Update uses your configured update server or the latest public release and restarts.";
@@ -129,24 +138,32 @@ public partial class MainWindow : Window, IDictationView
         BuildText.Text = "Build " + (SpeechSetup.BuildIdentity.Split('+') is [var buildVersion, var commit] ? $"{buildVersion}+{commit[..Math.Min(7, commit.Length)]}" : SpeechSetup.BuildIdentity);
         BuildText.ToolTip = SpeechSetup.BuildIdentity; AutomationProperties.SetName(BuildText, "Build " + SpeechSetup.BuildIdentity);
         tray.OpenMeetings = () => OpenPage("Meetings");
-        pages = new WorkspacePages(this, settings, devices, Microphones, PlaybackDevices, UpdateUnsaved, () => new(Original.Text, Transcript.Text, null), message => Status.Text = message, board,
+        pages = new WorkspacePages(this, settings, devices, Microphones, PlaybackDevices, UpdateUnsaved, () => new(Original.Text, Transcript.Text, null), ShowOutcome, board,
             (text, problem) => tray.ShowBalloon(6000, TrayIcon.MeetingsTitle, text, problem ? Forms.ToolTipIcon.Warning : Forms.ToolTipIcon.Info), () => OpenPage("Meetings"),
-            () => ShowSettings(ShortcutsTitle), title => ShowSettings(title));
+            () => ShowSettings(ShortcutsTitle), title => ShowSettings(title), () => ShowPage(MeetingsPanel.HistoryPage));
         pages.CorrectionLanguage = () => lastDictationLanguage ?? settings.Language;
         pages.AddToVocabulary = AddOfferedTerms;
         pages.NextDictation = DictationPreferences;
         UpdateShortcutHint();
         SystemAudioColorHost.Content = pages.SystemAudioColorChoice;
+        SystemParameters.StaticPropertyChanged += SystemPreferenceChanged;
+        Closed += (_, _) => SystemParameters.StaticPropertyChanged -= SystemPreferenceChanged;
         // A refused dictation or file transcription goes when the meeting, setup or check it waited for ends.
         pages.OperationEnded += () => { if (!pages.OperationActive) DictateNotices.Clear(DictationController.RefusedKey); };
         pages.Updating = () => updating;
         pages.DictationActive = () => dictation.IsRecording || dictation.IsBusy;
         pages.SpeechSetUp += () => DictateNotices.Clear(RecommendationFailedKey);
         VocabularyColumn.Children.Add(pages.Libraries.Content);
-        pages.PreferenceChanged += UpdateUnsaved;
+        pages.PreferenceChanged += PreferenceEdited;
+        pages.BeforeMeetingStart = () => { if (storeQueued) StoreChanges(); };
         pages.ModelsChanged += UpdateUnsaved;
-        pages.MeetingCaptureChanged += capturing => SetState(capturing ? BrandState.Recording : BrandState.Idle, capturing ? "Private Flow — recording a meeting" : "Private Flow — ready");
+        pages.WriterChanged += UpdateUnsaved;
+        pages.MeetingCaptureChanged += capturing => SetState(capturing ? BrandState.Meeting : BrandState.Idle, capturing ? "Private Flow — recording a meeting" : "Private Flow — ready");
         BuildNavigation();
+        pages.RecordingClock += time => navigationItems.First(item => item.Title == MeetingsPanel.MeetingsPage).RecordingTime = time;
+        settings.Saved += ShowEngineState;
+        pages.SpeechSetUp += ShowEngineState;
+        ShowEngineState();
         ShowUnseen();
         contextReady = true;
         UpdateContext(); UpdateUnsaved();
@@ -154,7 +171,7 @@ public partial class MainWindow : Window, IDictationView
         if (settings.Unread is { } unread) ReportUnreadableSettings(unread);
         if (settings.MissingRewriteEndpoint)
             DictateNotices.Raise(new(MissingEndpointKey, NoticeKind.Warning, "Configure your API endpoint",
-                "This settings file has no API base URL. The built-in endpoint was removed. Set your endpoint under Settings > Text style and save preferences to use Concise or API meeting notes; until then they use their local fallback."));
+                "This settings file has no API base URL. The built-in endpoint was removed. Set your endpoint under Settings > Text style to use Concise or API meeting notes; until then they use their local fallback."));
         if (UpdateCheck.LegacyTokenWithoutServer)
             AboutNotices.Report(new(UpdateSourceChangedKey, NoticeKind.Warning, "Updates now come from public releases", UpdateServer.LegacyNotice));
         SourceInitialized += (_, _) =>
@@ -184,6 +201,12 @@ public partial class MainWindow : Window, IDictationView
                 pages.MeetingNotices.Report(new(MarkShortcutTakenKey, NoticeKind.Warning, $"{ShortcutName(mark)} is used by another app",
                     "The mark shortcut does not work until you choose another one; Mark moment here still does.", Action: new("Choose another shortcut", () => ShowSettings(ShortcutsTitle))));
                 tray.ShowBalloon(5000, "Private Flow", $"The mark shortcut {ShortcutName(mark)} is used by another app. Open Private Flow to choose another one.", Forms.ToolTipIcon.Warning);
+            }
+            if (activeSwitchOutputShortcut is { } change && (switchOutputShortcut = shortcuts.Register(change, SwitchOutputPressed)) is null)
+            {
+                DictateNotices.Report(new(SwitchOutputTakenKey, NoticeKind.Warning, $"{ShortcutName(change)} is used by another app",
+                    "Choose another output switch shortcut. You can still change output on Dictate.", Action: new("Choose another shortcut", () => ShowSettings(ShortcutsTitle))));
+                tray.ShowBalloon(5000, "Private Flow", "The output switch shortcut is unavailable. Open Shortcuts to change it.", Forms.ToolTipIcon.Warning);
             }
             if (activeMemoShortcut is { } memo && (memoShortcut = shortcuts.Register(memo, MemoShortcutPressed)) is null)
             {
@@ -240,60 +263,60 @@ public partial class MainWindow : Window, IDictationView
     }
     private int SelectedPolishWait() => (PolishWait.SelectedItem as ComboBoxItem)?.Tag as int? ?? settings.PolishWaitSeconds;
     private OutputStyle SelectedOutput() => OutputExact.IsChecked == true ? OutputStyle.Exact : OutputConcise.IsChecked == true ? OutputStyle.Concise : OutputLocal.IsChecked == true ? OutputStyle.LocalPolish : OutputStyle.Clean;
-    private ShortcutBehavior SelectedShortcutBehavior() => HoldToTalkOption.IsSelected ? ShortcutBehavior.HoldToTalk : ShortcutBehavior.Toggle;
+    private ShortcutBehavior SelectedShortcutBehavior() => HoldToTalkOption.IsChecked == true ? ShortcutBehavior.HoldToTalk : ShortcutBehavior.Toggle;
     // The controls of the window's own preferences, in the order they are shown. Language and the devices are locked only while a
     // dictation records (ShowRecording).
     private readonly PreferenceControl[] ownPreferenceControls;
     private PreferenceControl[] OwnPreferenceControls() =>
     [
-        new([nameof(Settings.AutoInsert)], source => AutoInsert.IsChecked = source.AutoInsert, target => target.AutoInsert = AutoInsert.IsChecked == true, true, AutoInsert),
-        new([nameof(Settings.ShortcutBehavior)], source => ShortcutBehaviorChoice.SelectedItem = source.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? HoldToTalkOption : ToggleOption,
-            target => target.ShortcutBehavior = SelectedShortcutBehavior(), true, ShortcutBehaviorChoice),
-        new([nameof(Settings.Vocabulary)], source => ShowVocabulary(source.Vocabulary), target => target.Vocabulary = CurrentVocabulary(), true, VocabularyEditor),
+        new([nameof(Settings.AutoInsert)], source => AutoInsert.IsChecked = source.AutoInsert, target => target.AutoInsert = AutoInsert.IsChecked == true, AutoInsert),
+        new([nameof(Settings.ShortcutBehavior)], source => (source.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? HoldToTalkOption : ToggleOption).IsChecked = true,
+            target => target.ShortcutBehavior = SelectedShortcutBehavior(), ShortcutBehaviorChoice),
+        new([nameof(Settings.Vocabulary)], source => ShowVocabulary(source.Vocabulary), target => target.Vocabulary = CurrentVocabulary(), VocabularyEditor),
         new([nameof(Settings.OutputStyle)], source => (source.OutputStyle switch { OutputStyle.Exact => OutputExact, OutputStyle.Concise => OutputConcise, OutputStyle.LocalPolish => OutputLocal, _ => OutputClean }).IsChecked = true,
-            target => target.OutputStyle = SelectedOutput(), true, OutputExact, OutputClean, OutputConcise, OutputLocal),
-        new([nameof(Settings.SpokenFormatting)], source => Formatting.IsChecked = source.SpokenFormatting, target => target.SpokenFormatting = Formatting.IsChecked == true, true, Formatting),
-        new([nameof(Settings.TechnicalMode)], source => Technical.IsChecked = source.TechnicalMode, target => target.TechnicalMode = Technical.IsChecked == true, true, Technical),
-        new([nameof(Settings.LiteralMode)], source => Literal.IsChecked = source.LiteralMode, target => target.LiteralMode = Literal.IsChecked == true, true, Literal),
-        new([nameof(Settings.RewriteEndpoint)], source => RewriteEndpoint.Text = source.RewriteEndpoint, target => target.RewriteEndpoint = RewriteEndpoint.Text.Trim(), true, RewriteEndpoint),
-        new([nameof(Settings.RewriteModel)], source => RewriteModel.Text = source.RewriteModel, target => target.RewriteModel = RewriteModel.Text.Trim(), true, RewriteModel),
-        new([nameof(Settings.RewriteKeyVariable)], source => RewriteKeyVariable.Text = source.RewriteKeyVariable, target => target.RewriteKeyVariable = RewriteKeyVariable.Text.Trim(), true, RewriteKeyVariable),
-        new([nameof(Settings.PolishWaitSeconds)], source => LoadPolishWait(source.PolishWaitSeconds), target => target.PolishWaitSeconds = SelectedPolishWait(), true, PolishWait),
+            target => target.OutputStyle = SelectedOutput(), OutputExact, OutputClean, OutputConcise, OutputLocal),
+        new([nameof(Settings.SpokenFormatting)], source => Formatting.IsChecked = source.SpokenFormatting, target => target.SpokenFormatting = Formatting.IsChecked == true, Formatting),
+        new([nameof(Settings.TechnicalMode)], source => Technical.IsChecked = source.TechnicalMode, target => target.TechnicalMode = Technical.IsChecked == true, Technical),
+        new([nameof(Settings.LiteralMode)], source => Literal.IsChecked = source.LiteralMode, target => target.LiteralMode = Literal.IsChecked == true, Literal),
+        new([nameof(Settings.RewriteEndpoint)], source => RewriteEndpoint.Text = source.RewriteEndpoint, target => target.RewriteEndpoint = RewriteEndpoint.Text.Trim(), RewriteEndpoint),
+        new([nameof(Settings.RewriteModel)], source => RewriteModel.Text = source.RewriteModel, target => target.RewriteModel = RewriteModel.Text.Trim(), RewriteModel),
+        new([nameof(Settings.RewriteKeyVariable)], source => RewriteKeyVariable.Text = source.RewriteKeyVariable, target => target.RewriteKeyVariable = RewriteKeyVariable.Text.Trim(), RewriteKeyVariable),
+        new([nameof(Settings.PolishWaitSeconds)], source => LoadPolishWait(source.PolishWaitSeconds), target => target.PolishWaitSeconds = SelectedPolishWait(), PolishWait),
         new([nameof(Settings.Language)], source => { foreach (ComboBoxItem item in Languages.Items) if ((string)item.Tag == source.Language) Languages.SelectedItem = item; },
-            target => target.Language = (string)((ComboBoxItem)Languages.SelectedItem).Tag, true),
+            target => target.Language = (string)((ComboBoxItem)Languages.SelectedItem).Tag),
         new([nameof(Settings.MicrophoneId)], source => { if (Microphones.Items.OfType<MicrophoneDevice>().FirstOrDefault(device => device.Id == source.MicrophoneId) is { } microphone) Microphones.SelectedItem = microphone; },
-            target => target.MicrophoneId = (Microphones.SelectedItem as MicrophoneDevice)?.Id ?? target.MicrophoneId, true),
+            target => target.MicrophoneId = (Microphones.SelectedItem as MicrophoneDevice)?.Id ?? target.MicrophoneId),
         new([nameof(Settings.PlaybackDeviceId)], source => { if (PlaybackDevices.Items.OfType<MicrophoneDevice>().FirstOrDefault(device => device.Id == source.PlaybackDeviceId) is { } output) PlaybackDevices.SelectedItem = output; },
-            target => target.PlaybackDeviceId = (PlaybackDevices.SelectedItem as MicrophoneDevice)?.Id ?? target.PlaybackDeviceId, true),
-        // The combinations the shortcut fields show; Save preferences registers them before storing them.
+            target => target.PlaybackDeviceId = (PlaybackDevices.SelectedItem as MicrophoneDevice)?.Id ?? target.PlaybackDeviceId),
+        // The combinations the shortcut fields show; a captured one is registered before it is stored.
         new([nameof(Settings.ShortcutModifiers), nameof(Settings.ShortcutKey)],
-            source => { pendingShortcut = new(source.ShortcutModifiers, source.ShortcutKey); ShortcutBox.Text = ShortcutName(pendingShortcut); ShowShortcutHint(DictationHintKey, null); ShortcutsNotices.Clear(DictationRejectedKey); },
-            target => { target.ShortcutModifiers = pendingShortcut.Modifiers; target.ShortcutKey = pendingShortcut.Key; }, false, ShortcutBox),
+            source => { pendingShortcut = new(source.ShortcutModifiers, source.ShortcutKey); ShortcutBox.Text = ShortcutName(pendingShortcut); ShowShortcutHint(DictationHintKey, null); },
+            target => { target.ShortcutModifiers = pendingShortcut.Modifiers; target.ShortcutKey = pendingShortcut.Key; }, ShortcutBox),
         new([nameof(Settings.MeetingShortcutModifiers), nameof(Settings.MeetingShortcutKey)],
-            source => { pendingMeetingShortcut = SavedMeetingShortcut(source); MeetingShortcutBox.Text = MeetingShortcutName(pendingMeetingShortcut); ShowShortcutHint(MeetingHintKey, null); ShortcutsNotices.Clear(MeetingRejectedKey); },
-            target => { target.MeetingShortcutModifiers = pendingMeetingShortcut?.Modifiers ?? 0; target.MeetingShortcutKey = pendingMeetingShortcut?.Key ?? 0; }, false, MeetingShortcutBox),
+            source => { pendingMeetingShortcut = SavedMeetingShortcut(source); MeetingShortcutBox.Text = MeetingShortcutName(pendingMeetingShortcut); ShowShortcutHint(MeetingHintKey, null); },
+            target => { target.MeetingShortcutModifiers = pendingMeetingShortcut?.Modifiers ?? 0; target.MeetingShortcutKey = pendingMeetingShortcut?.Key ?? 0; }, MeetingShortcutBox),
         new([nameof(Settings.MarkShortcutModifiers), nameof(Settings.MarkShortcutKey)],
-            source => { pendingMarkShortcut = SavedOptionalShortcut(source.MarkShortcutModifiers, source.MarkShortcutKey); MarkShortcutBox.Text = MeetingShortcutName(pendingMarkShortcut); ShowShortcutHint(MarkHintKey, null); ShortcutsNotices.Clear(MarkRejectedKey); },
-            target => { target.MarkShortcutModifiers = pendingMarkShortcut?.Modifiers ?? 0; target.MarkShortcutKey = pendingMarkShortcut?.Key ?? 0; }, false, MarkShortcutBox),
+            source => { pendingMarkShortcut = SavedOptionalShortcut(source.MarkShortcutModifiers, source.MarkShortcutKey); MarkShortcutBox.Text = MeetingShortcutName(pendingMarkShortcut); ShowShortcutHint(MarkHintKey, null); },
+            target => { target.MarkShortcutModifiers = pendingMarkShortcut?.Modifiers ?? 0; target.MarkShortcutKey = pendingMarkShortcut?.Key ?? 0; }, MarkShortcutBox),
+        new([nameof(Settings.SaveDictationAudio)], source => SaveDictationAudio.IsChecked = source.SaveDictationAudio,
+            target => target.SaveDictationAudio = SaveDictationAudio.IsChecked == true, SaveDictationAudio),
+        new([nameof(Settings.SwitchOutputShortcutModifiers), nameof(Settings.SwitchOutputShortcutKey)],
+            source => { pendingSwitchOutputShortcut = SavedOptionalShortcut(source.SwitchOutputShortcutModifiers, source.SwitchOutputShortcutKey); SwitchOutputShortcutBox.Text = MeetingShortcutName(pendingSwitchOutputShortcut); ShowShortcutHint(SwitchOutputHintKey, null); },
+            target => { target.SwitchOutputShortcutModifiers = pendingSwitchOutputShortcut?.Modifiers ?? 0; target.SwitchOutputShortcutKey = pendingSwitchOutputShortcut?.Key ?? 0; }, SwitchOutputShortcutBox),
         new([nameof(Settings.MemoShortcutModifiers), nameof(Settings.MemoShortcutKey)],
-            source => { pendingMemoShortcut = SavedOptionalShortcut(source.MemoShortcutModifiers, source.MemoShortcutKey); MemoShortcutBox.Text = MeetingShortcutName(pendingMemoShortcut); ShowShortcutHint(MemoHintKey, null); ShortcutsNotices.Clear(MemoRejectedKey); },
-            target => { target.MemoShortcutModifiers = pendingMemoShortcut?.Modifiers ?? 0; target.MemoShortcutKey = pendingMemoShortcut?.Key ?? 0; }, false, MemoShortcutBox),
+            source => { pendingMemoShortcut = SavedOptionalShortcut(source.MemoShortcutModifiers, source.MemoShortcutKey); MemoShortcutBox.Text = MeetingShortcutName(pendingMemoShortcut); ShowShortcutHint(MemoHintKey, null); },
+            target => { target.MemoShortcutModifiers = pendingMemoShortcut?.Modifiers ?? 0; target.MemoShortcutKey = pendingMemoShortcut?.Key ?? 0; }, MemoShortcutBox),
     ];
     private IEnumerable<PreferenceControl> PreferenceControls => ownPreferenceControls.Concat(pages.PreferenceControls);
     // Why the preference controls do not cover the settings of PreferenceSections.Table; null when they do. For the verification.
     internal string? PreferenceControlProblem => PreferenceSections.ControlProblem(PreferenceControls.SelectMany(control => control.Names));
-    // The stored preferences with the window's shown dictation choices and the active profile on a copy: what a dictation starting now uses.
+    // The stored preferences with the active profile on a copy: what a dictation starting now uses. A value shown and not stored, as
+    // one that was refused or whose write failed, is not among them.
     private Settings DictationPreferences()
     {
-        var next = ShownDictationChoices();
+        var next = settings.Snapshot();
         if (ActiveProfile() is { } profile) next.ApplyProfile(profile, true);
         return next;
-    }
-    private Settings ShownDictationChoices()
-    {
-        var shown = settings.Snapshot();
-        foreach (var control in PreferenceControls.Where(control => control.ForDictation)) control.Read(shown);
-        return shown;
     }
     private DictationProfile? ActiveProfile() => activeProfileId.Length == 0 ? null : settings.Profiles.FirstOrDefault(profile => profile.Id == activeProfileId);
     // Every preference as the window and the settings popup show it, saved or not; an active profile is not one of them.
@@ -303,23 +326,61 @@ public partial class MainWindow : Window, IDictationView
         foreach (var control in PreferenceControls) control.Read(shown);
         return shown;
     }
-    private List<string> UnsavedSections()
-    {
-        var sections = PreferenceSections.Changed(ShownPreferences(), settings);
-        // Text typed into the vocabulary entry and not added yet counts too, also when it only repeats listed terms.
-        if (VocabularyTerms.Split(VocabularyEntry.Text).Count > 0 && !sections.Contains(PreferenceSections.Vocabulary)) sections.Add(PreferenceSections.Vocabulary);
-        return sections;
-    }
-    internal IReadOnlyList<string> UnsavedPreferenceSections => UnsavedSections();
-    private bool HasUnsavedPreferences() => UnsavedSections().Count > 0;
+    // The sections that show a value not stored yet: one still being typed, one refused, or one waiting for a dictation to end.
+    internal IReadOnlyList<string> UnsavedPreferenceSections => PreferenceSections.Changed(ShownPreferences(), settings);
     private void UpdateUnsaved()
     {
         if (!contextReady) return;
         ShowLocalPolishSetup();
-        var unsaved = HasUnsavedPreferences();
-        PreferenceActions.Visibility = SettingsUnsavedDot.Visibility = unsaved ? Visibility.Visible : Visibility.Collapsed;
+        var shown = ShownPreferences();
+        var pending = PreferenceSections.Changed(shown, settings).Count > 0;
+        SettingsUnsavedDot.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+        // Saved does not stand beside a value that is not stored.
+        PreferenceActions.Visibility = changeShown && !pending ? Visibility.Visible : Visibility.Collapsed;
+        ShowPrivacy(shown);
     }
-    private void PreferenceChanged(object sender, RoutedEventArgs e) => UpdateUnsaved();
+    // A preference changed in a control. It is stored once the change is complete: a choice that sets several controls has set them all by then.
+    private void PreferenceEdited()
+    {
+        UpdateUnsaved();
+        if (storeQueued || !contextReady) return;
+        storeQueued = true;
+        Dispatcher.BeginInvoke(() => { storeQueued = false; StoreChanges(); }, System.Windows.Threading.DispatcherPriority.Background);
+    }
+    private bool storeQueued, storing;
+    // Whether the stored preferences or the shown ones, a profile among them, send text to the API: a choice not saved yet already counts,
+    // and so does a stored one that is being changed, so the top of the window never says "On this PC" while one of them can send.
+    private ContentPrivacy ShownPrivacy(Settings shown)
+    {
+        static ContentPrivacy Of(Settings source) => ContentPrivacy.Of(source.OutputStyle, source.LiteralMode, source.Profiles, source.MeetingNotesStyle).WithFolder(source.WriteNotesToFolder, source.NotesFolder);
+        var privacy = Of(settings).Or(Of(shown));
+        return pages.WritingThroughApi ? privacy with { ApiMeetingNotes = true } : privacy;
+    }
+    // The settings section that holds what the badge names first: Text style, else Profiles per app for a profile, else Models for the meeting notes.
+    private string privacySection = PreferenceSections.TextStyle;
+    private void ShowPrivacy(Settings shown)
+    {
+        var privacy = ShownPrivacy(shown);
+        var explanation = privacy.Explanation(settings.RewriteEndpoint);
+        if (privacy.UsesApi && shown.RewriteEndpoint != settings.RewriteEndpoint && Uri.TryCreate(shown.RewriteEndpoint, UriKind.Absolute, out var proposed)
+            && proposed.Scheme is "https" or "http")
+            explanation += $" Pending destination: {proposed.Authority}.";
+        if (pages.ActiveNotesHost is { } host) explanation += $" A notes request is in progress at {host}.";
+        foreach (var (badge, icon, text) in new[] { (PrivacyBadge, PrivacyBadgeIcon, PrivacyBadgeText), (SettingsPrivacyBadge, SettingsPrivacyBadgeIcon, SettingsPrivacyBadgeText) })
+        {
+            badge.Tag = privacy.StaysOnThisPc ? null : "Api";
+            icon.Data = (Geometry)FindResource(privacy.StaysOnThisPc ? "IconShield" : "IconApi");
+            text.Text = privacy.Label; badge.ToolTip = explanation;
+            AutomationProperties.SetName(badge, privacy.Label); AutomationProperties.SetHelpText(badge, explanation);
+        }
+        privacySection = !privacy.UsesApi && privacy.WritesNotes ? MeetingDefaultsTitle : privacy.ConciseTextStyle || privacy.StaysOnThisPc ? PreferenceSections.TextStyle : privacy.ConciseProfiles.Count > 0 ? ProfilesTitle : ModelsTitle;
+    }
+    private void PrivacyBadgeClick(object sender, RoutedEventArgs e) => ShowSettings(privacySection);
+    private void PreferenceChanged(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.TextBox field && rejectedShortcuts.Contains(field)) RenderShortcut(field, false);
+        PreferenceEdited();
+    }
     private const string LocalPolishNotSetUpKey = "local-polish-not-set-up";
     // Local polish chosen, shown or saved, without its model: every such dictation pastes Clean. Said where it is chosen, with the setup
     // one click away; nothing downloads before that click. The Dictate card is the one pointed to; the cards in Settings stand quietly.
@@ -330,7 +391,7 @@ public partial class MainWindow : Window, IDictationView
         var next = DictationPreferences();
         var model = ModelList.PolishModel(next);
         var installed = ModelList.IsInstalled(next, model);
-        var chosen = next.OutputStyle == OutputStyle.LocalPolish;
+        var chosen = !next.SaveDictationAudio && next.OutputStyle == OutputStyle.LocalPolish;
         var card = new Notice(LocalPolishNotSetUpKey, NoticeKind.Warning, "Local polish is not set up",
             "Dictations in Local polish use Clean until its model is on this PC. It downloads only when you press the button.", Action: new(LocalRewriter.SetupLabel(model.Pinned.Bytes), SetUpLocalPolish));
         foreach (var (stack, chosenThere, standing) in new[] { (DictateNotices, chosen, false), (OutputNotices, chosen, true), (pages.ProfilesNotices, pages.ProfilesChooseLocalPolish, true) })
@@ -350,9 +411,9 @@ public partial class MainWindow : Window, IDictationView
     }
     private void VocabularyChanged()
     {
-        VocabularyCount.Text = vocabularyRows.Count switch { 0 => "No names or terms yet", 1 => "1 term", var count => $"{count:N0} terms" };
+        VocabularyCount.Text = vocabularyRows.Count switch { 0 => "No names or terms yet", 1 => "1 term", > VocabularyTerms.EstimatedPromptTerms => $"{vocabularyRows.Count:N0} terms · approximately the last {VocabularyTerms.EstimatedPromptTerms} fit, from {vocabularyRows[^VocabularyTerms.EstimatedPromptTerms].Text}", var count => $"{count:N0} terms" };
         VocabularyList.Visibility = vocabularyRows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        UpdateUnsaved();
+        PreferenceEdited();
     }
     private void AddTermsClick(object sender, RoutedEventArgs e) => AddTerms();
     // The field accepts line breaks so that a pasted list keeps them as separators; Enter adds instead.
@@ -362,13 +423,13 @@ public partial class MainWindow : Window, IDictationView
         e.Handled = true;
         AddTerms();
     }
-    private void VocabularyEntryChanged(object sender, TextChangedEventArgs e) { VocabularyHint.Visibility = Visibility.Collapsed; UpdateUnsaved(); }
+    private void VocabularyEntryChanged(object sender, TextChangedEventArgs e) => VocabularyHint.Visibility = Visibility.Collapsed;
     private IEnumerable<string> ListedTerms() => vocabularyRows.Select(row => row.Text);
-    // What the page stands for: the loaded text while the terms are those it was loaded from, otherwise the terms joined. Terms
-    // still typed in the entry field count, as the single field counted while it was being typed in.
+    // What the page stands for: the loaded text while the terms are those it was loaded from, otherwise the terms joined. Text in
+    // the entry field is a term only once it is added.
     private string CurrentVocabulary()
     {
-        var terms = ListedTerms().Concat(VocabularyTerms.Additions(ListedTerms(), VocabularyEntry.Text).Added).ToList();
+        var terms = ListedTerms().ToList();
         return terms.SequenceEqual(VocabularyTerms.Split(loadedVocabulary)) ? loadedVocabulary.Trim() : VocabularyTerms.Join(terms);
     }
     private void AddTerms()
@@ -415,7 +476,7 @@ public partial class MainWindow : Window, IDictationView
         if (terms > 0) VocabularyList.ScrollIntoView(vocabularyRows[0]);
         VocabularyChanged();
         if (terms + corrections > 0)
-            Status.Text = "Term pack added for review." + (terms > 0 ? " Save preferences keeps its terms." : "") + (corrections > 0 ? " Save corrections and snippets keeps its corrections." : "");
+            ShowOutcome("Term pack added." + (terms > 0 ? " Its terms are stored; Undo takes them out again." : "") + (corrections > 0 ? " Save corrections and snippets keeps its corrections." : ""));
     }
     // Names and terms offered after transcript edits on the History page, stored at once as Learn correction stores its correction. Only
     // they are stored: the Vocabulary page shows them beside its unsaved changes, which stay unsaved.
@@ -433,7 +494,7 @@ public partial class MainWindow : Window, IDictationView
     private void VocabularySelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         var selected = VocabularyList.SelectedItems.Count;
-        DeleteTermsButton.IsEnabled = selected > 0;
+        PrioritizeTermsButton.IsEnabled = DeleteTermsButton.IsEnabled = selected > 0;
         var label = selected > 0 ? $"Delete selected ({selected:N0})" : "Delete selected";
         DeleteTermsButton.Content = label; AutomationProperties.SetName(DeleteTermsButton, label);
     }
@@ -449,6 +510,14 @@ public partial class MainWindow : Window, IDictationView
     {
         if (e.OriginalSource is DependencyObject box && ItemsControl.ContainerFromElement(VocabularyList, box) is ListBoxItem row) row.Focus();
     }
+    private void PrioritizeTermsClick(object sender, RoutedEventArgs e)
+    {
+        var selected = VocabularyList.SelectedItems.Cast<VocabularyRow>().ToHashSet();
+        foreach (var row in vocabularyRows.Where(selected.Contains).ToArray())
+            vocabularyRows.Move(vocabularyRows.IndexOf(row), vocabularyRows.Count - 1);
+        VocabularyChanged();
+        if (vocabularyRows.Count > 0) VocabularyList.ScrollIntoView(vocabularyRows[^1]);
+    }
     private void DeleteTermsClick(object sender, RoutedEventArgs e) => DeleteSelectedTerms();
     // Discard of the unsaved preferences brings deleted terms back, so deleting asks nothing.
     private void DeleteSelectedTerms()
@@ -462,51 +531,56 @@ public partial class MainWindow : Window, IDictationView
     {
         // A dictation refused for want of a microphone no longer is once one is selected.
         if (Microphones.SelectedIndex >= 0) DictateNotices.Clear(DictationController.NoMicrophoneSelectedKey);
-        UpdateContext(); UpdateUnsaved();
+        UpdateContext(); PreferenceEdited();
     }
-    private void DiscardClick(object sender, RoutedEventArgs e) => DiscardPreferences();
-    private void DiscardPreferences()
+    // The stored values again in the controls that hold these settings: what the card of a refused value offers.
+    private void ShowStored(IReadOnlyCollection<string> names)
     {
-        // The shared settings hold only stored values, so showing them again leaves nothing of the discarded ones behind.
-        VocabularyEntry.Clear();
-        foreach (var control in PreferenceControls) control.Show(settings);
+        undoing = null;
+        foreach (var control in PreferenceControls.Where(control => control.Names.Any(names.Contains))) control.Show(settings);
         ShowAltGrWarnings();
-        // A failed save was about the values just discarded.
-        foreach (var item in navigationItems) item.Notices?.Clear(PreferencesNotSavedKey);
-        UpdateUnsaved(); Status.Text = "Unsaved changes discarded.";
+        ShowRefusals(PreferenceSections.Storable(ShownPreferences(), settings, StoredTogether()).Refused, false);
+        UpdateUnsaved();
     }
-    // Asks whether to save unsaved preferences before they would be lost. False keeps them and stops what was about to happen.
-    private async Task<bool> SettleUnsavedAsync()
+    // Leaving stores what is still shown and not stored, a field being typed in included. False while a value cannot be stored: its
+    // card says why in its section, and what was about to happen waits until the value is corrected or the stored one is taken back.
+    private bool SettlePreferences(bool exiting = false)
     {
         pages.CommitEdits();
-        var sections = UnsavedSections();
-        if (sections.Count == 0) return true;
-        switch (await ConfirmationDialog.AskToSaveAsync(this, PreferenceSections.Describe(sections)))
-        {
-            case UnsavedChoice.Save: return SavePreferences();
-            case UnsavedChoice.DontSave: DiscardPreferences(); return true;
-            default: return false;
-        }
+        return StoreChanges(true, exiting: exiting);
     }
-    // Quit and the restart of an update would drop unsaved preferences and unsaved transcript edits on History: the window asks about
-    // each first. False when one is kept, so Private Flow keeps running. When the edits could not be saved, History comes into view with
-    // the card that says why, even from Settings or another page.
+    // Quit and the restart of an update would drop a preference that could not be stored and unsaved transcript edits on History: the
+    // window shows the first and asks about the second. False when one is kept, so Private Flow keeps running. When the edits could
+    // not be saved, History comes into view with the card that says why, even from Settings or another page.
     internal async Task<bool> SettleBeforeExitAsync()
     {
-        pages.CommitEdits();
-        if (!HasUnsavedPreferences() && !pages.HasUnsavedTranscriptEdits) return true;
+        if (!SettlePreferences(exiting: true)) { OpenWindow(); return false; }
+        if (!pages.HasUnsavedTranscriptEdits) return true;
         OpenWindow();
-        return await SettleUnsavedAsync() && await pages.SettleUnsavedTranscriptEditsAsync(() => ShowPage(MeetingsPanel.HistoryPage));
+        return await pages.SettleUnsavedTranscriptEditsAsync(() => ShowPage(MeetingsPanel.HistoryPage));
     }
     // Pickers under the composer change the same, still unsaved, preferences as the settings pages.
     private void ChipClick(object sender, RoutedEventArgs e)
     {
         var chip = (System.Windows.Controls.Button)sender;
+        if (chip == OutputChip)
+        {
+            var menu = new System.Windows.Controls.ContextMenu { PlacementTarget = chip, Placement = System.Windows.Controls.Primitives.PlacementMode.Top, VerticalOffset = -4 };
+            foreach (var (option, title, description) in new[]
+            {
+                (OutputExact, "Exact", "Word for word, as transcribed"),
+                (OutputClean, "Clean", "Removes filler words and stutters, keeps your wording"),
+                (OutputConcise, "Concise", ConciseDescription.Text),
+                (OutputLocal, "Local polish", "Polished by the optional model on this PC")
+            })
+                menu.Items.Add(WorkspacePages.PrivacyChoice(title, description, option == OutputConcise, option.IsChecked == true, () => option.IsChecked = true));
+            menu.IsOpen = true;
+            return;
+        }
         IEnumerable<(string, bool, Action)> choices =
             chip == MicrophoneChip ? Microphones.Items.OfType<MicrophoneDevice>().Select(device => (device.Name, ReferenceEquals(Microphones.SelectedItem, device), (Action)(() => Microphones.SelectedItem = device)))
             : chip == LanguageChip ? Languages.Items.OfType<ComboBoxItem>().Select(language => ((string)language.Content, ReferenceEquals(Languages.SelectedItem, language), (Action)(() => Languages.SelectedItem = language)))
-            : chip == OutputChip ? new[] { (OutputExact, "Exact"), (OutputClean, "Clean"), (OutputConcise, "Concise (API)"), (OutputLocal, "Local polish") }.Select(choice => (choice.Item2, choice.Item1.IsChecked == true, (Action)(() => choice.Item1.IsChecked = true)))
-            : [("Paste into the selected field", AutoInsert.IsChecked == true, () => AutoInsert.IsChecked = true), ("Review first", AutoInsert.IsChecked != true, () => AutoInsert.IsChecked = false)];
+            : [("Paste into the selected field", AutoInsert.IsChecked == true, () => AutoInsert.IsChecked = true), (settings.SaveDictationAudio ? "Copy WAV path" : "Review first", AutoInsert.IsChecked != true, () => AutoInsert.IsChecked = false)];
         WorkspacePages.Choices(chip, choices);
     }
     // The chips under the composer show what the next dictation uses: the current, possibly unsaved, choices, or while a profile is active
@@ -515,26 +589,36 @@ public partial class MainWindow : Window, IDictationView
     {
         if (!contextReady) return;
         var next = DictationPreferences(); var profile = ActiveProfile();
-        MicrophoneChipText.Text = Microphones.SelectedItem is MicrophoneDevice device ? (device.Id.Length == 0 ? "Default microphone" : device.Name) : "No microphone";
+        MicrophoneChipText.Text = Microphones.SelectedItem is MicrophoneDevice device ? (device.Id.Length == 0 ? "Default" : device.Name) : "No microphone";
         LanguageChipText.Text = Languages.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (string)item.Tag == next.Language)?.Content as string ?? "Automatic";
-        OutputChipText.Text = next.OutputStyle switch { OutputStyle.Exact => "Exact", OutputStyle.Concise => "Concise (API)", OutputStyle.LocalPolish => "Local polish", _ => "Clean" };
-        PasteChipText.Text = next.AutoInsert ? "Auto-paste" : "Review first";
+        OutputChipText.Text = next.OutputStyle switch { OutputStyle.Exact => "Exact", OutputStyle.Concise => "Concise", OutputStyle.LocalPolish => "Local polish", _ => "Clean" };
+        if (dictation?.IsRecording != true) ShowRecordingOutput(next.SaveDictationAudio, !preferencesLocked);
+        PasteChipText.Text = next.SaveDictationAudio ? next.AutoInsert ? "Paste path" : "Copy path" : next.AutoInsert ? "Paste into the field" : "Review first";
+        var sendsText = !next.SaveDictationAudio && next.OutputStyle == OutputStyle.Concise && !next.LiteralMode;
+        OutputChipIcon.Data = (Geometry)FindResource(sendsText ? "IconApi" : "IconShield"); OutputChipIcon.Stroke = (Brush)FindResource(sendsText ? "DangerText" : "OnThisPc");
         foreach (var chip in new[] { LanguageChip, OutputChip, PasteChip }) chip.IsEnabled = !preferencesLocked && profile is null;
+        LanguageChip.Visibility = OutputChip.Visibility = next.SaveDictationAudio ? Visibility.Collapsed : Visibility.Visible;
         // A screen reader announces the current choice with the chip, as the Meetings chips do.
         foreach (var (chip, text) in new[] { (MicrophoneChip, MicrophoneChipText), (LanguageChip, LanguageChipText), (OutputChip, OutputChipText), (PasteChip, PasteChipText) })
             AutomationProperties.SetName(chip, profile is not null && chip != MicrophoneChip ? $"{chip.ToolTip} of the profile {profile.Name}: {text.Text}" : $"{chip.ToolTip}: {text.Text}");
+    }
+    private void ShowRecordingOutput(bool waveFile, bool enabled)
+    {
+        RecordingOutputChip.Content = waveFile ? "Output · WAV" : "Output · Text";
+        RecordingOutputChip.IsEnabled = enabled;
+        RecordingsFolderButton.Visibility = waveFile || System.IO.Directory.Exists(DictationController.RecordingsFolder) ? Visibility.Visible : Visibility.Collapsed;
     }
     private void BuildNavigation()
     {
         Geometry Icon(string key) => (Geometry)FindResource(key);
         ((System.Windows.Controls.Panel)SettingsDialog.Parent).Children.Remove(SettingsDialog);
         navigationItems.AddRange([
-            new("Dictate", "", Icon("IconMicrophone"), DictatePage, null, true, "record transcript copy export recover clear transcribe file original changes", Notices: DictateNotices),
-            new("Meetings", "", Icon("IconMeetings"), pages.Meetings.Content, pages.Meetings.Actions, true, "record start stop title system audio languages retain unfinished wave"),
+            new("Dictate", "", Icon("IconMicrophone"), DictatePage, null, false, "record transcript copy export recover clear transcribe file original changes", Notices: DictateNotices),
+            new("Meetings", "", Icon("IconMeetings"), pages.Meetings.Content, pages.Meetings.Actions, false, "record start stop title system audio languages retain unfinished wave"),
             new("History", "", Icon("IconRecover"), pages.History.Content, pages.History.Actions, false, "archive past meetings transcript notes model written evidence search hits speaker re-transcribe export calendar tasks ics delete expired retention"),
             new("Vocabulary", "", Icon("IconBook"), VocabularyPage, pages.Libraries.Actions, true, "names terms spellings corrections aliases snippets teach import export phrases", Notices: pages.LibrariesNotices),
             new(PreferenceSections.Audio, "", Icon("IconMicrophone"), AudioSection, null, true, "audio microphone input output playback device system audio loopback colour color swatch wave", true, AudioNotices),
-            new(ShortcutsTitle, "", Icon("IconKeyboard"), ShortcutsSection, null, true, "shortcut hotkey toggle hold to talk meeting profile keys", true, ShortcutsNotices),
+            new(ShortcutsTitle, "", Icon("IconKeyboard"), ShortcutsSection, null, true, "shortcut hotkey toggle hold to talk meeting profile keys output switch WAV recording file", true, ShortcutsNotices),
             new(PreferenceSections.LanguageAndPasting, "Dictation", Icon("IconSliders"), DictationSection, null, true, "dictation language auto-paste paste insertion formatting spoken technical literal", true, DictationNotices),
             new(PreferenceSections.TextStyle, "Dictation", Icon("IconSparkle"), OutputPage, null, true, "output style exact clean concise local polish api endpoint base url model key variable environment rewrite wait queue meeting notes", true, OutputNotices),
             new(ProfilesTitle, "Dictation", Icon("IconUser"), pages.Profiles.Content, pages.Profiles.Actions, true, "profile shortcut application tray", true, pages.ProfilesNotices),
@@ -568,6 +652,7 @@ public partial class MainWindow : Window, IDictationView
         currentPage = item;
         item.Page.Visibility = Visibility.Visible;
         PageTitle.Text = item.Title;
+        ForgetLastChange();
         PlaceActions();
         ShowWhereTheUserIs();
     }
@@ -602,6 +687,7 @@ public partial class MainWindow : Window, IDictationView
         {
             settingsOverlay = new WindowOverlay(this, SettingsDialog, SettingsAutomationName);
             settingsOverlay.Closed += SettingsClosed;
+            ForgetLastChange();
         }
         SettingsNavigation.SelectedItem = section;
         PlaceActions();
@@ -616,13 +702,13 @@ public partial class MainWindow : Window, IDictationView
     internal MicrophoneDevices Devices => devices;
     internal string SettingsSection => currentSection?.Title ?? "";
     internal void CloseSettings() => _ = CloseSettingsAsync();
-    // Leaving the popup asks first while preferences are unsaved, so a change made there never stays pending unnoticed. False when it stays open.
-    internal async Task<bool> CloseSettingsAsync()
+    // Leaving the popup stores what is shown there; it stays open while a value cannot be stored, so none stays pending unnoticed.
+    internal Task<bool> CloseSettingsAsync()
     {
-        if (settingsOverlay is null) return true;
-        if (!await SettleUnsavedAsync()) return false;
+        if (settingsOverlay is null) return Task.FromResult(true);
+        if (!SettlePreferences()) return Task.FromResult(false);
         settingsOverlay?.Close();
-        return true;
+        return Task.FromResult(true);
     }
     // The preferences a dictation starting now would take, read as DictationController reads them.
     internal Settings DictationSettings() => DictationPreferences();
@@ -631,6 +717,7 @@ public partial class MainWindow : Window, IDictationView
     private void SettingsClosed()
     {
         settingsOverlay = null;
+        ForgetLastChange();
         PlaceActions();
         ShowWhereTheUserIs();
     }
@@ -696,14 +783,13 @@ public partial class MainWindow : Window, IDictationView
         if (!contextReady) return;
         board.Show(!IsVisible || WindowState == WindowState.Minimized ? null : settingsOverlay is not null ? currentSection?.Title : currentPage?.Title);
     }
-    // The newest unseen warning or error takes the place of the status line, naming its page, until that page is seen or the notice
-    // ends; every page holding one is marked. A success line never stands next to a problem the user has not seen.
+    // A pointer in the sidebar stays visible independently of transient outcomes.
     private void ShowUnseen()
     {
         var pointer = board.Pointer;
+        if (pointer is not null && StatusPointerText.Text != pointer) Announcements.Say(this, pointer, "Notices");
         StatusPointerText.Text = pointer ?? "";
         StatusPointer.Visibility = pointer is null ? Visibility.Collapsed : Visibility.Visible;
-        Status.Visibility = pointer is null ? Visibility.Visible : Visibility.Collapsed;
         System.Windows.Automation.AutomationProperties.SetName(StatusPointer, pointer ?? "");
         foreach (var item in navigationItems)
             item.Marker = board.Marker(item.Title) switch { NoticeKind.Error => (Brush)FindResource("ErrorText"), NoticeKind.Warning => (Brush)FindResource("WarningText"), _ => null };
@@ -716,44 +802,59 @@ public partial class MainWindow : Window, IDictationView
     private void SetState(BrandState state, string text)
     {
         tray.SetState(state, text);
-        StatusDot.Fill = new SolidColorBrush(state switch { BrandState.Recording => System.Windows.Media.Color.FromRgb(0xF0, 0x52, 0x4F), BrandState.Processing => System.Windows.Media.Color.FromRgb(0xE3, 0xB3, 0x41), _ => System.Windows.Media.Color.FromRgb(0x3F, 0xB9, 0x50) });
+        Announcements.Say(this, text, "Recording");
     }
+    private void ShowEngineState()
+    {
+        var ready = System.IO.File.Exists(settings.EnginePath) && System.IO.File.Exists(settings.ModelPath);
+        EngineState.Text = ready ? "Speech engine ready" : "Speech setup needed";
+        StatusDot.Fill = (Brush)FindResource(ready ? "Ready" : "WarningText");
+        var host = ApiHost(settings);
+        ConciseDescription.Text = $"Rewritten by the API. Text and vocabulary go to {host}, never audio. Falls back to Clean.";
+    }
+    private static string ApiHost(Settings source) => Uri.TryCreate(source.RewriteEndpoint, UriKind.Absolute, out var address) && address.Scheme is "http" or "https" ? address.Authority : "your API";
     // Match the black window: dark title bar, black caption on Windows 11 (ignored on 10).
+    private void SystemPreferenceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.HighContrast) && new WindowInteropHelper(this).Handle is var handle && handle != 0)
+            UseDarkTitleBar(handle);
+    }
     internal static void UseDarkTitleBar(nint handle)
     {
-        int on = 1, black = 0x000000, white = 0xFFFFFF, edge = 0x262626;
+        var contrast = SystemParameters.HighContrast;
+        int on = contrast ? 0 : 1, black = contrast ? -1 : 0x000000, white = contrast ? -1 : 0xFFFFFF, edge = contrast ? -1 : 0x262626;
         DwmSetWindowAttribute(handle, 20, ref on, sizeof(int));
         DwmSetWindowAttribute(handle, 35, ref black, sizeof(int));
         DwmSetWindowAttribute(handle, 36, ref white, sizeof(int));
         DwmSetWindowAttribute(handle, 34, ref edge, sizeof(int));
     }
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);
-    private void OpenWindow() { Show(); WindowState = WindowState.Normal; Activate(); }
+    internal void Welcome()
+    {
+        ShowSettings(SpeechRecognitionTitle);
+        var shortcut = dictationShortcut is null
+            ? $"{ShortcutName(activeShortcut)} is unavailable. Choose a free combination in Shortcuts."
+            : $"Your dictation shortcut is {ShortcutName(activeShortcut)}.";
+        _ = ConfirmationDialog.InformAsync(this, "Welcome to Private Flow", $"{EngineState.Text}. {shortcut}\n\n{ShownPrivacy(settings).Explanation(settings.RewriteEndpoint)}\n\nChoose Run check under Speech recognition to try generated speech without the microphone or a paste.");
+    }
+    internal void OpenWindow() { Show(); WindowState = WindowState.Normal; Activate(); }
     internal void DictationShortcutPressed()
     {
         if (EditingShortcut) ShowRegisteredInField(activeShortcut, DictationOwner);
         else dictation.Toggle(activeShortcut);
     }
     // Capturing a shortcut preference must not activate a registered shortcut itself.
-    private bool EditingShortcut => ShortcutBox.IsKeyboardFocusWithin || MeetingShortcutBox.IsKeyboardFocusWithin || MarkShortcutBox.IsKeyboardFocusWithin || MemoShortcutBox.IsKeyboardFocusWithin || pages.EditingProfileShortcut;
+    private bool EditingShortcut => ShortcutBox.IsKeyboardFocusWithin || MeetingShortcutBox.IsKeyboardFocusWithin || MarkShortcutBox.IsKeyboardFocusWithin || MemoShortcutBox.IsKeyboardFocusWithin || SwitchOutputShortcutBox.IsKeyboardFocusWithin || pages.EditingProfileShortcut;
     private const string DictationOwner = PreferenceSections.DictationOwner, MeetingOwner = PreferenceSections.MeetingOwner, MarkOwner = PreferenceSections.MarkOwner,
-        MemoOwner = PreferenceSections.MemoOwner;
+        MemoOwner = PreferenceSections.MemoOwner, SwitchOutputOwner = PreferenceSections.SwitchOutputOwner;
+    private const string SwitchOutputHintKey = "shortcut-switch-output-hint", SwitchOutputRejectedKey = "shortcut-switch-output-rejected",
+        SwitchOutputTakenKey = "shortcut-taken-switch-output", SwitchOutputAltGrKey = "shortcut-switch-output-altgr";
     private string? ShortcutTakenBy(string field, ActivationShortcut candidate) =>
-        PreferenceSections.ShortcutTakenBy(field, candidate, pendingShortcut, pendingMeetingShortcut, pendingMarkShortcut, pendingMemoShortcut);
-    // What a shortcut field is doing, such as the modifiers held so far or that Save preferences applies the new combination, as a note
-    // card above the fields where it is seen; the field's own line keeps its help. Null ends the card.
+        PreferenceSections.ShortcutTakenBy(field, candidate, pendingShortcut, pendingMeetingShortcut, pendingMarkShortcut, pendingMemoShortcut, pendingSwitchOutputShortcut);
     private const string DictationHintKey = "shortcut-dictation-hint", MeetingHintKey = "shortcut-meeting-hint", MarkHintKey = "shortcut-mark-hint", MemoHintKey = "shortcut-memo-hint";
-    private void ShowShortcutHint(string key, string? hint)
-    {
-        if (hint is null) ShortcutsNotices.Clear(key);
-        else ShortcutsNotices.Report(new(key, NoticeKind.Note, key == DictationHintKey ? "Dictation shortcut" : key == MarkHintKey ? "Mark shortcut" : key == MemoHintKey ? "Memo shortcut" : "Meeting shortcut", hint));
-    }
     private const string DictationRejectedKey = "shortcut-dictation-rejected", MeetingRejectedKey = "shortcut-meeting-rejected", MarkRejectedKey = "shortcut-mark-rejected", MemoRejectedKey = "shortcut-memo-rejected",
         ShortcutsLockedKey = "shortcuts-locked", DictationShortcutTakenKey = "shortcut-taken-dictation", MeetingShortcutTakenKey = "shortcut-taken-meeting", MarkShortcutTakenKey = "shortcut-taken-mark",
         MemoShortcutTakenKey = "shortcut-taken-memo";
-    // A combination a shortcut field cannot take, or one taken by another shortcut, as a card above the shortcut fields; the field's line
-    // keeps its help.
-    private void RejectShortcut(string key, string title, string text) => ShortcutsNotices.Report(new(key, NoticeKind.Warning, title, text));
     // A registered shortcut pressed in a shortcut field reaches Private Flow as a hotkey, never as keys of the field, so the field says what
     // the combination already is instead of showing nothing.
     private void ShowRegisteredInField(ActivationShortcut pressed, string owner)
@@ -761,22 +862,27 @@ public partial class MainWindow : Window, IDictationView
         var name = ShortcutName(pressed);
         if (ShortcutBox.IsKeyboardFocusWithin)
         {
-            if (owner == DictationOwner) { ShowShortcutHint(DictationHintKey, $"{name} is the current dictation shortcut."); ShortcutsNotices.Clear(DictationRejectedKey); }
+            if (owner == DictationOwner) { ShowShortcutHint(DictationHintKey, $"{name} is the current dictation shortcut."); }
             else RejectShortcut(DictationRejectedKey, $"{name} is already in use", $"It is {owner}. Choose a different combination for dictation.");
         }
         else if (MeetingShortcutBox.IsKeyboardFocusWithin)
         {
-            if (owner == MeetingOwner) { ShowShortcutHint(MeetingHintKey, $"{name} is the current meeting shortcut."); ShortcutsNotices.Clear(MeetingRejectedKey); }
+            if (owner == MeetingOwner) { ShowShortcutHint(MeetingHintKey, $"{name} is the current meeting shortcut."); }
             else RejectShortcut(MeetingRejectedKey, $"{name} is already in use", $"It is {owner}. Choose a different combination for meetings.");
         }
         else if (MarkShortcutBox.IsKeyboardFocusWithin)
         {
-            if (owner == MarkOwner) { ShowShortcutHint(MarkHintKey, $"{name} is the current mark shortcut."); ShortcutsNotices.Clear(MarkRejectedKey); }
+            if (owner == MarkOwner) { ShowShortcutHint(MarkHintKey, $"{name} is the current mark shortcut."); }
             else RejectShortcut(MarkRejectedKey, $"{name} is already in use", $"It is {owner}. Choose a different combination for marks.");
+        }
+        else if (SwitchOutputShortcutBox.IsKeyboardFocusWithin)
+        {
+            if (owner == SwitchOutputOwner) ShowShortcutHint(SwitchOutputHintKey, $"{name} is the current output switch shortcut.");
+            else RejectShortcut(SwitchOutputRejectedKey, $"{name} is already in use", $"It is {owner}. Choose another combination.");
         }
         else if (MemoShortcutBox.IsKeyboardFocusWithin)
         {
-            if (owner == MemoOwner) { ShowShortcutHint(MemoHintKey, $"{name} is the current memo shortcut."); ShortcutsNotices.Clear(MemoRejectedKey); }
+            if (owner == MemoOwner) { ShowShortcutHint(MemoHintKey, $"{name} is the current memo shortcut."); }
             else RejectShortcut(MemoRejectedKey, $"{name} is already in use", $"It is {owner}. Choose a different combination for memos.");
         }
         else pages.ProfilesNotices.Report(new(WorkspacePages.ProfileShortcutKey, NoticeKind.Warning, $"{name} is already in use", $"It is {owner}. Choose a different combination for this profile."));
@@ -829,18 +935,35 @@ public partial class MainWindow : Window, IDictationView
     bool IDictationView.MicrophoneSelected => App.LibraryAudio is not null || Microphones.SelectedIndex >= 0;
     Settings IDictationView.DictationPreferences()
     {
-        var shown = DictationPreferences();
-        lastDictationLanguage = shown.Language;
-        return shown;
+        // A choice made an instant ago, whose store is still queued, belongs to this dictation.
+        if (storeQueued) StoreChanges();
+        var stored = DictationPreferences();
+        lastDictationLanguage = stored.Language;
+        return stored;
     }
     NoticeList IDictationView.Notices => DictateNotices.Notices;
     void IDictationView.SpeechNotSetUp() { pages.ReportSpeechNotSetUp(); OpenPage(SpeechRecognitionTitle); }
-    void IDictationView.ShowStatus(string message) => Status.Text = message;
+    private readonly DispatcherTimer outcomeTimer = new() { Interval = TimeSpan.FromSeconds(6) };
+    private void ShowOutcome(string message)
+    {
+        Outcome.Text = message;
+        Outcome.Visibility = Visibility.Visible;
+        outcomeTimer.Stop();
+        outcomeTimer.Start();
+        Announcements.Say(this, message, "Outcome");
+    }
+    void IDictationView.ShowStatus(string message)
+    {
+        Status.Text = message;
+        if (settingsOverlay is not null || DictatePage.Visibility != Visibility.Visible) ShowOutcome(message);
+        else Announcements.Say(this, message, "Dictation");
+    }
     void IDictationView.ShowRecording()
     {
         ShowKeepClip();
+        ShowComposerActivity(true);
         CancelButton.IsEnabled = true;
-        RecordButton.Content = MemoButton.Content = "Stop";
+        RecordButton.Content = "Stop";
         Microphones.IsEnabled = Languages.IsEnabled = false;
         SetPreferencesEnabled(false);
         SetState(BrandState.Recording, "Private Flow — recording");
@@ -848,19 +971,21 @@ public partial class MainWindow : Window, IDictationView
     void IDictationView.ShowTranscribing()
     {
         RecordButton.IsEnabled = MemoButton.IsEnabled = false;
-        SetState(BrandState.Processing, "Private Flow — transcribing");
+        ShowComposerActivity(false);
+        SetState(BrandState.Processing, dictation.SavingAudio ? "Private Flow — saving WAV" : "Private Flow — transcribing");
     }
-    void IDictationView.ShowFileTranscription() { SetPreferencesEnabled(false); RecordButton.IsEnabled = MemoButton.IsEnabled = false; CancelButton.IsEnabled = true; }
+    void IDictationView.ShowFileTranscription() { ShowComposerActivity(false); SetPreferencesEnabled(false); RecordButton.IsEnabled = MemoButton.IsEnabled = false; CancelButton.IsEnabled = true; }
     void IDictationView.ShowIdle()
     {
-        RecordButton.Content = "Record"; MemoButton.Content = "New memo";
+        ShowComposerActivity(null);
+        RecordButton.Content = "Record";
         RecordButton.IsEnabled = MemoButton.IsEnabled = Microphones.Items.Count > 0;
         CancelButton.IsEnabled = false;
         Microphones.IsEnabled = Languages.IsEnabled = true;
         SetPreferencesEnabled(true);
         SetState(BrandState.Idle, "Private Flow — ready");
     }
-    void IDictationView.ShowResult(string original, string final) { Original.Text = original; Transcript.Text = final; Diff.Text = TextDifference.Describe(original, final); ShowKeepClip(); }
+    void IDictationView.ShowResult(string original, string final) { Original.Text = original; Transcript.Text = final; ShowComparison(original, final); ShowKeepClip(); }
     // Turning the setting off releases a kept dictation at once.
     private void ShowKeepClip()
     {
@@ -884,8 +1009,9 @@ public partial class MainWindow : Window, IDictationView
     {
         var memos = dictation.Memos.List();
         MemoList.ItemsSource = memos.Select(memo => new MemoRow(memo)).ToList();
-        MemoCount.Text = memos.Count == 0 ? $"No memos yet. The newest {VoiceMemos.Capacity} are kept." : $"{memos.Count} of {VoiceMemos.Capacity} kept, newest first";
-        DeleteAllMemosButton.IsEnabled = memos.Count > 0;
+        MemoCount.Text = memos.Count == 0 ? "none yet" : $"{memos.Count} of {VoiceMemos.Capacity} kept";
+        EmptyMemos.Visibility = memos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        DeleteAllMemosButton.Visibility = memos.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
     }
     private void CopyMemoClick(object sender, RoutedEventArgs e)
     {
@@ -914,63 +1040,195 @@ public partial class MainWindow : Window, IDictationView
         try { if (!string.IsNullOrEmpty(Transcript.Text)) { System.Windows.Clipboard.SetText(Transcript.Text); DictateNotices.Clear(CopyFailedKey); Status.Text = "Copied. Paste into the app you choose."; } }
         catch (COMException) { DictateNotices.Report(new(CopyFailedKey, NoticeKind.Error, "Not copied", "The clipboard is busy. Select the text and copy it yourself.")); }
     }
-    private void ClearClick(object sender, RoutedEventArgs e) { Transcript.Clear(); Original.Clear(); Diff.Clear(); dictation.ForgetResult(); ShowKeepClip(); }
-    private void SaveClick(object sender, RoutedEventArgs e) { if (SavePreferences()) Keyboard.ClearFocus(); }
-    // Stores every shown preference. False when something stayed unsaved; the reason is then on a card, in the popup at its section.
-    private bool SavePreferences()
+    private void ClearClick(object sender, RoutedEventArgs e) { dictation.ForgetResult(); Transcript.Clear(); Original.Clear(); ShowComparison("", ""); ShowKeepClip(); Status.Text = "Ready"; }
+    // Stores what the controls show and the settings do not hold yet, each control's settings on their own (PreferenceSections.Storable):
+    // a value that cannot be stored waits on a card in its section while the others are stored. A field of the settings popup that is
+    // being typed in is stored when it is left, not at each key. False when a value is left shown and not stored.
+    private bool StoreChanges(bool leaving = false, bool fieldLeft = false, bool exiting = false)
     {
-        pages.CommitEdits(); AddTerms();
+        if (!contextReady || storing) return true;
+        // Stored once the dictation or the file transcription has finished (SetPreferencesEnabled); Quit and Update cannot wait for
+        // that. Leaving Settings meanwhile still stops at a value that will not be stored then either.
+        if (preferencesLocked && !exiting)
+        {
+            if (!leaving) return true;
+            var waiting = PreferenceSections.Storable(ShownPreferences(), settings, StoredTogether()).Refused;
+            ShowRefusals(waiting, true);
+            return waiting.Count == 0;
+        }
+        if (!leaving && !fieldLeft && SettingsFieldBeingTyped()) return false;
+        var before = settings.Snapshot();
+        var switchBefore = activeSwitchOutputShortcut;
+        var (dictationBefore, meetingBefore, markBefore, memoBefore) = (activeShortcut, activeMeetingShortcut, activeMarkShortcut, activeMemoShortcut);
+        // Windows has the last word on a shortcut, so the changed ones are registered first: one it refuses keeps the previous
+        // combination, which its field shows again beside the card that says so. What is stored is then decided with the combinations
+        // Windows accepted, so nothing that depended on a refused one is stored with it.
+        var asked = PreferenceSections.Storable(ShownPreferences(), settings, StoredTogether()).Stored;
+        if (asked.Contains(nameof(Settings.ShortcutKey)) && TryApplyShortcut() is not null) { pendingShortcut = activeShortcut; ShortcutBox.Text = ShortcutName(activeShortcut); }
+        if (asked.Contains(nameof(Settings.MeetingShortcutKey)) && TryApplyMeetingShortcut() is not null) { pendingMeetingShortcut = activeMeetingShortcut; MeetingShortcutBox.Text = MeetingShortcutName(activeMeetingShortcut); }
+        if (asked.Contains(nameof(Settings.MarkShortcutKey)) && TryApplyMarkShortcut() is not null) { pendingMarkShortcut = activeMarkShortcut; MarkShortcutBox.Text = MeetingShortcutName(activeMarkShortcut); }
+        if (asked.Contains(nameof(Settings.SwitchOutputShortcutKey)) && !ApplySwitchOutputShortcut())
+        {
+            pendingSwitchOutputShortcut = activeSwitchOutputShortcut;
+            SwitchOutputShortcutBox.Text = MeetingShortcutName(activeSwitchOutputShortcut);
+        }
+        if (asked.Contains(nameof(Settings.MemoShortcutKey)) && TryApplyMemoShortcut() is not null) { pendingMemoShortcut = activeMemoShortcut; MemoShortcutBox.Text = MeetingShortcutName(activeMemoShortcut); }
         var shown = ShownPreferences();
-        var changed = PreferenceSections.Changed(shown, settings);
-        (string? Section, string Message)? problem = PreferenceSections.Problem(shown, settings);
-        if (preferencesLocked) problem = (null, "Preferences can be saved once the dictation or the file transcription has finished.");
-        string? shortcutProblem = null;
-        if (problem is null)
+        var outcome = PreferenceSections.Storable(shown, settings, StoredTogether());
+        var next = outcome.Next;
+        // A combination registered above whose change is refused after all is given back, so what is registered is what is stored.
+        RestoreShortcuts(new(next.ShortcutModifiers, next.ShortcutKey), SavedMeetingShortcut(next),
+            SavedOptionalShortcut(next.MarkShortcutModifiers, next.MarkShortcutKey), SavedOptionalShortcut(next.MemoShortcutModifiers, next.MemoShortcutKey), SavedOptionalShortcut(next.SwitchOutputShortcutModifiers, next.SwitchOutputShortcutKey));
+        ShowRefusals(outcome.Refused, leaving);
+        // An engine or model path typed by hand also empties the final-pass model and marks the setup as the user's own
+        // (Settings.UsePathsEnteredByHand), which the fields' values carry in the shown settings; Undo brings both back as they were.
+        if (outcome.Stored.Contains(nameof(Settings.EnginePath)) || outcome.Stored.Contains(nameof(Settings.ModelPath)))
+            next.Take(undoing is { } undone ? undone.Before : shown, [nameof(Settings.MeetingModelPath), nameof(Settings.SpeechPathsCustom)]);
+        // What the write changes; nothing, when Windows refused the only change, which then is neither saved nor undone.
+        var written = Settings.Differences(next, settings);
+        if (written.Count == 0)
         {
-            // A shortcut that cannot be registered keeps the previous one and stays unsaved; the other preferences are stored.
-            var (dictationBefore, meetingBefore, markBefore, memoBefore) = (activeShortcut, activeMeetingShortcut, activeMarkShortcut, activeMemoShortcut);
-            var dictationShortcutProblem = TryApplyShortcut(); var meetingShortcutProblem = TryApplyMeetingShortcut(); var markShortcutProblem = TryApplyMarkShortcut(); var memoShortcutProblem = TryApplyMemoShortcut();
-            shortcutProblem = dictationShortcutProblem ?? meetingShortcutProblem ?? markShortcutProblem ?? memoShortcutProblem;
-            shown.ShortcutModifiers = activeShortcut.Modifiers; shown.ShortcutKey = activeShortcut.Key;
-            shown.MeetingShortcutModifiers = activeMeetingShortcut?.Modifiers ?? 0; shown.MeetingShortcutKey = activeMeetingShortcut?.Key ?? 0;
-            shown.MarkShortcutModifiers = activeMarkShortcut?.Modifiers ?? 0; shown.MarkShortcutKey = activeMarkShortcut?.Key ?? 0;
-            shown.MemoShortcutModifiers = activeMemoShortcut?.Modifiers ?? 0; shown.MemoShortcutKey = activeMemoShortcut?.Key ?? 0;
-            try
-            {
-                settings.SaveAs(shown);
-                loadedVocabulary = settings.Vocabulary;
-                pages.PreferencesStored(changed);
-                if (changed.Contains(PreferenceSections.Profiles)) RefreshProfiles();
-                ShowKeepClip();
-            }
-            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
-            {
-                RestoreShortcuts(dictationBefore, meetingBefore, markBefore, memoBefore);
-                problem = (null, "Nothing was saved, so nothing changed: " + ex.Message);
-                shortcutProblem = null;
-            }
+            if (PreferenceSections.Changed(shown, settings).Count == 0) undoing = null;
+            UpdateUnsaved();
+            return outcome.Refused.Count == 0;
+        }
+        var changed = PreferenceSections.Changed(next, settings);
+        storing = true;
+        try
+        {
+            settings.SaveAs(next);
+            loadedVocabulary = settings.Vocabulary;
+            pages.PreferencesStored(changed);
+            if (changed.Contains(PreferenceSections.Profiles)) RefreshProfiles();
+            ShowKeepClip();
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            RestoreShortcuts(dictationBefore, meetingBefore, markBefore, memoBefore, switchBefore);
             UpdateShortcutHint();
+            var message = "Nothing was stored, so nothing changed: " + ex.Message;
+            PreferenceNotices.Report(new(PreferencesNotSavedKey, NoticeKind.Error, "Not saved", NoticeText.Short(message), NoticeText.Detail(message),
+                new("Use the stored values", () => ShowStored(written))));
+            UpdateUnsaved();
+            return false;
         }
-        if (problem is not { } unsaved)
+        finally { storing = false; }
+        UpdateShortcutHint();
+        DictateNotices.Clear(SettingsUnreadableKey);
+        if (!string.IsNullOrWhiteSpace(settings.RewriteEndpoint)) DictateNotices.Clear(MissingEndpointKey);
+        ShowAltGrWarnings();
+        ShowSaved(before, written);
+        UpdateUnsaved();
+        return outcome.Refused.Count == 0;
+    }
+    // The settings stored or refused together: those of each control, and the notes folder with its switch, as a folder that cannot
+    // be used is refused with the switch it was chosen for and not stored on its own.
+    private IEnumerable<IReadOnlyList<string>> StoredTogether()
+    {
+        string[] notesFolder = [nameof(Settings.WriteNotesToFolder), nameof(Settings.NotesFolder)];
+        return PreferenceControls.Select(control => control.Names).Where(names => !names.Any(notesFolder.Contains)).Append(notesFolder);
+    }
+    // For the verification, which sets controls without the keyboard and reads the stored values right after.
+    internal bool StorePreferencesNow() => StoreChanges(true);
+    // For the verification: every control shows these settings' preferences, which are then stored, as after setting each control back.
+    internal bool RestorePreferences(Settings to)
+    {
+        foreach (var control in PreferenceControls) control.Show(to);
+        ShowAltGrWarnings();
+        return StoreChanges(true);
+    }
+    // An editable text field of the settings popup has the keyboard: a path, an address or a number is complete when the field is left.
+    // The shortcut fields are read-only and take a whole combination at once; the search field holds no preference.
+    private bool SettingsFieldBeingTyped() =>
+        settingsOverlay is not null && Keyboard.FocusedElement is System.Windows.Controls.TextBox { IsReadOnly: false } field && !ReferenceEquals(field, SettingsSearchBox) && field.IsDescendantOf(SettingsDialog);
+    // The field just left is complete, and the one the keyboard went to has not been typed in yet, so everything shown can be stored.
+    private void SettingsFieldLeft(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (settingsOverlay is null || e.OldFocus is not System.Windows.Controls.TextBox { IsReadOnly: false } left || ReferenceEquals(left, SettingsSearchBox) || !left.IsDescendantOf(SettingsDialog)) return;
+        StoreChanges(fieldLeft: true);
+    }
+    // Each section's card names the value that could not be stored there and offers the stored one, which stays in use; a section
+    // without such a value loses the card. Leaving, the popup shows the first of them.
+    private void ApiFieldKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && sender is System.Windows.Controls.TextBox field)
         {
-            // Saved now from any page or section: an earlier failure shown elsewhere no longer holds.
-            foreach (var item in navigationItems) item.Notices?.Clear(PreferencesNotSavedKey);
-            DictateNotices.Clear(SettingsUnreadableKey);
-            if (!string.IsNullOrWhiteSpace(settings.RewriteEndpoint)) DictateNotices.Clear(MissingEndpointKey);
-            // "Press Save preferences to apply" and the like no longer hold either.
-            ShowShortcutHint(DictationHintKey, null); ShowShortcutHint(MeetingHintKey, null); ShowShortcutHint(MarkHintKey, null); ShowShortcutHint(MemoHintKey, null);
-            ShowAltGrWarnings();
-            // A shortcut Windows refused says so on its own card under Shortcuts; everything else is stored.
-            if (shortcutProblem is not null) { Status.Text = "Other preferences saved."; if (settingsOverlay is not null) ShowSettings(ShortcutsTitle); return false; }
-            Status.Text = settings.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? "Preferences saved. Hold the shortcut while you speak; release it to transcribe." : "Preferences saved. Press the shortcut once to record, again to transcribe.";
-            return true;
+            var value = field == RewriteEndpoint ? settings.RewriteEndpoint : field == RewriteModel ? settings.RewriteModel : settings.RewriteKeyVariable;
+            if (field.Text != value) { e.Handled = true; field.Text = value; StoreChanges(fieldLeft: true); }
+            return;
         }
-        if (settingsOverlay is not null && unsaved.Section is { } section) ShowSettings(section);
-        PreferenceNotices.Report(new(PreferencesNotSavedKey, NoticeKind.Error, "Preferences not saved", NoticeText.Short(unsaved.Message), NoticeText.Detail(unsaved.Message)));
-        return false;
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+        ((UIElement)sender).MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+    }
+    private void ShowApiErrors(IReadOnlyList<StoreRefusal> refused)
+    {
+        foreach (var (name, line, current) in new[]
+        {
+            (nameof(Settings.RewriteEndpoint), RewriteEndpointError, settings.RewriteEndpoint.Length == 0 ? "no endpoint" : ApiHost(settings)),
+            (nameof(Settings.RewriteModel), RewriteModelError, settings.RewriteModel),
+            (nameof(Settings.RewriteKeyVariable), RewriteKeyVariableError, settings.RewriteKeyVariable)
+        })
+        {
+            var refusal = refused.FirstOrDefault(problem => problem.Names.Contains(name));
+            line.Visibility = refusal is null ? Visibility.Collapsed : Visibility.Visible;
+            var message = refusal is null ? "" : $"Not saved. {refusal.Message} Still using {current}. Press Esc in the field to restore it.";
+            if (line.Text != message) Announcements.Say(this, message, name);
+            line.Text = message;
+        }
+    }
+    private void ShowRefusals(IReadOnlyList<StoreRefusal> refused, bool leaving)
+    {
+        ShowApiErrors(refused);
+        foreach (var item in navigationItems.Where(item => item.Notices is not null))
+        {
+            if (refused.FirstOrDefault(refusal => refusal.Section == item.Title) is not { } refusal) { item.Notices!.Clear(PreferencesNotSavedKey); continue; }
+            if (item.Title == PreferenceSections.TextStyle) continue;
+            item.Notices!.Report(new(PreferencesNotSavedKey, NoticeKind.Error, "Not saved", NoticeText.Short(refusal.Message) + " The stored value stays in use.", NoticeText.Detail(refusal.Message),
+                new("Use the stored value", () => ShowStored(refusal.Names))));
+        }
+        if (leaving && refused.Count > 0) ShowSettings(refused[0].Section);
+    }
+    // The last change, for Undo: the settings before it and the names it stored.
+    private (Settings Before, IReadOnlyList<string> Names)? lastChange;
+    // The change Undo is taking back, from its press until its values are stored: also across a write that failed and is tried
+    // again, so that store too is the Undo and not a new change.
+    private (Settings Before, IReadOnlyList<string> Names)? undoing;
+    private bool changeShown;
+    // The stored settings right after that change.
+    private Settings? afterLastChange;
+    // Another writer, such as a setup's result or a meeting's start, has since stored a value Undo would put back: the values from
+    // before the last change are no longer what the user would return to.
+    private void ForgetReplacedChange()
+    {
+        if (storing || lastChange is not { } last || afterLastChange is null) return;
+        if (Settings.Differences(settings, afterLastChange, last.Names.ToHashSet()).Count > 0) ForgetLastChange();
+    }
+    private void ShowSaved(Settings before, IReadOnlyList<string> names)
+    {
+        var undone = undoing is not null;
+        undoing = null;
+        lastChange = undone ? null : (before, names);
+        afterLastChange = settings.Snapshot();
+        // On the Vocabulary page the corrections and snippets beside the list have their own Save button, so the text names the terms.
+        var terms = settingsOverlay is null && names.SequenceEqual([nameof(Settings.Vocabulary)]);
+        SavedText.Text = undone ? "Change undone" : terms ? "Terms saved" : "Saved";
+        UndoButton.Visibility = undone ? Visibility.Collapsed : Visibility.Visible;
+        changeShown = true;
+        Announcements.Say(this, SavedText.Text, "Preferences");
+    }
+    // On another page, with Settings opened or closed, the change is no longer the one in view.
+    private void ForgetLastChange() { lastChange = null; undoing = null; changeShown = false; PreferenceActions.Visibility = Visibility.Collapsed; }
+    private void UndoClick(object sender, RoutedEventArgs e) => UndoLastChange();
+    internal void UndoLastChange()
+    {
+        if (lastChange is not { } last) return;
+        undoing = last;
+        foreach (var control in PreferenceControls.Where(control => control.Names.Any(last.Names.Contains))) control.Show(last.Before);
+        StoreChanges(true);
     }
     private const string PreferencesNotSavedKey = "preferences-not-saved";
-    // The cards of the page or settings section whose header holds Save preferences.
+    // The cards of the page or settings section in view.
     private NoticeStack PreferenceNotices => (settingsOverlay is null ? currentPage : currentSection)?.Notices ?? DictateNotices;
     private void SetPreferencesEnabled(bool enabled)
     {
@@ -979,7 +1237,7 @@ public partial class MainWindow : Window, IDictationView
         foreach (var element in PreferenceControls.SelectMany(control => control.Locked)) element.IsEnabled = enabled;
         PreferenceActions.IsEnabled = MicrophoneChip.IsEnabled = LanguageChip.IsEnabled = OutputChip.IsEnabled = PasteChip.IsEnabled = ImportButton.IsEnabled = enabled;
         UpdateContext();
-        if (enabled) ShortcutsNotices.Clear(ShortcutsLockedKey);
+        if (enabled) { ShortcutsNotices.Clear(ShortcutsLockedKey); PreferenceEdited(); }
         else ShortcutsNotices.Raise(new(ShortcutsLockedKey, NoticeKind.Note, "Shortcuts are locked", "A dictation or a file transcription runs. The shortcuts can be changed once it has finished."));
     }
     private static List<string> ModifierNames(uint modifiers)
@@ -1003,8 +1261,10 @@ public partial class MainWindow : Window, IDictationView
     private void UpdateShortcutHint()
     {
         var holding = settings.ShortcutBehavior == ShortcutBehavior.HoldToTalk;
-        WorkspacePages.KeyHint(ShortcutHint, holding ? "Hold" : "Press", ShortcutName(activeShortcut).Split(" + "), "to dictate");
-        ShortcutNote.Text = (holding ? "Release it" : "Press it again") + " to paste into the field you started in. Esc cancels.";
+        WorkspacePages.KeyHint(ShortcutHint, holding ? "Hold" : "", ShortcutName(activeShortcut).Split(" + "), settings.SaveDictationAudio ? "to record a WAV" : Transcript.Text.Length == 0 ? "to dictate in any app" : "to dictate");
+        ShortcutNote.Text = (holding ? "Release the shortcut" : "Press the shortcut again") + " to finish. Esc cancels.";
+        if (settings.SaveDictationAudio) Placeholder.Text = "WAV recordings stay on this PC. Open Recordings to find them.";
+        else Placeholder.Text = "Your dictation appears here.";
         pages.ShowMeetingShortcut(activeMeetingShortcut is { } meeting ? ShortcutName(meeting).Split(" + ") : null);
         pages.ShowMarkShortcut(activeMarkShortcut is { } mark ? ShortcutName(mark).Split(" + ") : null);
     }
@@ -1042,6 +1302,7 @@ public partial class MainWindow : Window, IDictationView
     {
         foreach (var (key, shortcut, saved) in new[] { (DictationAltGrKey, (ActivationShortcut?)pendingShortcut, pendingShortcut == activeShortcut),
             (MeetingAltGrKey, pendingMeetingShortcut, pendingMeetingShortcut == activeMeetingShortcut), (MarkAltGrKey, pendingMarkShortcut, pendingMarkShortcut == activeMarkShortcut),
+            (SwitchOutputAltGrKey, pendingSwitchOutputShortcut, pendingSwitchOutputShortcut == activeSwitchOutputShortcut),
             (MemoAltGrKey, pendingMemoShortcut, pendingMemoShortcut == activeMemoShortcut) })
             if (AltGrNotice(key, shortcut, saved) is { } notice) ShortcutsNotices.Raise(notice); else ShortcutsNotices.Clear(key);
     }
@@ -1052,6 +1313,7 @@ public partial class MainWindow : Window, IDictationView
     {
         if (e.Key == Key.Tab) return; // Keep keyboard navigation out of the capture binding.
         e.Handled = true;
+        if (e.Key == Key.Escape) { SettingsNavigation.Focus(); return; }
         if (CaptureProblem(e, out var candidate) is { } problem)
         {
             if (HoldsOnlyModifiers(e)) ShowShortcutHint(DictationHintKey, problem);
@@ -1068,20 +1330,21 @@ public partial class MainWindow : Window, IDictationView
             ShowShortcutHint(DictationHintKey, null);
             RejectShortcut(DictationRejectedKey, $"{ShortcutName(candidate)} is already in use", $"It is {owner}. Choose a different combination for dictation."); return;
         }
-        ShortcutsNotices.Clear(DictationRejectedKey);
+
         pendingShortcut = candidate;
         ShortcutBox.Text = ShortcutName(candidate);
-        ShowShortcutHint(DictationHintKey, "Press Save preferences to apply. Your previous shortcut stays active until then.");
+        ShowShortcutHint(DictationHintKey, null);
         ShowAltGrWarnings();
     }
     private void CaptureMeetingShortcut(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (e.Key == Key.Tab) return;
         e.Handled = true;
+        if (e.Key == Key.Escape) { SettingsNavigation.Focus(); return; }
         if (e.Key is Key.Back or Key.Delete)
         {
-            pendingMeetingShortcut = null; MeetingShortcutBox.Text = MeetingShortcutName(null); ShortcutsNotices.Clear(MeetingRejectedKey);
-            ShowShortcutHint(MeetingHintKey, "Press Save preferences to remove the meeting shortcut.");
+            pendingMeetingShortcut = null; MeetingShortcutBox.Text = MeetingShortcutName(null);
+            ShowShortcutHint(MeetingHintKey, null);
             return;
         }
         if (CaptureProblem(e, out var candidate) is { } problem)
@@ -1095,20 +1358,21 @@ public partial class MainWindow : Window, IDictationView
             ShowShortcutHint(MeetingHintKey, null);
             RejectShortcut(MeetingRejectedKey, $"{ShortcutName(candidate)} is already in use", $"It is {owner}. Choose a different combination for meetings."); return;
         }
-        ShortcutsNotices.Clear(MeetingRejectedKey);
+
         pendingMeetingShortcut = candidate;
         MeetingShortcutBox.Text = ShortcutName(candidate);
-        ShowShortcutHint(MeetingHintKey, "Press Save preferences to apply. The previous meeting shortcut stays active until then.");
+        ShowShortcutHint(MeetingHintKey, null);
         ShowAltGrWarnings();
     }
     private void CaptureMarkShortcut(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (e.Key == Key.Tab) return;
         e.Handled = true;
+        if (e.Key == Key.Escape) { SettingsNavigation.Focus(); return; }
         if (e.Key is Key.Back or Key.Delete)
         {
-            pendingMarkShortcut = null; MarkShortcutBox.Text = MeetingShortcutName(null); ShortcutsNotices.Clear(MarkRejectedKey);
-            ShowShortcutHint(MarkHintKey, "Press Save preferences to remove the mark shortcut.");
+            pendingMarkShortcut = null; MarkShortcutBox.Text = MeetingShortcutName(null);
+            ShowShortcutHint(MarkHintKey, null);
             return;
         }
         if (CaptureProblem(e, out var candidate) is { } problem)
@@ -1127,20 +1391,113 @@ public partial class MainWindow : Window, IDictationView
             ShowShortcutHint(MarkHintKey, null);
             RejectShortcut(MarkRejectedKey, $"{ShortcutName(candidate)} is already in use", $"It is {owner}. Choose a different combination for marks."); return;
         }
-        ShortcutsNotices.Clear(MarkRejectedKey);
+
         pendingMarkShortcut = candidate;
         MarkShortcutBox.Text = ShortcutName(candidate);
-        ShowShortcutHint(MarkHintKey, "Press Save preferences to apply. The previous mark shortcut stays active until then.");
+        ShowShortcutHint(MarkHintKey, null);
         ShowAltGrWarnings();
+    }
+    private void CaptureSwitchOutputShortcut(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Tab) return;
+        e.Handled = true;
+        if (e.Key == Key.Escape) { SettingsNavigation.Focus(); return; }
+        if (e.Key is Key.Back or Key.Delete)
+        {
+            pendingSwitchOutputShortcut = null; SwitchOutputShortcutBox.Text = MeetingShortcutName(null);
+            ShowShortcutHint(SwitchOutputHintKey, null);
+            return;
+        }
+        if (CaptureProblem(e, out var candidate) is { } problem)
+        {
+            if (HoldsOnlyModifiers(e)) ShowShortcutHint(SwitchOutputHintKey, problem);
+            else { ShowShortcutHint(SwitchOutputHintKey, null); RejectShortcut(SwitchOutputRejectedKey, "That combination cannot be the shortcut", problem); }
+            return;
+        }
+        ChooseSwitchOutputShortcut(candidate);
+    }
+    // A combination taken by the output switch shortcut field; the verification passes one, as it cannot hold real modifiers.
+    internal void ChooseSwitchOutputShortcut(ActivationShortcut candidate)
+    {
+        if (ShortcutTakenBy(SwitchOutputOwner, candidate) is { } owner)
+        {
+            ShowShortcutHint(SwitchOutputHintKey, null);
+            RejectShortcut(SwitchOutputRejectedKey, $"{ShortcutName(candidate)} is already in use", $"It is {owner}. Choose a different combination for switching output."); return;
+        }
+
+        pendingSwitchOutputShortcut = candidate;
+        SwitchOutputShortcutBox.Text = ShortcutName(candidate);
+        ShowShortcutHint(SwitchOutputHintKey, null);
+        ShowAltGrWarnings();
+    }
+    private bool ApplySwitchOutputShortcut()
+    {
+        if (pendingSwitchOutputShortcut is { } chosen)
+        {
+            if (!chosen.IsValid || ShortcutTakenBy(SwitchOutputOwner, chosen) is not null)
+            {
+                RejectShortcut(SwitchOutputRejectedKey, "Output shortcut unchanged", "Choose a valid combination that differs from every other shortcut.");
+                return false;
+            }
+            if (!App.DiagnosticMode && (activeSwitchOutputShortcut != chosen || switchOutputShortcut is null))
+            {
+                if (shortcuts.Replace(switchOutputShortcut, chosen, SwitchOutputPressed) is not { } replacement)
+                {
+                    RejectShortcut(SwitchOutputRejectedKey, "Output shortcut unchanged", $"{ShortcutName(chosen)} is in use. The previous shortcut stays.");
+                    return false;
+                }
+                switchOutputShortcut = replacement;
+            }
+        }
+        else if (switchOutputShortcut is { } registered) { shortcuts.Unregister(registered); switchOutputShortcut = null; }
+        activeSwitchOutputShortcut = pendingSwitchOutputShortcut;
+        ShowShortcutHint(SwitchOutputHintKey, null);
+        DictateNotices.Clear(SwitchOutputTakenKey);
+        return true;
+    }
+    private void SwitchOutputClick(object sender, RoutedEventArgs e) => ChangeRecordingOutput();
+    internal void SwitchOutputPressed()
+    {
+        if (activeSwitchOutputShortcut is not { } shortcut || quitting) return;
+        if (EditingShortcut) { ShowRegisteredInField(shortcut, SwitchOutputOwner); return; }
+        ChangeRecordingOutput();
+    }
+    private void ChangeRecordingOutput()
+    {
+        if (quitting) return;
+        if (dictation.CanSwitchOutput) { dictation.SwitchOutput(); return; }
+        if (updating || preferencesLocked || SettingsFieldBeingTyped() || dictation.IsBusy || pages.MeetingActive || pages.MeetingCapturing)
+        {
+            const string busy = "Output unchanged. Switch between Text and WAV when Private Flow is idle.";
+            if (IsVisible) ShowOutcome(busy);
+            else tray.ShowBalloon(3500, "Private Flow", busy, Forms.ToolTipIcon.Info);
+            return;
+        }
+        SaveDictationAudio.IsChecked = !settings.SaveDictationAudio;
+        StoreChanges();
+        var message = settings.SaveDictationAudio ? "Dictation saves a local WAV and uses its path." : "Dictation produces text.";
+        if (!IsVisible) tray.ShowBalloon(3500, "Private Flow", message, Forms.ToolTipIcon.Info);
+        else ShowOutcome(message);
+    }
+    private void OpenRecordingsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var directory = DictationRecording.OpenFolder(DictationController.RecordingsFolder);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory.FullName) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        { ShowOutcome("Recordings could not be opened. " + ex.Message); }
     }
     private void CaptureMemoShortcut(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (e.Key == Key.Tab) return;
         e.Handled = true;
+        if (e.Key == Key.Escape) { SettingsNavigation.Focus(); return; }
         if (e.Key is Key.Back or Key.Delete)
         {
-            pendingMemoShortcut = null; MemoShortcutBox.Text = MeetingShortcutName(null); ShortcutsNotices.Clear(MemoRejectedKey);
-            ShowShortcutHint(MemoHintKey, "Press Save preferences to remove the memo shortcut.");
+            pendingMemoShortcut = null; MemoShortcutBox.Text = MeetingShortcutName(null);
+            ShowShortcutHint(MemoHintKey, null);
             return;
         }
         if (CaptureProblem(e, out var candidate) is { } problem)
@@ -1159,10 +1516,10 @@ public partial class MainWindow : Window, IDictationView
             ShowShortcutHint(MemoHintKey, null);
             RejectShortcut(MemoRejectedKey, $"{ShortcutName(candidate)} is already in use", $"It is {owner}. Choose a different combination for memos."); return;
         }
-        ShortcutsNotices.Clear(MemoRejectedKey);
+
         pendingMemoShortcut = candidate;
         MemoShortcutBox.Text = ShortcutName(candidate);
-        ShowShortcutHint(MemoHintKey, "Press Save preferences to apply. The previous memo shortcut stays active until then.");
+        ShowShortcutHint(MemoHintKey, null);
         ShowAltGrWarnings();
     }
     // Null when the memo shortcut is registered as shown; otherwise why not, also said under its field.
@@ -1171,24 +1528,24 @@ public partial class MainWindow : Window, IDictationView
         if (pendingMemoShortcut == activeMemoShortcut && (activeMemoShortcut is null || memoShortcut is not null || App.DiagnosticMode)) return null;
         if (pendingMemoShortcut is { } chosen)
         {
-            if (!chosen.IsValid || chosen == activeShortcut || chosen == activeMeetingShortcut || chosen == activeMarkShortcut)
+            if (!chosen.IsValid || chosen == activeShortcut || chosen == activeMeetingShortcut || chosen == activeMarkShortcut || chosen == pendingSwitchOutputShortcut)
             {
-                const string invalid = "It must be valid and differ from the dictation, meeting and mark shortcuts. The previous one stays.";
-                ShortcutsNotices.Report(new(MemoRejectedKey, NoticeKind.Error, "Memo shortcut unchanged", invalid)); return invalid;
+                const string invalid = "It must be valid and differ from the dictation, meeting, mark and output switch shortcuts. The previous one stays.";
+                RejectShortcut(MemoRejectedKey, "Memo shortcut unchanged", invalid); return invalid;
             }
             if (!App.DiagnosticMode)
             {
                 if (shortcuts.Replace(memoShortcut, chosen, MemoShortcutPressed) is not { } replacement)
                 {
                     var taken = $"{ShortcutName(chosen)} is used by another app or reserved. The previous one stays.";
-                    ShortcutsNotices.Report(new(MemoRejectedKey, NoticeKind.Error, "Memo shortcut unchanged", taken)); return taken;
+                    RejectShortcut(MemoRejectedKey, "Memo shortcut unchanged", taken); return taken;
                 }
                 memoShortcut = replacement;
             }
         }
         else if (memoShortcut is { } identifier) { shortcuts.Unregister(identifier); memoShortcut = null; }
         activeMemoShortcut = pendingMemoShortcut;
-        ShowShortcutHint(MemoHintKey, null); ShortcutsNotices.Clear(MemoRejectedKey); DictateNotices.Clear(MemoShortcutTakenKey);
+        ShowShortcutHint(MemoHintKey, null); DictateNotices.Clear(MemoShortcutTakenKey);
         return null;
     }
     private static ActivationShortcut? SavedMeetingShortcut(Settings source) => SavedOptionalShortcut(source.MeetingShortcutModifiers, source.MeetingShortcutKey);
@@ -1200,24 +1557,24 @@ public partial class MainWindow : Window, IDictationView
         if (pendingMeetingShortcut == activeMeetingShortcut && (activeMeetingShortcut is null || meetingShortcut is not null || App.DiagnosticMode)) return null;
         if (pendingMeetingShortcut is { } chosen)
         {
-            if (!chosen.IsValid || chosen == activeShortcut || chosen == pendingMarkShortcut || chosen == pendingMemoShortcut)
+            if (!chosen.IsValid || chosen == activeShortcut || chosen == pendingMarkShortcut || chosen == pendingMemoShortcut || chosen == pendingSwitchOutputShortcut)
             {
-                const string invalid = "It must be valid and differ from the dictation, mark and memo shortcuts. The previous one stays.";
-                ShortcutsNotices.Report(new(MeetingRejectedKey, NoticeKind.Error, "Meeting shortcut unchanged", invalid)); return invalid;
+                const string invalid = "It must be valid and differ from the dictation, mark, memo and output switch shortcuts. The previous one stays.";
+                RejectShortcut(MeetingRejectedKey, "Meeting shortcut unchanged", invalid); return invalid;
             }
             if (!App.DiagnosticMode)
             {
                 if (shortcuts.Replace(meetingShortcut, chosen, MeetingShortcutPressed) is not { } replacement)
                 {
                     var taken = $"{ShortcutName(chosen)} is used by another app or reserved. The previous one stays.";
-                    ShortcutsNotices.Report(new(MeetingRejectedKey, NoticeKind.Error, "Meeting shortcut unchanged", taken)); return taken;
+                    RejectShortcut(MeetingRejectedKey, "Meeting shortcut unchanged", taken); return taken;
                 }
                 meetingShortcut = replacement;
             }
         }
         else if (meetingShortcut is { } identifier) { shortcuts.Unregister(identifier); meetingShortcut = null; }
         activeMeetingShortcut = pendingMeetingShortcut;
-        ShowShortcutHint(MeetingHintKey, null); ShortcutsNotices.Clear(MeetingRejectedKey); pages.MeetingNotices.Clear(MeetingShortcutTakenKey);
+        ShowShortcutHint(MeetingHintKey, null); pages.MeetingNotices.Clear(MeetingShortcutTakenKey);
         return null;
     }
     // Null when the mark shortcut is registered as shown; otherwise why not, also said under its field.
@@ -1226,24 +1583,24 @@ public partial class MainWindow : Window, IDictationView
         if (pendingMarkShortcut == activeMarkShortcut && (activeMarkShortcut is null || markShortcut is not null || App.DiagnosticMode)) return null;
         if (pendingMarkShortcut is { } chosen)
         {
-            if (!chosen.IsValid || chosen == activeShortcut || chosen == activeMeetingShortcut || chosen == pendingMemoShortcut)
+            if (!chosen.IsValid || chosen == activeShortcut || chosen == activeMeetingShortcut || chosen == pendingMemoShortcut || chosen == pendingSwitchOutputShortcut)
             {
-                const string invalid = "It must be valid and differ from the dictation, meeting and memo shortcuts. The previous one stays.";
-                ShortcutsNotices.Report(new(MarkRejectedKey, NoticeKind.Error, "Mark shortcut unchanged", invalid)); return invalid;
+                const string invalid = "It must be valid and differ from the dictation, meeting, memo and output switch shortcuts. The previous one stays.";
+                RejectShortcut(MarkRejectedKey, "Mark shortcut unchanged", invalid); return invalid;
             }
             if (!App.DiagnosticMode)
             {
                 if (shortcuts.Replace(markShortcut, chosen, MarkShortcutPressed) is not { } replacement)
                 {
                     var taken = $"{ShortcutName(chosen)} is used by another app or reserved. The previous one stays.";
-                    ShortcutsNotices.Report(new(MarkRejectedKey, NoticeKind.Error, "Mark shortcut unchanged", taken)); return taken;
+                    RejectShortcut(MarkRejectedKey, "Mark shortcut unchanged", taken); return taken;
                 }
                 markShortcut = replacement;
             }
         }
         else if (markShortcut is { } identifier) { shortcuts.Unregister(identifier); markShortcut = null; }
         activeMarkShortcut = pendingMarkShortcut;
-        ShowShortcutHint(MarkHintKey, null); ShortcutsNotices.Clear(MarkRejectedKey); pages.MeetingNotices.Clear(MarkShortcutTakenKey);
+        ShowShortcutHint(MarkHintKey, null); pages.MeetingNotices.Clear(MarkShortcutTakenKey);
         return null;
     }
     // Null when the dictation shortcut is registered as shown; otherwise why not, also said under its field.
@@ -1254,24 +1611,29 @@ public partial class MainWindow : Window, IDictationView
         if (pendingShortcut.Problem is { } problem)
         {
             var refused = $"{ShortcutName(pendingShortcut)}: {problem}";
-            ShortcutsNotices.Report(new(DictationRejectedKey, NoticeKind.Error, "Dictation shortcut unchanged", refused)); return refused;
+            RejectShortcut(DictationRejectedKey, "Dictation shortcut unchanged", refused); return refused;
         }
         if (pendingShortcut == activeShortcut && dictationShortcut is not null) return null;
         if (shortcuts.Replace(dictationShortcut, pendingShortcut, DictationShortcutPressed) is not { } replacement)
         {
             var taken = $"{ShortcutName(pendingShortcut)} is used by another app or reserved. Your previous shortcut stays.";
-            ShortcutsNotices.Report(new(DictationRejectedKey, NoticeKind.Error, "Dictation shortcut unchanged", taken)); return taken;
+            RejectShortcut(DictationRejectedKey, "Dictation shortcut unchanged", taken); return taken;
         }
-        dictationShortcut = replacement; ShortcutsNotices.Clear(DictationRejectedKey); DictateNotices.Clear(DictationShortcutTakenKey);
+        dictationShortcut = replacement; DictateNotices.Clear(DictationShortcutTakenKey);
         activeShortcut = pendingShortcut;
         ShowShortcutHint(DictationHintKey, null);
         return null;
     }
     // After a failed write the registered shortcuts return to the stored ones, as every other value stays stored.
-    private void RestoreShortcuts(ActivationShortcut dictationBefore, ActivationShortcut? meetingBefore, ActivationShortcut? markBefore, ActivationShortcut? memoBefore)
+    private void RestoreShortcuts(ActivationShortcut dictationBefore, ActivationShortcut? meetingBefore, ActivationShortcut? markBefore, ActivationShortcut? memoBefore, ActivationShortcut? switchBefore)
     {
         if (!App.DiagnosticMode)
         {
+            if (activeSwitchOutputShortcut != switchBefore)
+            {
+                if (switchBefore is { } change) switchOutputShortcut = shortcuts.Replace(switchOutputShortcut, change, SwitchOutputPressed);
+                else if (switchOutputShortcut is { } identifier) { shortcuts.Unregister(identifier); switchOutputShortcut = null; }
+            }
             if (activeMemoShortcut != memoBefore)
             {
                 if (memoBefore is { } memo) memoShortcut = shortcuts.Replace(memoShortcut, memo, MemoShortcutPressed);
@@ -1289,6 +1651,7 @@ public partial class MainWindow : Window, IDictationView
                 else if (markShortcut is { } identifier) { shortcuts.Unregister(identifier); markShortcut = null; }
             }
         }
+        activeSwitchOutputShortcut = switchBefore;
         activeShortcut = dictationBefore; activeMeetingShortcut = meetingBefore; activeMarkShortcut = markBefore; activeMemoShortcut = memoBefore;
     }
     private void OnClosing(object? sender, CancelEventArgs e)
@@ -1476,7 +1839,7 @@ public partial class MainWindow : Window, IDictationView
     {
         if (dictation.LastResult is not { } lastResult) { DictateNotices.Report(new(NothingRecoveredKey, NoticeKind.Note, "Nothing to recover", "No result in memory yet.")); OpenPage("Dictate"); return; }
         Original.Text = lastResult.Original; Transcript.Text = lastResult.Final;
-        Diff.Text = TextDifference.Describe(lastResult.Original, lastResult.Final);
+        ShowComparison(lastResult.Original, lastResult.Final);
         dictation.ShowNotices(lastResult);
         DictateNotices.Clear(NothingRecoveredKey);
         Status.Text = "Recovered latest result from memory."; OpenPage("Dictate");
@@ -1504,7 +1867,7 @@ internal sealed class MemoRow(VoiceMemo memo)
 {
     public VoiceMemo Memo { get; } = memo;
     public string Text => Memo.Text;
-    public string When => Memo.Created.ToLocalTime().ToString("g");
+    public string When => MeetingHistory.When(Memo.Created, DateTimeOffset.Now);
     public string CopyName => $"Copy the memo of {When}";
     public string DeleteName => $"Delete the memo of {When}";
 }

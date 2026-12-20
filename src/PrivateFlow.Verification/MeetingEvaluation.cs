@@ -89,6 +89,14 @@ internal sealed record ScenarioReport(string Name, string Description, double Se
     public FinalPassSteps? FinalPassSteps { get; init; }
     public IReadOnlyList<FinishReport>? Finishes { get; init; }
     public AttributionSummary? SpeakerAttribution { get; init; }
+    // The model that finished the final pass (or the oracle), the model it fell back from and its fewest beams (0 for the oracle), as the
+    // meeting record keeps them: a pass that fell back or decoded with fewer beams for lack of GPU memory gives other accuracy.
+    public string FinalPassModel { get; init; } = "";
+    public string FinalPassFallback { get; init; } = "";
+    public int FinalPassBeams { get; init; }
+    // The bytes of the meeting's audio chunks, as a meeting that keeps its audio stores them, and of its folder once finished.
+    public long AudioBytes { get; init; }
+    public long ArchiveBytes { get; init; }
 }
 internal sealed record FinishReport(double StopToSavedSeconds, double FinalPassSeconds, FinalPassSteps? Steps);
 // Mode "final" scores what the app keeps: the live preview, then the final pass. "oracle" transcribes every reference utterance
@@ -220,7 +228,10 @@ internal static class MeetingEvaluation
         {
             // The oracle uses the model the final pass would use, so the two compare on the same recognizer.
             if (evaluation.Mode == "oracle")
-                return (await MeetingTranscriber.WithFinalModelAsync(settings, (session, _) => OracleAsync(scenario, placed, channels, document, session, clipped), CancellationToken.None)).Result;
+            {
+                var (oracle, model) = await MeetingTranscriber.WithFinalModelAsync(settings, (session, _) => OracleAsync(scenario, placed, channels, document, session, clipped), CancellationToken.None);
+                return oracle with { FinalPassModel = model.Name, FinalPassFallback = model.Fallback };
+            }
             // The same cuts, chunk files, transcription call and Append as a live meeting.
             var chunks = new List<(MeetingChunk Chunk, int Index)>();
             foreach (var (channel, samples) in channels)
@@ -234,6 +245,7 @@ internal static class MeetingEvaluation
                 }
             }
             archive.Save(document);
+            var audioBytes = document.Chunks.Sum(chunk => new FileInfo(archive.ChunkPath(document.Id, chunk.File)).Length);
             using (gpu.Measure("preview", "greedy", SpeechSetup.ModelName(settings.ModelPath)))
                 foreach (var (chunk, index) in chunks.OrderBy(entry => entry.Chunk.Offset).ThenBy(entry => entry.Chunk.Channel == "mic" ? 0 : 1))
                 {
@@ -275,7 +287,9 @@ internal static class MeetingEvaluation
             return Score(scenario, placed, channels, saved, runWindows, Median(finishes.Select(finish => finish.FinalPassSeconds)), clipped, findability: true) with
             {
                 Preview = preview, StopToSavedSeconds = Median(finishes.Select(finish => finish.StopToSavedSeconds)),
-                FinalPassSteps = FinalPassTimeline.Median(finishes.Select(finish => finish.Steps).OfType<FinalPassSteps>().ToArray()), Finishes = finishes.Count > 1 ? finishes : null
+                FinalPassSteps = FinalPassTimeline.Median(finishes.Select(finish => finish.Steps).OfType<FinalPassSteps>().ToArray()), Finishes = finishes.Count > 1 ? finishes : null,
+                FinalPassModel = saved.TranscriptModel, FinalPassFallback = saved.ModelFallback, FinalPassBeams = saved.TranscriptBeams, AudioBytes = audioBytes,
+                ArchiveBytes = Directory.EnumerateFiles(archive.DirectoryFor(document.Id), "*", SearchOption.AllDirectories).Sum(file => new FileInfo(file).Length)
             };
         }
         finally { archive.Delete(document.Id); }

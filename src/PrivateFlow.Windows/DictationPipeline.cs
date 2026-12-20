@@ -4,7 +4,7 @@ namespace PrivateFlow.Windows;
 
 // GpuMemoryNote says that GPU memory was low while this dictation was recognized; the controller adds it, as recovering the result later
 // must show its own note, not the current memory.
-internal sealed record DictationResult(string Original, string Final, string? Notice, string? GpuMemoryNote = null);
+internal sealed record DictationResult(string Original, string Final, string? Notice, string? GpuMemoryNote = null, string? ApiHost = null);
 internal static class DictationPipeline
 {
     public const string PolishCancelled = "the polish was cancelled.";
@@ -21,7 +21,7 @@ internal static class DictationPipeline
         var prepared = new PreparedDictation(raw, settings.Corrections, settings.Snippets, settings.Language,
             settings.LiteralMode, settings.SpokenFormatting, settings.TechnicalMode);
         var clean = TextCleanup.RemoveFillers(prepared.Text);
-        string? note = null;
+        string? note = null, apiHost = null;
         var result = clean;
         // Literal mode keeps the words as spoken, so no rewrite applies the speaker's self-corrections to them.
         if (settings.OutputStyle is OutputStyle.Concise or OutputStyle.LocalPolish && !settings.LiteralMode && !string.IsNullOrWhiteSpace(clean))
@@ -36,7 +36,7 @@ internal static class DictationPipeline
                 if (sent.Length > 12000) throw new InvalidOperationException("Long transcript uses Clean; select smaller sections for rewriting.");
                 // Only the opt-in Concise style may send transcript text to the API, never audio; failures use Clean.
                 result = settings.OutputStyle == OutputStyle.Concise
-                    ? await ConciseRewriter.RewriteAsync(sent, settings, polish.Token)
+                    ? await ConciseRewriter.RewriteAsync(sent, settings, polish.Token, sending: host => apiHost = host)
                     : await LocalRewriter.RewriteAsync(sent, settings, waiting, polish.Token, waitEnded);
                 if (!prepared.PreservesSnippets(result)) throw new InvalidOperationException("Rewrite changed a snippet.");
                 if (!prepared.PreservesCode(result)) throw new InvalidOperationException("Rewrite changed dictated code.");
@@ -50,6 +50,6 @@ internal static class DictationPipeline
         token.ThrowIfCancellationRequested();
         // Layout last, before code and snippet bodies return: those stay exactly as written and stored.
         if (settings.SpokenFormatting && !settings.LiteralMode) result = SpokenFormatting.Email(result, prepared.Text);
-        return new(raw, prepared.Restore(prepared.WithCode(result)), note);
+        return new(raw, prepared.Restore(prepared.WithCode(result)), note, ApiHost: apiHost);
     }
 }

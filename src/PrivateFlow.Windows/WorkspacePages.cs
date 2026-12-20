@@ -17,10 +17,10 @@ using Binding = System.Windows.Data.Binding;
 namespace PrivateFlow.Windows;
 
 internal sealed record WorkspacePage(FrameworkElement Content, UIElement? Actions);
-// The control of the settings of PreferenceSections.Table it names, whose shown values wait for Save preferences: Show shows a settings
-// object's values, Read writes the shown ones into a copy. A dictation's copy takes the shown values of controls ForDictation only. Locked
-// are disabled while a dictation or a file transcription runs; the controls of the workspace pages are locked with their page instead.
-internal sealed record PreferenceControl(string[] Names, Action<Settings> Show, Action<Settings> Read, bool ForDictation = false, params UIElement[] Locked);
+// The control of the settings of PreferenceSections.Table it names, whose shown values are stored as they change: Show shows a settings
+// object's values, Read writes the shown ones into a copy. Locked are disabled while a dictation or a file transcription runs; the
+// controls of the workspace pages are locked with their page instead.
+internal sealed record PreferenceControl(string[] Names, Action<Settings> Show, Action<Settings> Read, params UIElement[] Locked);
 
 // Corrections and snippets, profiles, meetings, their history and settings, and the speech engine, shown as pages of the main window
 // and sections of its settings popup.
@@ -74,7 +74,7 @@ internal sealed partial class WorkspacePages : IDisposable
     // setupInstalled hears that a setup installed something and its paths are stored. openSettings opens a
     // section of the settings popup by its title.
     public WorkspacePages(Window owner, Settings settings, MicrophoneDevices devices, System.Windows.Controls.ComboBox microphones, System.Windows.Controls.ComboBox playbackDevices, Action setupInstalled, Func<DictationResult> editor,
-        Action<string> report, NoticeBoard board, Action<string, bool>? notify = null, Action? openMeetings = null, Action? openShortcutSettings = null, Action<string>? openSettings = null)
+        Action<string> report, NoticeBoard board, Action<string, bool>? notify = null, Action? openMeetings = null, Action? openShortcutSettings = null, Action<string>? openSettings = null, Action? openHistory = null)
     {
         board.Add(librariesNotices.Notices, "Vocabulary"); board.Add(profilesNotices.Notices, MainWindow.ProfilesTitle); board.Add(speechNotices.Notices, MainWindow.SpeechRecognitionTitle);
         board.Add(modelsNotices.Notices, MainWindow.ModelsTitle);
@@ -88,12 +88,12 @@ internal sealed partial class WorkspacePages : IDisposable
         var notesModel = ModelList.Find(ModelCatalogue.NotesModel);
         var notesInstall = new NotesModelInstall(Offer(notesModel, MeetingsPanel.NotesInstallLabel, false), Offer(notesModel, MeetingsPanel.NotesInstallLabel, false),
             () => installingKey == ModelCatalogue.NotesModel, () => notesInstallFailure);
-        meetings = new(settings, devices, microphones, playbackDevices, report, notesInstall, notify, openMeetings, openShortcutSettings, () => this.openSettings(MainWindow.ModelsTitle), board: board);
+        meetings = new(settings, devices, microphones, playbackDevices, report, notesInstall, notify, openMeetings, openShortcutSettings, () => this.openSettings(MainWindow.ModelsTitle), board, openHistory);
         meetings.Ended += () => OperationEnded?.Invoke();
         meetings.OtherOperation = () => busy || removing;
         meetings.RecordingChanged += RefreshModels;
         Meetings = Track(new WorkspacePage(meetings, null));
-        History = Track(new WorkspacePage(meetings.History, meetings.HistorySearch));
+        History = Track(new WorkspacePage(meetings.History, null));
         MeetingSettings = Track(meetings.MeetingSettings);
         SpeechEngine = Track(BuildSpeechEngine());
         Models = BuildModels();
@@ -101,6 +101,7 @@ internal sealed partial class WorkspacePages : IDisposable
         meetings.PreferenceChanged += Changed;
         meetings.PreferenceChanged += FollowNotesModelOffers;
     }
+    public Action? BeforeMeetingStart { set => meetings.BeforeStart = value; }
     private void Changed() => PreferenceChanged?.Invoke();
     public IReadOnlyList<PreferenceControl> PreferenceControls => preferenceControls;
     public void PreferencesStored(IReadOnlyList<string> changed) { foreach (var stored in preferencesStored) stored(changed); }
@@ -113,12 +114,16 @@ internal sealed partial class WorkspacePages : IDisposable
     public WorkspacePage MeetingSettings { get; }
     public FrameworkElement SystemAudioColorChoice => meetings.SystemAudioColorChoice;
     public WorkspacePage SpeechEngine { get; }
+    public string? ActiveNotesHost => meetings.ActiveNotesHost;
+    public bool WritingThroughApi => meetings.WritingThroughApi;
+    public event Action WriterChanged { add => meetings.WriterChanged += value; remove => meetings.WriterChanged -= value; }
     public bool MeetingActive => meetings.IsRecording;
     public bool MeetingCapturing => meetings.IsCapturing;
     public bool HasUnsavedTranscriptEdits => meetings.HasUnsavedEdits();
     public Task<bool> SettleUnsavedTranscriptEditsAsync(Action showRefusal) => meetings.SettleUnsavedEditsAsync(showRefusal);
     // A model being removed is an operation as a setup is: dictation, the meeting shortcut, an update and Quit wait for it.
     public bool OperationActive => meetings.IsRecording || busy || removing;
+    public event Action<string?> RecordingClock { add => meetings.RecordingClock += value; remove => meetings.RecordingClock -= value; }
     public event Action<bool> MeetingCaptureChanged { add => meetings.CaptureChanged += value; remove => meetings.CaptureChanged -= value; }
     public MeetingShortcutDecision PressMeetingShortcut(bool dictationActive) => meetings.PressShortcut(dictationActive, busy || removing);
     public Func<bool> Updating { set => meetings.Updating = value; }
@@ -176,7 +181,7 @@ internal sealed partial class WorkspacePages : IDisposable
     private void Report(string message) => report(message);
 
     // Row controls share one right-aligned column so their left edges line up.
-    internal const double ControlWidth = 300;
+    internal const double ControlWidth = 262;
     internal static T Theme<T>(string key) => (T)System.Windows.Application.Current.FindResource(key);
     internal static Style Theme(string key) => Theme<Style>(key);
     internal static ScrollViewer Page(params UIElement[] content)
@@ -193,6 +198,12 @@ internal sealed partial class WorkspacePages : IDisposable
     }
     internal static TextBlock SectionDescription(string text) => new() { Text = text, Style = Theme("SectionDescription") };
     internal static TextBlock Description(string text) => new() { Text = text, Style = Theme("RowDescription") };
+    // A choice's title with the mark that says whether it keeps audio and text on this PC or sends text to the API.
+    internal static StackPanel MarkedTitle(string title, bool sendsToApi) => new()
+    {
+        Orientation = System.Windows.Controls.Orientation.Horizontal,
+        Children = { new TextBlock { Text = title, Style = Theme("RowTitle") }, new System.Windows.Shapes.Path { Style = Theme(sendsToApi ? "GoesToApiMark" : "StaysOnThisPcMark") } }
+    };
     internal static Border Card(params Border[] rows)
     {
         var stack = new StackPanel();
@@ -265,25 +276,45 @@ internal sealed partial class WorkspacePages : IDisposable
         foreach (var button in buttons) { button.Margin = new(8, 0, 0, 0); panel.Children.Add(button); }
         return panel;
     }
-    // The large line above a composer, with the shortcut as key caps: "Press [Ctrl] [Alt] [Space] to dictate".
+    internal static string Elapsed(double seconds)
+    {
+        var time = TimeSpan.FromSeconds(seconds);
+        return (int)time.TotalMinutes + time.ToString(@"\:ss");
+    }
+    internal static void KeyHintAppend(WrapPanel hint, string key, string after)
+    {
+        hint.Children.Add(new Border { Style = Theme("Keycap"), Child = new TextBlock { Text = key, FontSize = 12, FontWeight = FontWeights.SemiBold } });
+        hint.Children.Add(new TextBlock { Text = after, Style = Theme("HintWords") });
+        AutomationProperties.SetName(hint, $"{AutomationProperties.GetName(hint)} {key} {after}");
+    }
     internal static void KeyHint(WrapPanel hint, string before, IReadOnlyList<string> keys, string after)
     {
         hint.Children.Clear();
-        hint.Children.Add(new TextBlock { Text = before, Style = Theme("HintWords") });
-        foreach (var key in keys) hint.Children.Add(new Border { Style = Theme("Keycap"), Child = new TextBlock { Text = key, FontSize = 20, FontWeight = FontWeights.SemiBold } });
+        if (before.Length > 0) hint.Children.Add(new TextBlock { Text = before, Style = Theme("HintWords") });
+        foreach (var key in keys) hint.Children.Add(new Border { Style = Theme("Keycap"), Child = new TextBlock { Text = key, FontSize = 12, FontWeight = FontWeights.SemiBold } });
         if (after.Length > 0) hint.Children.Add(new TextBlock { Text = after, Style = Theme("HintWords") });
         AutomationProperties.SetName(hint, string.Join(" ", new[] { before, string.Join(" + ", keys), after }.Where(part => part.Length > 0)));
     }
     // A chip under a composer: its icon, the current choice and a chevron; Choices opens its menu.
-    internal static Button Chip(string icon, string name, TextBlock label)
+    internal static Button Chip(string caption, string name, TextBlock label)
     {
         var content = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
-        content.Children.Add(new System.Windows.Shapes.Path { Style = Theme("Icon"), Data = Theme<System.Windows.Media.Geometry>(icon), Margin = new(0, 0, 7, 0) });
+        content.Children.Add(new TextBlock { Text = caption, Foreground = Theme<System.Windows.Media.Brush>("Muted"), Margin = new(0, 0, 6, 0) });
         label.MaxWidth = 220; label.TextTrimming = TextTrimming.CharacterEllipsis; content.Children.Add(label);
         content.Children.Add(new System.Windows.Shapes.Path { Style = Theme("ChipChevron") });
         var chip = new Button { Style = Theme("Chip"), Content = content, ToolTip = name };
         AutomationProperties.SetName(chip, name);
         return chip;
+    }
+    internal static System.Windows.Controls.MenuItem PrivacyChoice(string title, string description, bool api, bool selected, Action choose)
+    {
+        var header = Stack(MarkedTitle(title, api), Description(description));
+        header.Width = 260;
+        var item = new System.Windows.Controls.MenuItem { Header = header, IsChecked = selected };
+        AutomationProperties.SetName(item, title);
+        AutomationProperties.SetHelpText(item, description);
+        item.Click += (_, _) => choose();
+        return item;
     }
     internal static void Choices(FrameworkElement chip, IEnumerable<(string Header, bool Selected, Action Choose)> choices)
     {
@@ -444,7 +475,7 @@ internal sealed partial class WorkspacePages : IDisposable
         profiles.CollectionChanged += (_, _) => Changed();
         grid.CellEditEnding += (_, _) => ChangedLater();
         var details = Card(
-            Row("Shortcut", "Click the field and press a shortcut. Backspace removes it. Save preferences registers the keys.", shortcut),
+            Row("Shortcut", "Click the field and press a shortcut. Backspace removes it.", shortcut),
             Row("Paste into the selected field", "Matching by application keeps an explicit opt-out.", ProfileToggle("Profile pastes automatically", "AutoInsert")),
             Row("Spoken formatting", null, ProfileToggle("Profile spoken formatting", "Formatting")),
             Row("Protect technical text", "Also turns on the code commands, such as camel case and open paren.", ProfileToggle("Profile protects technical text", "Technical")),
@@ -512,7 +543,7 @@ internal sealed partial class WorkspacePages : IDisposable
                 (File.Exists(settings.MeetingModelPath) ? $", meetings and files finished with {SpeechSetup.ModelName(settings.MeetingModelPath)}" : "") +
                 (settings.SpeechPathsCustom ? ", from paths entered by hand. Apply replaces them." : ".");
             if (Differs(backend, settings.SpeechBackend) || Differs(model, settings.SpeechModel))
-                speechNotices.Raise(new(ChoiceNotAppliedKey, NoticeKind.Note, "Not applied yet", "The processor or model chosen above is used once you press Apply; Save preferences does not set it up."));
+                speechNotices.Raise(new(ChoiceNotAppliedKey, NoticeKind.Note, "Not applied yet", "The processor or model chosen above is used once you press Apply; nothing else sets it up."));
             else speechNotices.Clear(ChoiceNotAppliedKey);
         }
         backend.SelectionChanged += (_, _) => ShowInUse(); model.SelectionChanged += (_, _) => ShowInUse();

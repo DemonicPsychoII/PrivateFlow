@@ -38,7 +38,7 @@ PULL_REQUEST_REFERENCE = re.compile(r'(?<![\w&#/])#\d+(?!\w)')
 # a change to any of them is a change to the shipped app, which takes the next version number.
 SHIPPED_PATHS = ('src/PrivateFlow.Windows/', 'src/PrivateFlow.Core/', 'assets/', 'Directory.Build.props', 'global.json', 'README.md', 'LICENSE',
                  'THIRD_PARTY_NOTICES.md', 'scripts/setup-engine.ps1', 'scripts/setup-rewrite.ps1', 'scripts/settings-file.ps1', 'scripts/runtime-archives.ps1', 'scripts/models.json',
-                 'scripts/install.ps1', 'scripts/uninstall.ps1')
+                 'scripts/install.ps1', 'scripts/uninstall.ps1', 'scripts/Install Private Flow.cmd')
 # The section of changes merged since the last version, numbered when a change to the shipped app is merged (assign-version).
 NEXT_HEADING = re.compile(r'# Private Flow next(?![\w.])(.*)')
 NUMBERED_HEADING = re.compile(r'# Private Flow v?(\d+)\.(\d+)\.(\d+)(?![\d.])')
@@ -196,7 +196,7 @@ def inventory_text(app, version):
             raise ValueError(f'{relative} is a link; the package must hold only plain files.')
         if path.is_dir() or relative == INVENTORY_NAME:
             continue
-        if not INVENTORY_PATH.fullmatch(relative) or '..' in relative.split('/'):
+        if (relative != "Install Private Flow.cmd" and not INVENTORY_PATH.fullmatch(relative)) or '..' in relative.split('/'):
             raise ValueError(f'{relative} has a name the inventory does not allow.')
         files.append({'path': relative, 'size': path.stat().st_size, 'sha256': file_sha256(path)})
     if not any(file['path'] == 'PrivateFlow.exe' for file in files):

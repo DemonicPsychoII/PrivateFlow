@@ -9,6 +9,16 @@ static class MeetingArchiveChecks
         try
         {
             var archive = new MeetingArchive(archiveRoot);
+            var staging = Directory.CreateDirectory(Path.Combine(archiveRoot, ".restore-" + Guid.NewGuid().ToString("N"))).FullName;
+            File.WriteAllBytes(Path.Combine(staging, "mic-000000.wav"), [1]);
+            File.WriteAllBytes(Path.Combine(staging, "mark-001.png"), [2]);
+            using (File.Create(staging + ".lock"))
+            {
+                archive.CleanInterruptedRestores();
+                Check(Directory.Exists(staging), "startup leaves an active restore alone");
+            }
+            archive.CleanInterruptedRestores();
+            Check(!Directory.Exists(staging) && !File.Exists(staging + ".lock"), "startup removes abandoned restore audio and pictures");
             var meeting = new MeetingDocument { Title = "Build review", Ended = DateTimeOffset.UtcNow.AddDays(-31), Status = "Complete", Segments = [new() { Start = 42, End = 45, Speaker = "Alex", Text = "We agreed the voltage must remain 42 V." }] };
             archive.Save(meeting); var loaded = archive.Load(meeting.Id);
             Check(loaded.Segments[0].Text == meeting.Segments[0].Text, "durable meeting manifest roundtrip preserves evidence");
@@ -22,9 +32,77 @@ static class MeetingArchiveChecks
             try
             {
                 File.WriteAllText(backup, "previous backup");
+                var residual = archive.ChunkPath(meeting.Id, "mic-000000.wav");
+                File.WriteAllBytes(residual, [1, 2, 3]);
                 archive.Export(meeting.Id, backup);
+                using (var inspected = System.IO.Compression.ZipFile.OpenRead(backup))
+                    Check(inspected.GetEntry("mic-000000.wav") is null, "pending cleanup cannot export a completed meeting's unretained audio");
                 using (var zip = System.IO.Compression.ZipFile.OpenRead(backup))
                     Check(zip.GetEntry("meeting.json") is not null, "confirmed backup overwrite produces a valid archive");
+                var restored = archive.Restore(backup);
+                Check(restored.Id != meeting.Id && archive.Load(restored.Id).Segments.Single().Text == loaded.Segments.Single().Text
+                    && archive.AudioBytes(restored.Id) == 0, "restoring a private backup leaves its original untouched");
+                archive.Delete(restored.Id);
+                using (var locked = File.Open(residual, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    var second = new MeetingDocument { Status = "Complete" };
+                    archive.Save(second);
+                    var other = archive.ChunkPath(second.Id, "mic-000000.wav");
+                    File.WriteAllBytes(other, [1]);
+                    archive.DeleteLeftoverAudio([loaded, second]);
+                    Check(!File.Exists(other) && (!OperatingSystem.IsWindows() || loaded.CleanupPending), "locked audio warns without blocking cleanup of another meeting");
+                    archive.Delete(second.Id);
+                }
+                archive.DeleteLeftoverAudio([loaded]);
+                Check(!loaded.CleanupPending && !File.Exists(residual), "cleanup retry removes released audio");
+                loaded.Marks.Add(new() { Time = 42 });
+                loaded.RetainAudio = true;
+                loaded.Chunks.Add(new() { File = "mic-000000.wav", Channel = "mic", Duration = 0.1 });
+                var row = loaded.Segments[0].Id;
+                loaded.WrittenNotes = new() { Text = "Saved notes", Model = "local", Transcript = loaded.Segments[0].Text, Actions = [new("Verify", null, null, [row])] };
+                loaded.DoneActionItems.Add(new() { Text = "Verify", Rows = [row] });
+                using (var writer = new NAudio.Wave.WaveFileWriter(residual, new NAudio.Wave.WaveFormat(16000, 16, 1))) writer.WriteSamples(new float[1600], 0, 1600);
+                archive.Save(loaded);
+                var previousLanguages = loaded.Languages;
+                foreach (var failure in new Exception[] { new IOException("Disk full fixture"), new OperationCanceledException() })
+                {
+                    try
+                    {
+                        archive.CompleteAsync(loaded, () =>
+                        {
+                            loaded.Languages = "es";
+                            loaded.Segments.Clear();
+                            loaded.WrittenNotes = null;
+                            loaded.DoneActionItems.Clear();
+                            throw failure;
+                        }).GetAwaiter().GetResult();
+                    }
+                    catch (Exception caught) when (ReferenceEquals(caught, failure)) { }
+                    Check(new[] { loaded, archive.Load(loaded.Id) }.All(saved => saved.Languages == previousLanguages
+                        && saved.Segments.Single().Speaker == "Alex" && saved.WrittenNotes?.Text == "Saved notes" && saved.DoneActionItems.Count == 1),
+                        "a cancelled or failed final pass preserves languages, speakers, notes and completion marks");
+                }
+                archive.Export(loaded.Id, backup);
+                var intact = File.ReadAllBytes(backup);
+                File.Move(residual, residual + ".held");
+                try { archive.Export(loaded.Id, backup); Check(false, "missing retained WAV rejects overwrite"); }
+                catch (InvalidDataException) { Check(intact.SequenceEqual(File.ReadAllBytes(backup)), "missing retained WAV leaves previous backup intact"); }
+                File.Move(residual + ".held", residual);
+                using (var damaged = System.IO.Compression.ZipFile.Open(backup, System.IO.Compression.ZipArchiveMode.Update))
+                    damaged.GetEntry("mic-000000.wav")!.Delete();
+                try { archive.Restore(backup); Check(false, "missing retained WAV rejects restore"); }
+                catch (InvalidDataException) { Check(archive.List().Count == 1, "incomplete audio cannot restore a partial meeting"); }
+                File.WriteAllBytes(backup, intact);
+                restored = archive.Load(archive.Restore(backup).Id);
+                Check(restored.Marks.Single().Time == 42 && restored.WrittenNotes?.Text == "Saved notes" && restored.DoneActionItems.Single().Text == "Verify"
+                    && archive.AudioBytes(restored.Id) > 0, "a backup restores marks, completed actions, written notes and retained audio");
+                archive.Delete(restored.Id);
+                try { archive.Restore(backup, new CancellationToken(true)); Check(false, "cancelled restore refused"); }
+                catch (OperationCanceledException) { Check(archive.List().Count == 1 && !Directory.EnumerateDirectories(archiveRoot, ".restore-*").Any(), "cancelled restore leaves no meeting or staging folder"); }
+                using (var zip = System.IO.Compression.ZipFile.Open(backup, System.IO.Compression.ZipArchiveMode.Update))
+                    zip.CreateEntry("../escaped.wav");
+                try { archive.Restore(backup); Check(false, "unsafe backup refused"); }
+                catch (InvalidDataException) { Check(archive.List().Count == 1, "invalid backup creates no new meeting"); }
                 var previous = File.ReadAllBytes(backup);
                 try { archive.Export(Guid.NewGuid().ToString("N"), backup); Check(false, "missing source rejects backup export"); }
                 catch (IOException) { Check(previous.SequenceEqual(File.ReadAllBytes(backup)), "failed export preserves previous backup"); }
@@ -36,9 +114,14 @@ static class MeetingArchiveChecks
                 var damaged = new MeetingDocument(); archive.Save(damaged);
                 File.WriteAllText(Path.Combine(archive.DirectoryFor(damaged.Id), "meeting.json"), "{\"Id\":\"" + damaged.Id + "\"," + badJson + "}");
                 Reject(() => archive.Load(damaged.Id), "damaged manifest is rejected with a validation error");
-                Check(archive.List().Single().Id == meeting.Id, "damaged manifest does not hide valid meetings");
+                Check(archive.List(out var unreadable).Single().Id == meeting.Id && unreadable == 1, "damaged manifest does not hide valid meetings");
                 archive.Delete(damaged.Id);
             }
+            var cutoff = DateTimeOffset.UtcNow;
+            var candidates = archive.Expired(30, cutoff);
+            var later = new MeetingDocument { Status = "Complete", Ended = cutoff.AddDays(-35) };
+            archive.Save(later);
+            Check(archive.DeleteConfirmed(candidates, 30, cutoff) == 1 && archive.List().Single().Id == later.Id, "retention deletes only the set shown before confirmation");
             var incomplete = new MeetingDocument { Status = "Interrupted", Ended = DateTimeOffset.UtcNow.AddDays(-40) }; archive.Save(incomplete);
             Check(archive.DeleteExpired(30, DateTimeOffset.UtcNow) == 1 && archive.List().Single().Id == incomplete.Id, "retention deletes only completed expired entries and preserves recovery");
             Check(MeetingArchive.DescribeUnfinished(new MeetingDocument { Status = "Recording", UnfinishedReason = MeetingArchive.FinishingCancelled }).EndsWith("ended unexpectedly while recording it, such as in a crash.")
@@ -91,6 +174,9 @@ static class MeetingArchiveChecks
                 "hits per meeting are exactly the rows the archive search finds, beyond its usual limit, and question words alone find nothing");
             var fifteen = Meeting("Long", [.. Enumerable.Range(0, 15).Select(index => $"Row {index} mentions Lumen.")]);
             Check(MeetingArchive.Search([fifteen], "Lumen").Count == 12 && MeetingHistory.HitsByMeeting([fifteen], "Lumen")[fifteen.Id].Count == 15, "hit counts include every matching row, not only the twelve the evidence search shows");
+            fifteen.Segments[0].Text = "A revised transcript";
+            Check(MeetingHistory.HitsByMeeting([fifteen], "Lumen")[fifteen.Id].Count == 14 && MeetingArchive.Search([fifteen], "revised").Count == 1,
+                "editing a searched row replaces its cached search words");
             var now = new DateTimeOffset(2026, 11, 17, 18, 0, 0, TimeSpan.Zero);
             var brief = Meeting("Short"); brief.Ended = brief.Started.AddSeconds(30);
             Check(MeetingHistory.Describe(design, now).EndsWith(" · 25 min") && MeetingHistory.Describe(brief, now).EndsWith(" · under 1 min")
@@ -206,6 +292,11 @@ static class MeetingArchiveChecks
             Same(string.Join(",", TranscriptScoring.TimeReferences("Call me on 4915123456789 tomorrow, 400 000 000 000 euros 15 times.")), "", "a number too long for a time is not read as one");
             Same(string.Join(" | ", new[] { "It ended at 12:05.", "It ended at twelve oh five.", "Terminó a las doce y cinco.", "Fertig um zwölf Uhr fünf.", "We have 12 5 items." }.Select(text => string.Join(",", TranscriptScoring.TimeReferences(text)))),
                 "12:05 | 12:05 | 12:05 | 12:05 | ", "times with minutes below ten are recognized in every form");
+            Check(!TranscriptScoring.SearchWords("un problema y una cosa").Any(word => word.Text == "1")
+                && TranscriptScoring.SearchWords("a la una").Any(word => word.Text == "1"), "Spanish articles are not times");
+            Check(new[] { "Go back to 6, 20.", "Beginn um 6, 20.", "A las 6, 20." }.All(line => ExtractiveNotes.TimesIn(line).Contains("6:20"))
+                && new[] { "We ship Lumen 2.10.", "Version 2.10.", "Versión 2.10.", "For two thirty hours.", "Durante dos treinta horas." }.All(line => ExtractiveNotes.TimesIn(line).Count == 0),
+                "clock cues disambiguate commas, versions and durations");
             string Times(IEnumerable<string> texts) => string.Join(" | ", texts.Select(text => string.Join(",", TranscriptScoring.TimeReferences(text))));
             Same(Times(["Monday at 9:00, one hour.", "Montag um 9:00, eine Stunde.", "El lunes a las 9:00, una hora."]), "9:00 | 9:00 | 9:00", "a quantity after a time is not read as its minutes");
             Same(Times(["We meet at nine, five of us.", "Wir treffen uns um neun, fünf von uns.", "Nos vemos a las nueve, cinco de nosotros.", "At 12. 5 left.", "At 12? 5 left.", "At 12! 5 left.", "At 12; 5 left.", "At 12: 5 left."]),
@@ -557,6 +648,12 @@ static class MeetingArchiveChecks
             catch (InvalidOperationException) { passFailed = true; }
             Check(passFailed && Stored(failing) == before, "a final pass that fails after changing the meeting leaves it as saved");
 
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = false;
+            try { await archive.CompleteAsync(failing, async () => { await Pass(failing); cancellation.Cancel(); }, cancellation.Token); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Check(cancelled && Stored(failing) == before && Stored(archive.Load(unfinished.Id)) == before,
+                "cancelling after decoding preserves the preview in memory and on disk");
             await archive.CompleteAsync(finishing, () => Pass(finishing));
             var stored = archive.Load(unfinished.Id);
             Check(finishing is { Status: "Complete", UnfinishedReason: "", Ended: not null, Damage: "" } && Stored(stored) == Stored(finishing) && stored.Segments is [{ Text: "The final transcript." }] && stored.Chunks[0].Transcribed,

@@ -10,6 +10,8 @@ Published as is, without a support or maintenance promise.
 - **Dictation:** press **Ctrl + Alt + Space**, speak, press again. The text is
   pasted into the window you started in. The shortcut and hold-to-talk are
   configurable.
+- **WAV recording** saves one local audio file instead of transcribing. Switch
+  output on Dictate or set a shortcut in Settings. Copy or auto-paste its path.
 - **Text styles:** Exact, Clean (removes fillers and applies spoken corrections
   such as "no wait"), Local polish (a local language model), and Concise through
   an OpenAI-compatible API you configure yourself.
@@ -38,15 +40,19 @@ Published as is, without a support or maintenance promise.
    [Releases](https://github.com/DemonicPsychoII/PrivateFlow/releases) and extract it.
    To check the download, compare `Get-FileHash .\PrivateFlow-win-x64.zip` with the
    release's `SHA256SUMS`, which `SHA256SUMS.sig` signs (see Code signing policy).
-2. In the extracted folder, run:
+2. In the extracted folder, double-click **Install Private Flow.cmd**.
+   To start Private Flow automatically at sign-in, you can instead run the installer in PowerShell.
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Autostart
    ```
 
-The installer downloads the speech models and verifies each one. Private Flow
-then runs in the tray; double-click its icon to open it. New releases are
-offered in the app.
+The installer checks the Visual C++ runtime, estimates the download and checks
+free disk space before downloading the speech models. It verifies each download.
+On first installation, Private Flow shows the shortcut, privacy settings and
+speech checks. **Run check** uses generated speech. Start menu → Private Flow
+opens the window even when the app is already running. Automatic startup stays
+in the tray. New releases are offered in the app.
 
 Updates check the release's signature before running any of it: the
 installed copy refuses a release whose `SHA256SUMS` is not signed by the
@@ -59,7 +65,7 @@ To uninstall:
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\PrivateFlow\scripts\uninstall.ps1"
 ```
 
-This also deletes saved meetings, so export what you want to keep first. It
+This also deletes saved meetings and WAV dictations, so export what you want to keep first. It
 also deletes the dictations you kept as test clips, in
 `%USERPROFILE%\PrivateFlowEvaluation\dictation-clips`, and lists them first.
 

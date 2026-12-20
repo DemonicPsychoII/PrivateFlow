@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using PrivateFlow.Core;
 
 namespace PrivateFlow.Windows;
@@ -75,15 +76,15 @@ internal sealed class NativeSpeech : IDisposable
 
     public WorkerReply Handle(float[] samples, SpeechRequest request) => request.Operation switch
     {
-        SpeechOperation.Transcribe => new(Transcribe(samples, request), null),
-        SpeechOperation.DetectLanguage => new(null, null, LanguageProbabilities: DetectLanguage(samples, SpeechLanguages.Parse(request.Languages))),
+        SpeechOperation.Transcribe => MeasureTranscription(samples, request),
+        SpeechOperation.DetectLanguage => new(null, null, LanguageProbabilities: DetectLanguage(samples, SpeechLanguages.Parse(request.Languages), ThreadCount())),
         SpeechOperation.SpeechProbabilities => new(null, null, SpeechProbabilities: SpeechProbabilities(samples, request.VadPath, request.ResetSpeechState)),
         _ => throw new InvalidOperationException("Unknown speech operation.")
     };
 
     // Whisper's own detection chooses among all 99 languages, so quiet English can come out as Welsh.
     // The probabilities restricted to the allowed languages are renormalized to sum to one.
-    private Dictionary<string, double> DetectLanguage(float[] samples, IReadOnlyList<string> allowed)
+    private Dictionary<string, double> DetectLanguage(float[] samples, IReadOnlyList<string> allowed, int threads)
     {
         if (samples.Length is < 160 or > 480000) throw new InvalidOperationException("Invalid speech chunk length.");
         if (allowed.Count == 0) throw new InvalidOperationException("No language allowed.");
@@ -92,7 +93,6 @@ internal sealed class NativeSpeech : IDisposable
         var output = GCHandle.Alloc(probabilities, GCHandleType.Pinned);
         try
         {
-            var threads = Math.Min(8, Environment.ProcessorCount);
             if (Export<PcmToMel>("whisper_pcm_to_mel")(context, pinned.AddrOfPinnedObject(), samples.Length, threads) != 0
                 || Export<LanguageDetect>("whisper_lang_auto_detect")(context, 0, threads, output.AddrOfPinnedObject()) < 0)
                 throw new InvalidOperationException("Local language detection failed.");
@@ -127,11 +127,35 @@ internal sealed class NativeSpeech : IDisposable
         return result;
     }
 
-    private SpeechResult Transcribe(float[] samples, SpeechRequest request)
+    [DllImport("kernel32.dll")]
+    private static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
+    private ulong previousTotal, previousIdle;
+    private int ThreadCount()
     {
+        var maximum = Math.Min(8, Environment.ProcessorCount);
+        if (!Settings.IsolatedRoot || Environment.GetEnvironmentVariable("PRIVATE_FLOW_BENCH_ADAPTIVE") != "1"
+            || !GetSystemTimes(out var idle, out var kernel, out var user)) return maximum;
+        var total = kernel + user;
+        var usage = previousTotal > 0 && total > previousTotal ? 1 - (idle - previousIdle) / (double)(total - previousTotal) : 0;
+        previousTotal = total;
+        previousIdle = idle;
+        return usage >= .80 ? Math.Min(2, maximum) : maximum;
+    }
+
+    private WorkerReply MeasureTranscription(float[] samples, SpeechRequest request)
+    {
+        var clock = Stopwatch.StartNew();
+        var result = Transcribe(samples, request, clock, out var preprocessing, out var decoding, out var threads);
+        return new(result, null, PreprocessingMilliseconds: preprocessing, DecodeMilliseconds: decoding, Threads: threads);
+    }
+
+    private SpeechResult Transcribe(float[] samples, SpeechRequest request, Stopwatch clock, out double preprocessing, out double decoding, out int threads)
+    {
+        preprocessing = decoding = 0;
         if (samples.Length is < 160 or > 480000) throw new InvalidOperationException("Invalid speech chunk length.");
         if (request.DetectSpeech && !System.IO.File.Exists(request.VadPath))
             throw new InvalidOperationException("Speech detection model missing. Run speech setup, or explicitly disable detection.");
+        threads = ThreadCount();
         var chosen = request.Language;
         var allowed = SpeechLanguages.Parse(request.Languages);
         if (chosen == "auto" && allowed.Count == 1) chosen = allowed[0];
@@ -145,7 +169,7 @@ internal sealed class NativeSpeech : IDisposable
                 speech = SpeechSegmentation.SpeechOnly(samples, SpeechSegmentation.Regions(probabilities, samples.Length / 16000.0));
             }
             if (speech.Length < 1600) return new([], samples.Length / 16000.0, allowed[0]);
-            chosen = DetectLanguage(speech, allowed).MaxBy(pair => pair.Value).Key;
+            chosen = DetectLanguage(speech, allowed, threads).MaxBy(pair => pair.Value).Key;
         }
         var beamSize = request.BeamSize > 1 ? Math.Min(request.BeamSize, BeamsThatFitNow()) : 0;
         var defaults = defaultFull(beamSize > 1 ? 1 : 0);
@@ -156,7 +180,7 @@ internal sealed class NativeSpeech : IDisposable
         try
         {
             var parameters = Marshal.PtrToStructure<FullParameters>(defaults);
-            parameters.Threads = Math.Min(8, Environment.ProcessorCount);
+            parameters.Threads = threads;
             parameters.NoContext = 1;
             parameters.PrintSpecial = parameters.PrintProgress = parameters.PrintRealtime = parameters.PrintTimestamps = 0;
             parameters.Language = language;
@@ -165,7 +189,9 @@ internal sealed class NativeSpeech : IDisposable
             parameters.VadPath = vad;
             parameters.SuppressNonSpeechTokens = 1;
             if (beamSize > 1) parameters.BeamSize = beamSize;
+            preprocessing = clock.Elapsed.TotalMilliseconds;
             var code = full(context, parameters, pinned.AddrOfPinnedObject(), samples.Length);
+            decoding = clock.Elapsed.TotalMilliseconds - preprocessing;
             if (code != 0) throw new InvalidOperationException(SpeechRuntime.ProcessingFailedMessage(code));
             beamChoice?.Decoded(beamSize);
             var segments = new List<TranscriptSegment>();

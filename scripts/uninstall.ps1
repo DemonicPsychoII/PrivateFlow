@@ -159,6 +159,8 @@ foreach ($folder in @($programFolder) + $leftoverCopies + @($dataFolder) + $temp
 if (Test-Path -LiteralPath $dataFolder) {
     $meetings = @(Get-ChildItem -LiteralPath "$dataFolder\meetings" -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9a-f]{32}$' })
     Write-Line "      Saved meetings: $($meetings.Count), with their transcripts, notes, audio and screenshots"
+    $recordings = @(Get-ChildItem -LiteralPath "$dataFolder\Recordings" -File -Filter '*.wav' -Force -ErrorAction SilentlyContinue)
+    Write-Line "      WAV dictations: $($recordings.Count) in Recordings"
     # memos.json holds the text of the newest voice memos (VoiceMemos); a damaged file is deleted all the same.
     $memoFile = "$dataFolder\memos.json"
     if (Test-Path -LiteralPath $memoFile -PathType Leaf) {
@@ -185,7 +187,7 @@ if (-not ((Test-Path -LiteralPath $programFolder) -or (Test-Path -LiteralPath $d
     exit 0
 }
 Write-Line
-Write-Line 'Everything in these folders is deleted, also files you put there yourself. Saved meetings, their transcripts, notes, audio and screenshots, voice memos, kept test clips, the settings and the downloaded models cannot be recovered.' 'Yellow'
+Write-Line 'Everything in these folders is deleted, also files you put there yourself. Saved meetings, their transcripts, notes, audio and screenshots, WAV dictations, voice memos, kept test clips, the settings and the downloaded models cannot be recovered.' 'Yellow'
 if ($runningProcesses.Count -gt 0) {
     Write-Line 'Private Flow is running:' 'Yellow'
     foreach ($process in $runningProcesses) { Write-Line "  $($process.Name) (process $($process.ProcessId))" }

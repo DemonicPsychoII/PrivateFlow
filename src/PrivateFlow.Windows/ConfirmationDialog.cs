@@ -25,6 +25,9 @@ internal static class ConfirmationDialog
             Answer.Quiet => UnsavedChoice.DontSave,
             _ => UnsavedChoice.KeepEditing
         };
+    public static Task InformAsync(Window window, string title, string message) =>
+        ShowAsync(window, title, message, "", "OK", "Primary", prominentCancels: false);
+
     private enum Answer { Dismissed, Quiet, Prominent }
     private static Task<Answer> ShowAsync(DependencyObject source, string title, string message, string quietAction, string prominentAction, string prominentStyle, bool prominentCancels)
     {
@@ -35,7 +38,8 @@ internal static class ConfirmationDialog
         var prominent = new Button { Content = prominentAction, Style = WorkspacePages.Theme(prominentStyle), IsDefault = true, IsCancel = prominentCancels, MinWidth = 120 };
         var buttons = new DockPanel { LastChildFill = false };
         DockPanel.SetDock(quiet, Dock.Left); DockPanel.SetDock(prominent, Dock.Right);
-        buttons.Children.Add(quiet); buttons.Children.Add(prominent);
+        if (quietAction.Length > 0) buttons.Children.Add(quiet);
+        buttons.Children.Add(prominent);
         var card = Card(title, message, new Border { Padding = new(24, 14, 24, 14), BorderBrush = WorkspacePages.Theme<Brush>("Line"), BorderThickness = new(0, 1, 0, 0), Child = buttons });
         var answer = new TaskCompletionSource<Answer>();
         var chosen = Answer.Dismissed;
@@ -56,7 +60,7 @@ internal static class ConfirmationDialog
     {
         var heading = new TextBlock { Text = title, Style = WorkspacePages.Theme("SectionHeading"), FontSize = 17, Margin = new(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
         var text = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, Foreground = WorkspacePages.Theme<Brush>("Secondary"), LineHeight = 20 };
-        var content = WorkspacePages.Stack(new Border { Padding = new(24, 22, 24, 22), Child = WorkspacePages.Stack(heading, text) });
+        var content = WorkspacePages.Stack(new Border { Padding = new(24, 22, 24, 22), Child = WorkspacePages.Stack(heading, new ScrollViewer { MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = text }) });
         if (footer is not null) content.Children.Add(footer);
         return new Border
         {

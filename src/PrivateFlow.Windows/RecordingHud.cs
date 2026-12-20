@@ -9,7 +9,7 @@ using Color = System.Windows.Media.Color;
 
 namespace PrivateFlow.Windows;
 
-// Minimal black pill with a white outline and a waveform; no text. Stays nonactivating and click-through so the selected field
+// Minimal black pill with a white outline and a waveform. Stays nonactivating and click-through so the selected field
 // keeps keyboard focus.
 internal abstract class PillWindow : Window
 {
@@ -126,8 +126,15 @@ internal sealed class RecordingHud : PillWindow
     public RecordingHud() : this(new WaveformView()) { }
     private RecordingHud(WaveformView waveform) : base(waveform, "Private Flow recording") => this.waveform = waveform;
     public void PushLevel(float rms) => waveform.Push(rms);
-    public void SetTranscribing()
+    public void ShowOutput(bool waveFile)
     {
+        waveform.Output = waveFile ? "WAV" : "Text";
+        waveform.InvalidateVisual();
+        AutomationProperties.SetName(this, "Private Flow recording " + waveform.Output);
+    }
+    public void SetTranscribing(bool waveFile = false)
+    {
+        if (waveFile) { waveform.Output = "Saving"; AutomationProperties.SetName(this, "Private Flow saving WAV"); return; }
         waveform.Transcribing = true;
         AutomationProperties.SetName(this, "Private Flow transcribing");
     }
@@ -139,6 +146,7 @@ internal sealed class RecordingHud : PillWindow
         private readonly LevelRipple ripple = new(Half);
         private readonly double[] heights = new double[Count];
         private double time;
+        public string? Output { get; set; }
         public bool Transcribing { get; set; }
         public void Push(float rms) => ripple.Push(rms);
         public override void Advance(double dt)
@@ -174,12 +182,20 @@ internal sealed class RecordingHud : PillWindow
         }
         protected override void OnRender(DrawingContext drawing)
         {
-            var gap = (ActualWidth - Count * BarWidth) / (Count - 1);
+            var left = 0d;
+            if (Output is { } label)
+            {
+                var text = new FormattedText(label, System.Globalization.CultureInfo.CurrentUICulture, System.Windows.FlowDirection.LeftToRight,
+                    new Typeface("Segoe UI Semibold"), 13, System.Windows.Media.Brushes.White, VisualTreeHelper.GetDpi(this).PixelsPerDip);
+                drawing.DrawText(text, new System.Windows.Point(0, (ActualHeight - text.Height) / 2));
+                left = text.Width + 9;
+            }
+            var gap = (ActualWidth - left - Count * BarWidth) / (Count - 1);
             for (var i = 0; i < Count; i++)
             {
                 var height = Math.Max(BarWidth, heights[i] * ActualHeight * HeightShare);
                 drawing.DrawRoundedRectangle(Ink, null,
-                    new Rect(i * (BarWidth + gap), (ActualHeight - height) / 2, BarWidth, height), BarWidth / 2, BarWidth / 2);
+                    new Rect(left + i * (BarWidth + gap), (ActualHeight - height) / 2, BarWidth, height), BarWidth / 2, BarWidth / 2);
             }
         }
     }

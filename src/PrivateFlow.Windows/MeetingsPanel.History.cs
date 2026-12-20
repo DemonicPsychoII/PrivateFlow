@@ -28,15 +28,28 @@ internal sealed partial class MeetingsPanel
 {
     // The meetings as last read from disk; the selected one is the object the page edits, so unsaved edits survive a refresh.
     private List<MeetingDocument> documents = [];
-    private readonly ListBox list = new() { Margin = new(8, 4, 8, 8) };
+    // Let WPF create and recycle only the visible rows. Each recycled container takes all its state from its current meeting.
+    private sealed class HistoryList : ListBox
+    {
+        public Action<ListBoxItem, MeetingDocument>? Prepare { get; set; }
+        protected override void PrepareContainerForItemOverride(DependencyObject element, object item)
+        {
+            base.PrepareContainerForItemOverride(element, item);
+            Prepare?.Invoke((ListBoxItem)element, (MeetingDocument)item);
+        }
+    }
+    private readonly HistoryList list = new() { Margin = new(8, 4, 8, 8) };
     private readonly TextBlock emptyArchive = new() { Style = WorkspacePages.Theme("RowDescription"), Margin = new(18, 12, 18, 0) };
-    private readonly TextBox search = new() { Style = WorkspacePages.Theme("PageSearchBox"), Width = 280, Tag = "Search all meetings" };
+    private readonly DispatcherTimer searchDelay = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private CancellationTokenSource? searchWork;
+    internal bool SearchPending => searchDelay.IsEnabled || searchWork is not null;
+    private readonly TextBox search = new() { Style = WorkspacePages.Theme("PageSearchBox"), Margin = new(8, 10, 8, 8), Tag = "Search all meetings" };
     private readonly CheckBox searchSelectedOnly = new() { Content = "Only this meeting", Foreground = WorkspacePages.Theme<Brush>("Secondary"), Margin = new(0, 0, 14, 0), Visibility = Visibility.Collapsed };
     private readonly RadioButton transcriptTab = Tab("Transcript"), notesTab = Tab("Notes");
-    private readonly TextBlock selectedTitle = new() { FontSize = 17, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock selectedTitle = new() { FontSize = 16, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
     // Rename edits the title in place of the heading; Enter or Rename saves it at once, Escape or Cancel leaves it as it was.
     // No taller than the title with its edit button, so the lines below stay where they are.
-    private readonly TextBox titleEditor = new() { FontSize = 17, FontWeight = FontWeights.SemiBold, Padding = new(8, 2, 8, 2) };
+    private readonly TextBox titleEditor = new() { FontSize = 16, FontWeight = FontWeights.SemiBold, Padding = new(8, 2, 8, 2) };
     private FrameworkElement titleLine = null!, titleEditLine = null!;
     // The meeting whose title is being edited; another meeting shown ends the edit without renaming.
     private string? renamingId;
@@ -63,9 +76,10 @@ internal sealed partial class MeetingsPanel
     private readonly TextBlock noSelection = new() { Style = WorkspacePages.Theme("HintNote"), Text = "Choose a meeting on the left to read and edit its transcript and notes." };
     private readonly DataGrid segments;
     private readonly HashSet<MeetingSegment> hitRows = [];
-    private readonly Button saveEdits, export, copy, more, deleteExpired, writeNotes, ruleNotes, cancelNotes, rename, saveTitle, cancelTitle;
+    private readonly Button saveEdits, export, copy, more, deleteExpired, writeNotes, cancelNotes, rename, saveTitle, cancelTitle;
     private readonly MenuItem retranscribe, deleteMeeting;
     private FrameworkElement selectedPane = null!, transcriptView = null!, notesView = null!;
+    private readonly System.Windows.Shapes.Path writerIcon = new() { Style = WorkspacePages.Theme("Icon"), Margin = new(0, 0, 6, 0) };
     private readonly TextBlock notesWrittenBy = new() { Style = WorkspacePages.Theme("RowDescription"), Margin = new(0) };
     private readonly TextBlock notesDestination = new() { Style = WorkspacePages.Theme("RowDescription") }, notesProgress = new() { Style = WorkspacePages.Theme("RowDescription"), Margin = new(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
     private FrameworkElement writeNotesRow = null!, notesProgressRow = null!, writtenByRow = null!;
@@ -89,14 +103,18 @@ internal sealed partial class MeetingsPanel
     internal Func<string, string, CancellationToken, Task<string>>? CompleteNotes { get; set; }
     private readonly Action openNotesSettings;
     private CancellationTokenSource? notesCancellation;
+    private Task notesWriting = Task.CompletedTask;
     private MeetingDocument? notesMeeting;
     private DateTime notesStarted;
     // How the last press of Write notes for each meeting ended when it stored no notes; it lasts until the next press for that meeting or
     // until its card is dismissed.
     private readonly Dictionary<string, NotesRun> notesRuns = [];
     private bool listing;
-    // The search box and the toggle that limits it to the selected meeting, shown in the page header.
-    public FrameworkElement HistorySearch { get; }
+    private readonly Border retention = new() { BorderBrush = WorkspacePages.Theme<Brush>("Line"), BorderThickness = new(0, 1, 0, 0), Padding = new(6, 8, 6, 0), Margin = new(8, 0, 8, 10) };
+    private readonly TextBlock expiredCount = WorkspacePages.Description("");
+    private readonly TextBlock editCount = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border editBar = new() { Style = WorkspacePages.Theme("Card"), Padding = new(12, 7, 8, 7), Margin = new(0, 8, 0, 0), BorderBrush = WorkspacePages.Theme<Brush>("ControlEdge") };
+    private readonly RadioButton meetingsEntry = new() { Style = WorkspacePages.Theme("Tab"), GroupName = "HistoryView", Padding = new(6, 3, 6, 3), IsChecked = true };
     internal int SearchHitCount(string meetingId) => hits.TryGetValue(meetingId, out var rows) ? rows.Count : 0;
     private IReadOnlyDictionary<string, IReadOnlyList<MeetingSegment>> hits = new Dictionary<string, IReadOnlyList<MeetingSegment>>();
     private bool Searching => search.Text.Trim().Length > 0;
@@ -104,42 +122,60 @@ internal sealed partial class MeetingsPanel
     private static RadioButton Tab(string name) => new() { Style = WorkspacePages.Theme("Tab"), Content = name, GroupName = "HistoryTab" };
     private static void Show(UIElement element, bool visible) => element.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
 
-    private FrameworkElement BuildHistory(out FrameworkElement searchBar)
+    private FrameworkElement BuildHistory()
     {
         AutomationProperties.SetName(search, "Search meetings");
         AutomationProperties.SetName(searchSelectedOnly, "Search only the selected meeting");
         AutomationProperties.SetName(list, "Past meetings");
         AutomationProperties.SetName(notesText, "Meeting notes");
+        searchDelay.Tick += (_, _) => Search();
         search.TextChanged += (_, _) =>
         {
+            searchWork?.Cancel();
             // Hidden, the toggle would limit the next search without showing it.
-            if (!Searching) searchSelectedOnly.IsChecked = false;
-            Show(searchSelectedOnly, Searching); Search();
+            searchDelay.Stop();
+            Show(searchSelectedOnly, Searching);
+            if (Searching) searchDelay.Start();
+            else if (searchSelectedOnly.IsChecked == true) searchSelectedOnly.IsChecked = false;
+            else Search();
         };
         searchSelectedOnly.Checked += (_, _) => Search(); searchSelectedOnly.Unchecked += (_, _) => Search();
-        searchBar = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Children = { searchSelectedOnly, search } };
-        list.SelectionChanged += (_, _) => { if (!listing && list.SelectedItem is ListBoxItem { Tag: MeetingDocument document }) _ = OpenAsync(document); };
+        searchSelectedOnly.Margin = new(8, 0, 8, 8);
+        list.Prepare = PrepareEntry;
+        list.SelectionChanged += (_, _) => { if (!listing && list.SelectedItem is MeetingDocument document) _ = OpenAsync(document); };
 
         var left = new DockPanel();
-        var retention = new Border { BorderBrush = WorkspacePages.Theme<Brush>("Line"), BorderThickness = new(0, 1, 0, 0), Padding = new(18, 14, 18, 16) };
-        retention.Child = WorkspacePages.Stack(
-            new TextBlock { Style = WorkspacePages.Theme("RowDescription"), Margin = new(0, 0, 0, 10), Text = "Completed meetings older than the days set under Settings → Meeting defaults can be deleted here. Unfinished meetings are kept until you finish them or delete their audio." },
-            deleteExpired);
-        deleteExpired.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+        deleteExpired.Margin = new(6, 0, 0, 0);
+        DockPanel.SetDock(deleteExpired, Dock.Right);
+        retention.Child = new DockPanel { Children = { deleteExpired, expiredCount } };
+        DockPanel.SetDock(search, Dock.Top); left.Children.Add(search);
+        DockPanel.SetDock(searchSelectedOnly, Dock.Top); left.Children.Add(searchSelectedOnly);
+        VirtualizingPanel.SetIsVirtualizing(list, true);
+        VirtualizingPanel.SetVirtualizationMode(list, VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(list, ScrollUnit.Pixel);
+        ScrollViewer.SetCanContentScroll(list, true);
+        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
         DockPanel.SetDock(retention, Dock.Bottom); left.Children.Add(retention);
         var actionItems = BuildActionItems();
-        DockPanel.SetDock(actionItemsEntry, Dock.Top); left.Children.Add(actionItemsEntry);
+        meetingsEntry.Click += (_, _) =>
+        {
+            if (selected is not null) Show(selected);
+            else { CloseActionItems(); Show(noSelection, true); }
+        };
+        var views = new Border { Style = WorkspacePages.Theme("Segments"), Margin = new(8, 0, 8, 6),
+            Child = new System.Windows.Controls.Primitives.UniformGrid { Rows = 1, Children = { meetingsEntry, actionItemsEntry } } };
+        DockPanel.SetDock(views, Dock.Top); left.Children.Add(views);
         DockPanel.SetDock(emptyArchive, Dock.Top); left.Children.Add(emptyArchive);
         left.Children.Add(list);
-        var leftPane = new Border { BorderBrush = WorkspacePages.Theme<Brush>("Line"), BorderThickness = new(0, 0, 1, 0), Background = WorkspacePages.Theme<Brush>("Surface"), Child = left };
+        var leftPane = new Border { BorderBrush = WorkspacePages.Theme<Brush>("Line"), BorderThickness = new(0, 0, 1, 0), Background = WorkspacePages.Theme<Brush>("Sidebar"), Child = left };
 
         var tabs = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
         tabs.Children.Add(transcriptTab); tabs.Children.Add(notesTab);
         transcriptTab.IsChecked = true;
         transcriptTab.Checked += (_, _) => ShowTab(); notesTab.Checked += (_, _) => ShowTab();
         var actions = WorkspacePages.Actions(copy, export, more);
-        var toolbar = new DockPanel { Margin = new(0, 16, 0, 12) };
-        DockPanel.SetDock(actions, Dock.Right); toolbar.Children.Add(actions); toolbar.Children.Add(tabs);
+        var toolbar = new DockPanel { Margin = new(0, 10, 0, 10) };
+        DockPanel.SetDock(actions, Dock.Right); toolbar.Children.Add(actions); toolbar.Children.Add(new Border { Style = WorkspacePages.Theme("Segments"), HorizontalAlignment = System.Windows.HorizontalAlignment.Left, Child = tabs });
         // The edit button follows the title; a title too long for the line is cut with an ellipsis before it.
         var shownTitle = new Grid { HorizontalAlignment = System.Windows.HorizontalAlignment.Left };
         shownTitle.ColumnDefinitions.Add(new ColumnDefinition()); shownTitle.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -157,10 +193,11 @@ internal sealed partial class MeetingsPanel
         titleLine = shownTitle; titleEditLine = editLine;
         var heading = WorkspacePages.Stack(shownTitle, editLine, selectedDetails, selectedNotices);
 
-        var editBar = new DockPanel { Margin = new(0, 12, 0, 0) };
-        DockPanel.SetDock(saveEdits, Dock.Right); editBar.Children.Add(saveEdits);
-        editBar.Children.Add(new TextBlock { Style = WorkspacePages.Theme("RowDescription"), VerticalAlignment = VerticalAlignment.Center, Margin = new(2, 0, 12, 0),
-            Text = "Double-click a speaker or a line to edit it. Remote speakers start with one shared label; separate them here when needed." });
+        var discard = WorkspacePages.Button("Discard", () => { if (selected is { } document) DiscardEdits(document); }, "Ghost");
+        var editActions = WorkspacePages.Actions(discard, saveEdits);
+        DockPanel.SetDock(editActions, Dock.Right);
+        editBar.Child = new DockPanel { Children = { editActions, new System.Windows.Shapes.Ellipse { Fill = WorkspacePages.Theme<Brush>("Accent"), Width = 8, Height = 8, Margin = new(0, 0, 8, 0) }, editCount } };
+        AutomationProperties.SetLiveSetting(editCount, System.Windows.Automation.AutomationLiveSetting.Polite);
         var transcriptDock = new DockPanel();
         DockPanel.SetDock(editBar, Dock.Bottom); transcriptDock.Children.Add(editBar);
         transcriptDock.Children.Add(new Border { Style = WorkspacePages.Theme("Card"), Child = segments });
@@ -176,10 +213,13 @@ internal sealed partial class MeetingsPanel
         DockPanel.SetDock(installButton, Dock.Left); installButton.VerticalAlignment = VerticalAlignment.Center;
         installProgress.Margin = new(16, 0, 0, 0); installProgress.VerticalAlignment = VerticalAlignment.Center;
         installLine.Children.Add(installButton); installLine.Children.Add(installProgress);
-        writeNotesRow = new StackPanel { Margin = new(0, 0, 0, 14), Children = { writeNotes, installLine, notesDestination } };
-        writeNotes.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
-        var writtenBy = new DockPanel { Margin = new(0, 0, 0, 10) };
-        DockPanel.SetDock(ruleNotes, Dock.Right); writtenBy.Children.Add(ruleNotes); writtenBy.Children.Add(notesWrittenBy);
+        writeNotesRow = new StackPanel { Margin = new(0, 0, 0, 8), Children = { installLine, notesDestination } };
+        var writtenBy = new DockPanel { Margin = new(0, 0, 0, 2) };
+        DockPanel.SetDock(writeNotes, Dock.Right);
+        writtenBy.Children.Add(writeNotes);
+        writtenBy.Children.Add(writerIcon);
+        writtenBy.Children.Add(notesWrittenBy);
+        notesWrittenBy.FontWeight = FontWeights.SemiBold;
         notesWrittenBy.VerticalAlignment = VerticalAlignment.Center;
         writtenByRow = writtenBy;
         notesView = new ScrollViewer
@@ -196,40 +236,78 @@ internal sealed partial class MeetingsPanel
         selectedPane = right; selectedPane.Visibility = Visibility.Collapsed;
         var meetingArea = new Grid();
         meetingArea.Children.Add(noSelection); meetingArea.Children.Add(selectedPane); meetingArea.Children.Add(actionItems);
-        var rightPane = new DockPanel { Margin = new(28, 20, 28, 20) };
+        var rightPane = new DockPanel { Margin = new(20, 16, 20, 12) };
         DockPanel.SetDock(historyNotices, Dock.Top); rightPane.Children.Add(historyNotices); rightPane.Children.Add(meetingArea);
         noSelection.VerticalAlignment = VerticalAlignment.Center;
 
         var page = new Grid();
-        page.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
+        page.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(214) });
         page.ColumnDefinitions.Add(new ColumnDefinition());
         Grid.SetColumn(rightPane, 1);
         page.Children.Add(leftPane); page.Children.Add(rightPane);
         notesTimer.Tick += (_, _) => UpdateNotesProgress();
-        settings.Saved += () => { if (selected is not null) UpdateNotes(); };
+        settings.Saved += () => { ShowRetention(); if (selected is not null) UpdateNotes(); };
         return page;
     }
-    private DataGrid TranscriptGrid()
+    private DataGrid TranscriptGrid(bool live = false)
     {
         var grid = WorkspacePages.Grid(new ObservableCollection<MeetingSegment>(), double.NaN);
         grid.CanUserAddRows = false; grid.CanUserDeleteRows = false;
-        grid.Columns.Add(new DataGridTextColumn { Header = "Time", Binding = new Binding("Start") { Converter = new ClockTime() }, IsReadOnly = true, Width = 76 });
-        grid.Columns.Add(new DataGridTextColumn { Header = "Speaker", Binding = new Binding("Speaker"), Width = 140, ElementStyle = SpeakerStyle() });
+        grid.Columns.Add(new DataGridTextColumn { Header = "Time", Binding = new Binding("Start") { Converter = new ClockTime() }, IsReadOnly = true, Width = 56, ElementStyle = new Style(typeof(TextBlock)) { Setters = { new Setter(TextBlock.ForegroundProperty, WorkspacePages.Theme<Brush>("Muted")) } } });
+        grid.Columns.Add(new DataGridTextColumn { Header = "Speaker", Binding = new Binding("Speaker"), Width = 128, ElementStyle = SpeakerStyle() });
         grid.Columns.Add(new DataGridTextColumn
         {
             Header = "Transcript", Binding = new Binding("Text"), Width = new(1, DataGridLengthUnitType.Star),
             ElementStyle = new Style(typeof(TextBlock)) { Setters = { new Setter(TextBlock.TextWrappingProperty, TextWrapping.Wrap) } }
         });
+        if (live) { AutomationProperties.SetName(grid, "Live meeting transcript"); return grid; }
         AutomationProperties.SetName(grid, "Meeting transcript rows");
+        AutomationProperties.SetHelpText(grid, "Double-click a speaker or transcript cell or press F2 to edit.");
+        grid.PreparingCellForEdit += (_, e) =>
+        {
+            if (e.EditingElement is not TextBox editor || e.Row.Item is not MeetingSegment row) return;
+            var speaker = e.Column == grid.Columns[1];
+            editor.TextChanged += (_, _) => CountEdits(row, speaker, editor.Text);
+        };
         grid.CellEditEnding += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(UpdateSaveEdits));
         // Rows are recycled while scrolling, so each realized row takes its highlight from the current hits.
         grid.LoadingRow += (_, e) => Highlight(e.Row);
         return grid;
     }
-    private static Style SpeakerStyle() => new(typeof(TextBlock))
+    private static readonly DependencyProperty StripeColorProperty =
+        DependencyProperty.Register("StripeColor", typeof(System.Windows.Media.Color), typeof(MeetingsPanel));
+    private Style SpeakerStyle()
     {
-        Setters = { new Setter(TextBlock.FontWeightProperty, FontWeights.SemiBold), new Setter(TextBlock.ForegroundProperty, WorkspacePages.Theme<Brush>("Ink")) }
+        // A style freezes its drawing brushes unless the colour is bound.
+        var systemStripe = new System.Windows.Media.SolidColorBrush();
+        BindingOperations.SetBinding(systemStripe, System.Windows.Media.SolidColorBrush.ColorProperty,
+            new Binding { Source = this, Path = new PropertyPath(StripeColorProperty) });
+        return new Style(typeof(TextBlock))
+        {
+            Setters =
+            {
+                new Setter(TextBlock.FontWeightProperty, FontWeights.SemiBold),
+                new Setter(TextBlock.TextWrappingProperty, TextWrapping.Wrap),
+                new Setter(TextBlock.ForegroundProperty, WorkspacePages.Theme<Brush>("Ink")),
+                new Setter(TextBlock.PaddingProperty, new Thickness(7, 0, 0, 0)),
+                new Setter(TextBlock.BackgroundProperty, Stripe(WorkspacePages.Theme<Brush>("Ink")))
+            },
+            Triggers = { new DataTrigger { Binding = new Binding("Channel"), Value = "system", Setters = { new Setter(TextBlock.BackgroundProperty, Stripe(systemStripe)) } } }
+        };
+    }
+    private static Brush Stripe(Brush colour) => new System.Windows.Media.DrawingBrush(
+        new System.Windows.Media.GeometryDrawing(colour, null, new System.Windows.Media.RectangleGeometry(new Rect(0, 0, 3, 14), 1.5, 1.5)))
+    {
+        ViewportUnits = System.Windows.Media.BrushMappingMode.Absolute, Viewport = new Rect(0, 2, 3, 14)
     };
+    private void ShowRetention()
+    {
+        var days = settings.MeetingRetentionDays;
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Clamp(days, 1, 3650));
+        var count = documents.Count(document => document.Status == "Complete" && MeetingArchive.RetentionStart(document) < cutoff);
+        expiredCount.Text = $"{count} {(count == 1 ? "meeting is" : "meetings are")} older than {days} {(days == 1 ? "day" : "days")}";
+        Show(retention, count > 0);
+    }
     private void Highlight(DataGridRow row)
     {
         if (row.Item is MeetingSegment segment && hitRows.Contains(segment)) row.Background = WorkspacePages.Theme<Brush>("HitRow");
@@ -243,45 +321,133 @@ internal sealed partial class MeetingsPanel
         public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) => throw new NotSupportedException();
     }
 
-    internal void Refresh() => Refresh(archive.List());
+    internal Task ArchiveReady { get; }
+    private int refreshVersion;
+    private void ReportCleanupPending() =>
+        meetingNotices.Report(new("meeting-leftover-audio", NoticeKind.Error, "Some audio is still on this PC",
+            "Close other programs using the recordings, then retry. Backups exclude this audio. Private Flow also retries at the next start.",
+            Action: new("Retry cleanup", () => _ = RefreshAsync(cleanup: true))));
+
+    internal async Task RefreshAsync(bool startup = false, bool cleanup = false)
+    {
+        var version = ++refreshVersion;
+        try
+        {
+            var recording = capture?.Document.Id;
+            var result = await Task.Run(() =>
+            {
+                var stored = archive.List(out var unreadable);
+                var discarded = startup ? archive.DeleteDiscardedImports(stored) : null;
+                if (startup)
+                {
+                    try { archive.CleanInterruptedRestores(); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    { discarded ??= ex.Message; }
+                }
+                if (startup || cleanup) archive.DeleteLeftoverAudio(stored);
+                return (stored, unreadable, discarded, unfinished: archive.Unfinished(stored, recording));
+            });
+            if (quitting) return;
+            if (startup) ReportDiscardedImports(result.discarded);
+            if (startup || cleanup)
+            {
+                if (result.stored.Any(document => document.CleanupPending)) ReportCleanupPending();
+                else meetingNotices.Clear("meeting-leftover-audio");
+            }
+            if (version != refreshVersion) return;
+            historyNotices.Clear("history-read-failed");
+            if (result.unreadable == 0) historyNotices.Clear("history-unreadable");
+            else historyNotices.Report(new("history-unreadable", NoticeKind.Warning, $"{result.unreadable} meeting records could not be opened",
+                "The original folders have been left in place. Close programs using them and retry, or restore a backup from Import recording.",
+                Action: new("Try again", () => _ = RefreshAsync())));
+            Refresh(result.stored, result.unfinished);
+            if (startup && result.unfinished.Count > 0) notify(UnfinishedSummary(result.unfinished) + " Open Meetings to finish or delete it.", true);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+        { historyNotices.Report(new("history-read-failed", NoticeKind.Error, "History could not be read", ex.Message, Action: new("Retry", () => _ = RefreshAsync()))); }
+    }
     // stored: every meeting as List() has just read it; the history and the unfinished meetings both come from it.
-    private void Refresh(List<MeetingDocument> stored)
+    private void Refresh(List<MeetingDocument> stored, IReadOnlyList<(MeetingDocument Document, long AudioBytes)> unfinished)
     {
         documents = stored.Select(document => document.Id == selected?.Id ? selected : document).ToList();
         if (selected is not null && !documents.Contains(selected)) ClearSelection();
         DropListsOfDeletedMeetings();
-        var unfinished = archive.Unfinished(stored, capture?.Document.Id);
-        unfinishedSection.Visibility = unfinished.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        unfinishedText.Text = unfinished.Count == 0 ? "" : UnfinishedSummary(unfinished) + "\n\n" + string.Join("\n", unfinished.Select(found => MeetingArchive.DescribeUnfinished(found.Document))) +
-            "\n\nFinish transcripts runs the final pass over the kept audio and then deletes it, unless a meeting retains its audio. Delete their audio keeps the live preview as the transcript.";
+        ShowRetention();
+        unfinishedRows.Children.Clear();
+        Show(unfinishedSection, unfinished.Count > 0 && !IsRecording);
+        unfinishedText.Text = unfinished.Count == 1 ? "1 waits for its final transcript" : $"{unfinished.Count} wait for their final transcripts";
+        foreach (var (document, bytes) in unfinished)
+        {
+            var finish = WorkspacePages.Button("Finish transcript", () => _ = FinishUnfinishedAsync(document.Id), "Small");
+            AutomationProperties.SetName(finish, $"Finish transcript of {document.Title}");
+            var options = WorkspacePages.Button("•••", () => { }, "Ghost");
+            AutomationProperties.SetName(options, $"More actions for {document.Title}");
+            options.ContextMenu = new System.Windows.Controls.ContextMenu { PlacementTarget = options };
+            void Add(string title, Action run)
+            {
+                var item = new MenuItem { Header = title };
+                item.Click += (_, _) => run();
+                options.ContextMenu.Items.Add(item);
+            }
+            Add("Delete this meeting’s audio", () => _ = DeleteUnfinishedAudioAsync(document.Id));
+            if (unfinished.Count > 1)
+            {
+                Add("Finish all transcripts", () => _ = FinishUnfinishedAsync());
+                Add("Delete all unfinished audio", () => _ = DeleteUnfinishedAudioAsync());
+            }
+            options.Click += (_, _) => options.ContextMenu.IsOpen = true;
+            var details = WorkspacePages.Description($"{MeetingHistory.Describe(document, DateTimeOffset.Now)} · {ModelList.Size(bytes)} of audio kept");
+            var row = WorkspacePages.Row(WorkspacePages.Stack(details, new TextBlock { Text = document.Title, TextWrapping = TextWrapping.Wrap }), WorkspacePages.Actions(finish, options));
+            row.ToolTip = MeetingArchive.DescribeUnfinished(document);
+            if (unfinishedRows.Children.Count == 0) row.BorderThickness = new(0);
+            unfinishedRows.Children.Add(row);
+        }
         Search(false);
         FollowActionItems();
     }
     // Runs the search over the meetings in memory and lists those it finds; without a search every meeting is listed. A new search
     // opens the transcript at the first hit.
-    private void Search(bool scroll = true)
+    private async void Search(bool scroll = true)
     {
-        hits = Searching ? MeetingHistory.HitsByMeeting(documents, search.Text, searchSelectedOnly.IsChecked == true ? selected?.Id ?? "" : null)
-            : new Dictionary<string, IReadOnlyList<MeetingSegment>>();
+        searchDelay.Stop();
+        searchWork?.Cancel();
+        searchWork = null;
+        if (Searching)
+        {
+            using var work = new CancellationTokenSource();
+            searchWork = work;
+            var query = search.Text;
+            var only = searchSelectedOnly.IsChecked == true ? selected?.Id ?? "" : null;
+            var snapshot = documents.ToArray();
+            try
+            {
+                var matches = await Task.Run(() => MeetingHistory.HitsByMeeting(snapshot.TakeWhile(_ => !work.IsCancellationRequested), query, only));
+                if (work.IsCancellationRequested || quitting) return;
+                hits = matches;
+            }
+            finally { if (ReferenceEquals(searchWork, work)) searchWork = null; }
+        }
+        else hits = new Dictionary<string, IReadOnlyList<MeetingSegment>>();
         var shown = Searching ? documents.Where(document => hits.ContainsKey(document.Id)).ToList() : documents;
         listing = true;
         try
         {
-            list.Items.Clear();
-            foreach (var document in shown) list.Items.Add(Entry(document));
-            list.SelectedItem = ShowingActionItems ? null : list.Items.OfType<ListBoxItem>().FirstOrDefault(item => item.Tag == selected);
+            list.ItemsSource = new ObservableCollection<MeetingDocument>(shown);
+            list.SelectedItem = ShowingActionItems || selected is null || !shown.Contains(selected) ? null : selected;
         }
         finally { listing = false; }
+        meetingsEntry.Content = $"Meetings {shown.Count}";
+        Show(emptyArchive, documents.Count == 0 || Searching);
         emptyArchive.Text = documents.Count == 0 ? "No meetings yet. Recorded and imported meetings appear here."
             : Searching ? shown.Count == 0 ? "No meeting says that. Try another name, term or time." : shown.Count == 1 ? "1 meeting with hits" : $"{shown.Count} meetings with hits"
             : documents.Count == 1 ? "1 meeting" : $"{documents.Count} meetings";
         // A new search that leaves the shown meeting out opens the first meeting it finds, unless the shown one has unsaved edits. Listing
         // again after a save or a refresh keeps the shown meeting.
-        if (scroll && Searching && list.SelectedItem is null && list.Items.OfType<ListBoxItem>().FirstOrDefault(item => item.IsEnabled) is { Tag: MeetingDocument first }
+        if (scroll && Searching && list.SelectedItem is null && shown.FirstOrDefault(document => document.Id != capture?.Document.Id) is { } first
             && !KeepsUnsavedEdits(first)) { Show(first); return; }
         ShowHits(scroll);
     }
-    private ListBoxItem Entry(MeetingDocument document)
+    private void PrepareEntry(ListBoxItem item, MeetingDocument document)
     {
         var recordingNow = document.Id == capture?.Document.Id;
         // The meeting recording now is "Recording" on disk like one a crash ended; only a meeting found unfinished has a reason.
@@ -289,19 +455,21 @@ internal sealed partial class MeetingsPanel
         var hitCount = SearchHitCount(document.Id);
         var details = recordingNow ? "Recording now" : MeetingHistory.Describe(document, DateTimeOffset.Now) + MeetingHistory.TemplateNote(document) + (hitCount == 0 ? "" : hitCount == 1 ? " · 1 hit" : $" · {hitCount} hits");
         var titleLine = new WrapPanel();
-        titleLine.Children.Add(new TextBlock { Text = document.Title, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 190 });
+        titleLine.Children.Add(new TextBlock { Text = document.Title, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 160 });
         if (document.Status != "Complete" && !recordingNow)
             titleLine.Children.Add(new Border
             {
-                BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x5C, 0x4A, 0x12)), BorderThickness = new(1), CornerRadius = new(5),
+                BorderBrush = WorkspacePages.Theme<Brush>("WarningText"), BorderThickness = new(1), CornerRadius = new(5),
                 Padding = new(5, 0, 5, 1), Margin = new(6, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock { Text = "unfinished", FontSize = 11, Foreground = WorkspacePages.Theme<Brush>("WarningText") }
             });
-        var content = WorkspacePages.Stack(titleLine, new TextBlock { Text = details, FontSize = 12, Foreground = WorkspacePages.Theme<Brush>("Muted"), Margin = new(0, 2, 0, 0) });
-        if (reason.Length > 0) content.Children.Add(new TextBlock { Text = reason, FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = WorkspacePages.Theme<Brush>("Faint"), Margin = new(0, 2, 0, 0) });
-        var item = new ListBoxItem { Content = content, Tag = document, IsEnabled = !recordingNow, Opacity = recordingNow ? .5 : 1, Margin = new(0, 1, 0, 1) };
+        var content = WorkspacePages.Stack(titleLine, new TextBlock { Text = details, TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = WorkspacePages.Theme<Brush>("Muted"), Margin = new(0, 2, 0, 0) });
+        item.ToolTip = reason.Length > 0 ? reason : document.Title;
+        item.IsEnabled = !recordingNow;
+        item.Opacity = recordingNow ? .5 : 1;
+        item.Margin = new(0, 1, 0, 1);
+        item.Content = content;
         AutomationProperties.SetName(item, string.Join(", ", new[] { document.Title, details, document.Status == "Complete" || recordingNow ? "" : "unfinished", reason }.Where(part => part.Length > 0)));
-        return item;
     }
     private void Show(MeetingDocument document)
     {
@@ -315,10 +483,11 @@ internal sealed partial class MeetingsPanel
         var index = documents.FindIndex(found => found.Id == document.Id);
         if (index >= 0) documents[index] = document;
         // The list must hold the same object as the page: an older copy selected later would be saved over the newer meeting.
-        if (list.Items.OfType<ListBoxItem>().FirstOrDefault(item => item.Tag is MeetingDocument listed && listed.Id == document.Id && !ReferenceEquals(listed, document)) is { } stale)
+        if (list.ItemsSource is ObservableCollection<MeetingDocument> shown &&
+            shown.FirstOrDefault(listed => listed.Id == document.Id && !ReferenceEquals(listed, document)) is { } stale)
         {
             listing = true;
-            try { list.Items[list.Items.IndexOf(stale)] = Entry(document); }
+            try { shown[shown.IndexOf(stale)] = document; }
             finally { listing = false; }
         }
         segments.ItemsSource = new ObservableCollection<MeetingSegment>(document.Segments.OrderBy(segment => segment.Start));
@@ -326,6 +495,8 @@ internal sealed partial class MeetingsPanel
         selectedTitle.Text = document.Title;
         UpdateCopy();
         selectedDetails.Text = Details(document);
+        if (document.Segments.Where(row => row.HasTime).GroupBy(row => row.Start).Any(group => group.Count() >= 5))
+            selectedDetails.Text += " · Several rows share one timestamp. Check positions against the recording.";
         if (document.Status == "Complete") lists.Meeting.Clear(UnfinishedKey);
         else lists.Meeting.Raise(new(UnfinishedKey, NoticeKind.Warning, "Unfinished meeting",
             ((document.ImportedFrom.Length > 0 ? "It has no transcript yet. " : "The transcript is the live preview, which can miss parts. ") + MeetingArchive.UnfinishedReasonText(document)).Trim(),
@@ -342,7 +513,7 @@ internal sealed partial class MeetingsPanel
     private void SelectListed(MeetingDocument document)
     {
         listing = true;
-        try { list.SelectedItem = list.Items.OfType<ListBoxItem>().FirstOrDefault(item => item.Tag == document); }
+        try { list.SelectedItem = list.Items.Contains(document) ? document : null; }
         finally { listing = false; }
     }
     // A meeting chosen in the list. Leaving one with unsaved edits asks first; Cancel keeps it open with its edits, and discarding takes
@@ -379,7 +550,7 @@ internal sealed partial class MeetingsPanel
     private void ClearSelection()
     {
         CloseTitleEditor();
-        selected = null; segments.ItemsSource = new ObservableCollection<MeetingSegment>(); hitRows.Clear();
+        savedRows = null; selected = null; segments.ItemsSource = new ObservableCollection<MeetingSegment>(); hitRows.Clear();
         selectedNotices.Show(NoMeeting); notesNotices.Show(NoMeeting); Board.Refresh();
         Show(selectedPane, false); Show(noSelection, !ShowingActionItems);
     }
@@ -402,7 +573,7 @@ internal sealed partial class MeetingsPanel
     internal MeetingDocument? SelectedMeeting => selected;
     // What the Notes tab shows, for the verification: null where a part is hidden. Notices are its cards, front first.
     internal (IReadOnlyList<Notice> Notices, string? WrittenBy, string? WriteButton, bool Running, string Text) NotesState =>
-        (notesNotices.Shown, Shown(writtenByRow) ? notesWrittenBy.Text : null, Shown(writeNotesRow) && Shown(writeNotes) ? (string)writeNotes.Content : null, Shown(notesProgressRow), notesShown);
+        (notesNotices.Shown, notesWrittenBy.Text, Shown(writeNotes) ? (string)writeNotes.Content : null, Shown(notesProgressRow), notesShown);
     internal NoticeStack NotesNotices => notesNotices;
     internal NoticeStack HistoryNotices => historyNotices;
     internal NoticeStack SelectedNotices => selectedNotices;
@@ -449,8 +620,7 @@ internal sealed partial class MeetingsPanel
     // meeting without transcript rows has no transcript to copy.
     private void UpdateCopy()
     {
-        copy.Content = notesTab.IsChecked == true ? CopyNotesLabel : CopyTranscriptLabel;
-        AutomationProperties.SetName(copy, (string)copy.Content);
+        AutomationProperties.SetName(copy, notesTab.IsChecked == true ? CopyNotesLabel : CopyTranscriptLabel);
         copy.IsEnabled = notesTab.IsChecked == true || selected is { Segments.Count: > 0 };
     }
     // The text Copy puts on the clipboard. Rows edited on the page and not saved count as shown; Copy, unlike Export, saves nothing.
@@ -497,8 +667,10 @@ internal sealed partial class MeetingsPanel
         {
             if (title != document.Title)
             {
+                var previous = document.Title;
                 var stored = archive.Load(document.Id); MeetingHistory.Rename(stored, title); archive.Save(stored);
                 MeetingHistory.Rename(document, title);
+                RenameInNotesFolder(stored, previous);
                 report($"Meeting renamed to “{title}”.");
             }
             ListsOf(document).Meeting.Clear(NotRenamedKey);
@@ -515,17 +687,21 @@ internal sealed partial class MeetingsPanel
     private void UpdateNotes()
     {
         if (selected is not { } document) return;
+        ListsOf(document).Notes.Clear("notes-preview");
         var written = document.WrittenNotes;
         ShowShownTemplate(document);
         ShowNotesText(document, written is not null ? MeetingHistory.WithMissingAudio(document, MeetingHistory.WrittenNotesOnPage(written)) : MeetingHistory.RuleNotesOnPage(document));
-        Show(writtenByRow, written is not null);
-        notesWrittenBy.Text = written is null ? "" : $"Written by {written.Model} on {written.Written.ToLocalTime():d MMM yyyy, HH:mm}.";
-        // Writing again is the less likely step once a model has written the notes.
-        if (written is null) writeNotes.Style = WorkspacePages.Theme("Primary"); else writeNotes.ClearValue(StyleProperty);
+        var api = written?.Model.EndsWith(" through the API", StringComparison.Ordinal) == true;
+        writerIcon.Data = WorkspacePages.Theme<System.Windows.Media.Geometry>(api ? "IconApi" : "IconShield");
+        writerIcon.Stroke = notesWrittenBy.Foreground = WorkspacePages.Theme<Brush>(api ? "DangerText" : "OnThisPc");
+        notesWrittenBy.Text = written is null ? "Written by rules on this PC" : $"Written by {written.Model}";
+        notesDestination.Text = written is null ? NotesTemplates.Of(document).RuleNotice
+            : $"{MeetingHistory.When(written.Written, DateTimeOffset.Now)} · " + (api
+                ? "Title, languages, vocabulary and transcript text sent through the API, never audio."
+                : "Check each point against its cited row.");
         UpdateWriteRow(document);
         UpdateNotesStatus(document);
         var running = notesCancellation is not null;
-        ruleNotes.IsEnabled = !IsRecording && !(running && notesMeeting?.Id == document.Id);
         Show(notesProgressRow, running);
         UpdateNotesProgress();
     }
@@ -538,23 +714,65 @@ internal sealed partial class MeetingsPanel
         var missingModel = settings.MeetingNotesStyle == MeetingNotesStyle.LocalModel && !MeetingNotesModel.IsInstalled(settings) && !notesInstall.Running();
         ListsOf(document).Notes.Sync(NotesStatus.Keys, document.Segments.Count == 0 && written is null ? []
             : NotesStatus.For(written is not null, written is not null && !MeetingHistory.WrittenNotesMatchTranscript(document), lastRun, missingModel ? notesInstall.Failure() : null, openNotesSettings,
-                NotesTemplates.Of(document), written is null ? null : NotesTemplates.Of(written)));
+                NotesTemplates.Of(document), written is null ? null : NotesTemplates.Of(written)).Where(notice => notice.Key != NotesStatus.RuleBasedKey).ToArray());
     }
-    // The button that has a model write the notes and where it sends them, or the install action while the local model is missing.
     private void UpdateWriteRow(MeetingDocument document)
     {
-        var style = settings.MeetingNotesStyle;
-        writeNotes.Content = style == MeetingNotesStyle.Api ? $"Write notes with {MeetingNotesWriter.Destination(settings)}" : "Write notes with the local model";
-        AutomationProperties.SetName(writeNotes, (string)writeNotes.Content);
-        var needsInstall = style == MeetingNotesStyle.LocalModel && !MeetingNotesModel.IsInstalled(settings);
-        notesDestination.Text = style == MeetingNotesStyle.Api
-            ? $"Sends the title, languages, vocabulary and transcript text of this meeting{(NotesTemplates.IsBuiltIn(NotesTemplates.Of(document).Id) ? "" : " with your template's instructions and point headings")}, never audio, to {MeetingNotesWriter.Destination(settings)} when you press it; nothing is sent before."
-            : !needsInstall ? "Runs on this PC with the meeting notes model; nothing leaves it."
-            : "Runs on this PC; nothing leaves it. The meeting notes model is not installed yet. " + NotesInstallOffer;
-        Show(notesDestination, !notesInstall.Running() || !needsInstall);
-        Show(writeNotesRow, style != MeetingNotesStyle.Extractive && document.Segments.Count > 0);
-        Show(writeNotes, !needsInstall); Show(notesInstall.OnNotesTab.Button, needsInstall);
+        Show(notesInstall.OnNotesTab.Button, settings.MeetingNotesStyle == MeetingNotesStyle.LocalModel && !MeetingNotesModel.IsInstalled(settings));
+        Show(writeNotes, document.Segments.Count > 0 || document.WrittenNotes is not null);
         writeNotes.IsEnabled = notesCancellation is null && !IsRecording;
+    }
+    private void OpenWriters()
+    {
+        if (selected is not { } document) return;
+        var menu = WriterChoices(document);
+        menu.PlacementTarget = writeNotes;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+    internal System.Windows.Controls.ContextMenu WriterChoices(MeetingDocument document)
+    {
+        var menu = new System.Windows.Controls.ContextMenu();
+        var written = document.WrittenNotes;
+        var api = written?.Model.EndsWith(" through the API", StringComparison.Ordinal) == true;
+        var rules = WorkspacePages.PrivacyChoice("Rules on this PC", "Extracts decisions, tasks and times.", false, written is null,
+            () => { if (ReferenceEquals(document, selected)) _ = UseRuleNotesAsync(); });
+        menu.Items.Add(rules);
+        if (written is not null)
+        {
+            var preview = new MenuItem { Header = "Preview rules without replacing notes" };
+            preview.Click += (_, _) =>
+            {
+                if (!ReferenceEquals(document, selected)) return;
+                ShowNotesText(document, MeetingHistory.RuleNotesOnPage(document));
+                notesWrittenBy.Text = "Rule-based preview";
+                notesDestination.Text = "Saved notes are unchanged. Copy and Export still use the saved notes.";
+                ListsOf(document).Notes.Report(new("notes-preview", NoticeKind.Note, "Viewing rule-based notes", "The saved notes are still available.",
+                    Action: new("Return to saved notes", UpdateNotes)));
+            };
+            menu.Items.Add(preview);
+        }
+        var installed = MeetingNotesModel.IsInstalled(settings);
+        var localCount = ModelNotes.Parts(document, ModelNotes.MaximumLocalTranscriptCharacters(settings.MeetingNotesContextTokens)).Count;
+        var local = WorkspacePages.PrivacyChoice("Meeting notes model on this PC", installed ? localCount == 0 ? "No usable rows fit the model context." : $"Runs locally in {localCount} part(s). Nothing leaves this PC." : "Not installed. " + NotesInstallOffer,
+            false, written is not null && !api, () => { if (ReferenceEquals(document, selected)) BeginWriting(MeetingNotesStyle.LocalModel, null); });
+        local.IsEnabled = installed && localCount > 0;
+        menu.Items.Add(local);
+        var connection = settings.Snapshot();
+        connection.MeetingNotesStyle = MeetingNotesStyle.Api;
+        var configured = connection.RewriteEndpoint.Length > 0 && connection.RewriteModel.Length > 0;
+        var destination = MeetingNotesWriter.Destination(connection);
+        var count = MeetingNotesWriter.Parts(document, connection).Count;
+        var details = NotesTemplates.IsBuiltIn(NotesTemplates.Of(document).Id) ? "" : ", template instructions and point headings";
+        var remote = WorkspacePages.PrivacyChoice(configured ? destination + " through the API" : "API connection",
+            configured ? count == 0 ? "No usable transcript rows fit a request." : (count > 1 ? $"{count} requests, with confirmation. " : "") + $"Sends this meeting’s title, languages, vocabulary{details} and transcript text, never audio." : "Set up the API under Text style.",
+            true, api, () => { if (ReferenceEquals(document, selected)) BeginWriting(MeetingNotesStyle.Api, connection); });
+        remote.IsEnabled = configured && count > 0;
+        menu.Items.Add(remote);
+        var defaults = new MenuItem { Header = "Models and defaults…" };
+        defaults.Click += (_, _) => openNotesSettings();
+        menu.Items.Add(defaults);
+        return menu;
     }
     // The install of the meeting notes model started or ended, or what is installed changed: the Notes tab and the notes style follow.
     internal void FollowNotesInstall()
@@ -569,6 +787,10 @@ internal sealed partial class MeetingsPanel
     private void ShowNotesText(MeetingDocument document, string notes)
     {
         var shown = new System.Text.StringBuilder();
+        var template = document.WrittenNotes is { } written ? NotesTemplates.Of(written) : NotesTemplates.Of(document);
+        var headings = template.Sections.Select(section => document.WrittenNotes is null ? section.RuleHeading : section.Heading).ToHashSet();
+        var tasks = new Queue<ActionItem>(ActionItems.Of(document));
+        var inTasks = false;
         void Add(Paragraph paragraph, string part)
         {
             void AddText(string text)
@@ -577,22 +799,54 @@ internal sealed partial class MeetingsPanel
                 for (var line = 0; line < lines.Length; line++)
                 {
                     if (line > 0) paragraph.Inlines.Add(new LineBreak());
-                    if (lines[line].Length > 0) paragraph.Inlines.Add(new Run(lines[line]));
+                    var value = lines[line];
+                    if (value.Length == 0) continue;
+                    if (headings.Contains(value))
+                    {
+                        inTasks = NotesTemplates.IsActionHeading(value);
+                        paragraph.Inlines.Add(new Run(value.Split(" — ")[0].ToUpperInvariant())
+                        {
+                            FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WorkspacePages.Theme<Brush>("Muted"), ToolTip = value
+                        });
+                        continue;
+                    }
+                    if (value.StartsWith("- ", StringComparison.Ordinal))
+                    {
+                        value = value[2..];
+                        if (inTasks && tasks.TryPeek(out var task) && value.StartsWith(task.Text.Split('\n')[0], StringComparison.Ordinal))
+                        {
+                            tasks.Dequeue();
+                            var done = new CheckBox { Style = WorkspacePages.Theme("SelectionBox"), IsChecked = ActionItems.IsDone(document, task), IsEnabled = !IsRecording, Focusable = true };
+                            AutomationProperties.SetName(done, "Done: " + task.Text);
+                            done.Checked += (_, _) => SetActionItemDone(task, true);
+                            done.Unchecked += (_, _) => SetActionItemDone(task, false);
+                            paragraph.Inlines.Add(new InlineUIContainer(done) { BaselineAlignment = BaselineAlignment.Center });
+                            paragraph.Inlines.Add(new Run("  "));
+                        }
+                        else paragraph.Inlines.Add(new Run("•  ") { Foreground = WorkspacePages.Theme<Brush>("Muted") });
+                    }
+                    var owner = value.LastIndexOf(" · Owner: ", StringComparison.Ordinal);
+                    if (owner < 0) paragraph.Inlines.Add(new Run(value));
+                    else
+                    {
+                        paragraph.Inlines.Add(new Run(value[..owner] + "  "));
+                        paragraph.Inlines.Add(new Run(" " + value[(owner + 10)..].Trim() + " ") { FontSize = 12, Background = WorkspacePages.Theme<Brush>("Selected") });
+                    }
                 }
             }
             foreach (var piece in MeetingHistory.ReadableNotes(part, document.Title))
             {
                 shown.Append(piece.Text);
                 if (piece.SegmentId is null) { AddText(piece.Text); continue; }
-                var link = new Hyperlink(new Run(piece.Text)) { Foreground = WorkspacePages.Theme<Brush>("AccentHover"), TextDecorations = null, Cursor = System.Windows.Input.Cursors.Hand, ToolTip = "Show this row in the transcript" };
+                var link = new Hyperlink(new Run(" " + piece.Text.Trim('[', ']').Replace(' ', '\u00a0') + " ")) { FontSize = 11.5, Background = WorkspacePages.Theme<Brush>("HitRow"), Foreground = WorkspacePages.Theme<Brush>("NoteText"), TextDecorations = null, Cursor = System.Windows.Input.Cursors.Hand, ToolTip = "Show this row in the transcript" };
                 link.Click += (_, _) => ShowRow(piece);
                 AutomationProperties.SetName(link, "Show the row " + piece.Text.Trim('[', ']'));
                 paragraph.Inlines.Add(link);
             }
         }
         var body = new Paragraph { Margin = new(0), LineHeight = 20 };
-        Add(body, MeetingMarks.WithoutSection(document, notes));
-        var flow = new FlowDocument(body) { PagePadding = new(0), FontFamily = new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI"), FontSize = 13.5 };
+        Add(body, MeetingMarks.WithoutSection(document, notes).TrimStart());
+        var flow = new FlowDocument(body) { PagePadding = new(0), FontFamily = new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI"), FontSize = 13 };
         if (document.Marks.Count > 0)
         {
             var marks = new Paragraph { Margin = new(0, 20, 0, 0), LineHeight = 20 };
@@ -690,50 +944,74 @@ internal sealed partial class MeetingsPanel
         if (notesMeeting is null) return;
         var elapsed = (DateTime.UtcNow - notesStarted).TotalSeconds;
         // A dictation disables this page until it is done, so during its wait Cancel here cannot be reached; Cancel on Dictate can.
-        notesProgress.Text = $"Writing notes for “{notesMeeting.Title}” with {notesDestinationOfRun}" + (elapsed >= 2 ? $" · {elapsed:0} s" : "") + ". You can keep using Private Flow."
+        notesProgress.Text = $"Writing notes for “{notesMeeting.Title}” with {notesDestinationOfRun}{partProgress}" + (elapsed >= 2 ? $" · {elapsed:0} s" : "") + ". You can keep using Private Flow."
             + (notesDestinationOfRun == MeetingNotesWriter.LocalDestination ? " " + LocalNotesBlockDictation : "");
     }
+    private string partProgress = "";
+    public string? ActiveNotesHost { get; private set; }
+    public bool WritingThroughApi { get; private set; }
+    public event Action? WriterChanged;
     private string notesDestinationOfRun = "";
     internal const string LocalNotesBlockDictation = "A Local polish dictation waits until the notes are done and locks this page meanwhile; Cancel on the Dictate page keeps its Clean text unpasted and unlocks the page.";
     // Only this meeting's Write notes press may send its transcript text to the API, never audio; failures keep the extractive notes.
-    private async Task WriteNotesAsync()
+    internal void BeginWriting(MeetingNotesStyle writer, Settings? connection)
     {
-        if (IsRecording || selected is not { } document || notesCancellation is not null || settings.MeetingNotesStyle == MeetingNotesStyle.Extractive) return;
+        if (notesWriting.IsCompleted && !quitting) notesWriting = WriteNotesAsync(writer, connection);
+    }
+    private async Task WriteNotesAsync(MeetingNotesStyle writer, Settings? connection)
+    {
+        if (IsRecording || selected is not { } document || notesCancellation is not null || writer == MeetingNotesStyle.Extractive) return;
         // The notes are written from the saved transcript, so edits are saved first, but only when the user agrees.
         if (HasUnsavedEdits())
         {
             if (!await ConfirmAsync("Write notes", $"“{document.Title}” has edits you have not saved. Save them and write the notes from the saved transcript?", "Save and write notes")
                 || !ReferenceEquals(selected, document) || notesCancellation is not null || !SaveEdits(quiet: true)) return;
         }
+        if (quitting) return;
         var copy = JsonSerializer.Deserialize<MeetingDocument>(JsonSerializer.Serialize(document))!;
         var snapshot = settings.Snapshot();
-        // The button names where the text goes; preferences applied since it was labelled must not send it elsewhere.
-        if (snapshot.MeetingNotesStyle == MeetingNotesStyle.Api && (string)writeNotes.Content != $"Write notes with {MeetingNotesWriter.Destination(snapshot)}")
+        snapshot.MeetingNotesStyle = writer;
+        // A menu that predates a connection change cannot authorize a different destination.
+        if (writer == MeetingNotesStyle.Api && (connection is null || snapshot.RewriteEndpoint != connection.RewriteEndpoint ||
+            snapshot.RewriteModel != connection.RewriteModel || snapshot.RewriteKeyVariable != connection.RewriteKeyVariable))
         {
             UpdateNotes();
             ListsOf(document).Notes.Report(new("notes-destination-changed", NoticeKind.Warning, "The API connection changed", "Check where the button sends the transcript and press it again."));
             return;
         }
         using var cancellation = new CancellationTokenSource();
+        var requests = MeetingNotesWriter.Parts(copy, snapshot).Count;
+        if (writer == MeetingNotesStyle.Api && requests > 1 &&
+            (!await ConfirmAsync($"Send {requests} requests?", $"Send “{copy.Title}” in {requests} parts to {MeetingNotesWriter.Destination(snapshot)}? Each request includes the meeting title, languages, vocabulary, applicable template instructions and point headings, and part of the transcript. No audio or screenshots. Your provider may charge for each request.", $"Send {requests} requests")
+                || !ReferenceEquals(document, selected) || notesCancellation is not null || settings.RewriteEndpoint != snapshot.RewriteEndpoint ||
+                settings.RewriteModel != snapshot.RewriteModel || settings.RewriteKeyVariable != snapshot.RewriteKeyVariable)) return;
+        if (quitting) return;
+        partProgress = "";
+        ActiveNotesHost = writer == MeetingNotesStyle.Api && Uri.TryCreate(snapshot.RewriteEndpoint, UriKind.Absolute, out var apiAddress) ? apiAddress.Authority : null;
         notesCancellation = cancellation; notesMeeting = document; notesStarted = DateTime.UtcNow; notesRuns.Remove(document.Id);
         var notesOfRun = ListsOf(document).Notes;
         notesOfRun.Clear("notes-destination-changed"); notesOfRun.Clear("notes-not-saved");
         notesDestinationOfRun = MeetingNotesWriter.Destination(snapshot);
+        WritingThroughApi = writer == MeetingNotesStyle.Api; WriterChanged?.Invoke();
         notesTimer.Start(); UpdateNotes();
         MeetingNotesResult result;
         // The template the request is written for, which a template edited or deleted meanwhile does not change.
         var writtenWith = NotesTemplates.Of(copy).Id;
-        try { result = await MeetingNotesWriter.WriteAsync(copy, snapshot, cancellation.Token, CompleteNotes); }
+        try { result = await MeetingNotesWriter.WriteAsync(copy, snapshot, cancellation.Token, CompleteNotes, requests, new Progress<(int Current, int Count)>(step =>
+        {
+            if (ReferenceEquals(notesCancellation, cancellation) && step.Count > 1) { partProgress = $" · part {step.Current} of {step.Count}"; UpdateNotesProgress(); }
+        })); }
         finally
         {
             notesCancellation = null; notesMeeting = null; notesTimer.Stop();
+            WritingThroughApi = false; ActiveNotesHost = null; WriterChanged?.Invoke();
             // The refusals that waited for these notes no longer hold.
             historyNotices.Clear(NotesBeingWrittenKey); meetingNotices.Clear(NotesBeingWrittenKey);
         }
         if (result.Written)
         {
             var notes = new MeetingWrittenNotes { Text = result.Text, Model = result.Model ?? notesDestinationOfRun, Written = DateTimeOffset.UtcNow, Transcript = MeetingHistory.TranscriptFingerprint(copy),
-                Template = writtenWith };
+                Template = writtenWith, Actions = result.Actions };
             try
             {
                 // The file on disk, not the page's copy, so edits not saved meanwhile stay unsaved.
@@ -766,7 +1044,7 @@ internal sealed partial class MeetingsPanel
     private async Task UseRuleNotesAsync()
     {
         if (IsRecording || selected is not { WrittenNotes: { } written } document) return;
-        if (!await ConfirmAsync("Go back to the rule-based notes", $"Discard the notes {written.Model} wrote for this meeting? The notes built by rules on this PC show instead; writing them again sends the transcript again.", "Discard written notes")) return;
+        if (!await ConfirmAsync("Go back to the rule-based notes", $"Discard the notes {written.Model} wrote for this meeting? The notes built by rules on this PC show instead; choosing the API to write them again sends the transcript again.", "Discard written notes")) return;
         try
         {
             var stored = archive.Load(document.Id); stored.WrittenNotes = null; archive.Save(stored);
@@ -800,15 +1078,32 @@ internal sealed partial class MeetingsPanel
         try { return MeetingHistory.RowsDiffer(document, archive.Load(document.Id)); }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException) { return true; }
     }
-    // Save edits is the prominent action only while there is something to save.
+    private Dictionary<string, MeetingSegment>? savedRows;
     private void UpdateSaveEdits()
     {
-        if (selected is not null && DiffersFromDisk(selected)) saveEdits.Style = WorkspacePages.Theme("Primary");
-        else
+        if (selected is null) return;
+        try { savedRows = archive.Load(selected.Id).Segments.ToDictionary(row => row.Id); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException or ArgumentException)
+        { savedRows = null; }
+        CountEdits(null, false, "");
+    }
+
+    private void CountEdits(MeetingSegment? editing, bool speaker, string value)
+    {
+        if (selected is null) return;
+        var changes = savedRows is null ? 1 : 0;
+        if (savedRows is not null)
         {
-            saveEdits.ClearValue(StyleProperty);
-            if (selected is not null) { ListsOf(selected).Meeting.Clear(UnsavedEditsKey); ListsOf(selected).Meeting.Clear(EditsKeptKey); }
+            foreach (var row in selected.Segments)
+            {
+                if (!savedRows.TryGetValue(row.Id, out var original)) { changes++; continue; }
+                if ((row == editing && speaker ? value : row.Speaker) != original.Speaker) changes++;
+                if ((row == editing && !speaker ? value : row.Text) != original.Text) changes++;
+            }
         }
+        editCount.Text = changes == 1 ? "1 unsaved edit" : $"{changes} unsaved edits";
+        Show(editBar, changes > 0);
+        if (changes == 0) { ListsOf(selected).Meeting.Clear(UnsavedEditsKey); ListsOf(selected).Meeting.Clear(EditsKeptKey); }
     }
 
     private static string UnsavedEditsQuestion(MeetingDocument document) => $"Your edits to the transcript of “{document.Title}” are not saved yet.";
@@ -912,8 +1207,8 @@ internal sealed partial class MeetingsPanel
             + (edited ? "the edits you have not saved." : "edits."), "Re-transcribe")) return;
         var snapshot = settings.Snapshot();
         // A meeting recorded before the shared vocabulary keeps its own terms; the prompt adds the shared ones.
-        document.Languages = SelectedLanguages;
-        var finished = await RunFinishingAsync(async (reporter, token) => { await MeetingCapture.RetryAsync(archive, document, snapshot, token, reporter); return "Meeting transcribed again locally."; }, document);
+        var languages = SelectedLanguages;
+        var finished = await RunFinishingAsync(async (reporter, token) => { await MeetingCapture.RetryAsync(archive, document, snapshot, token, reporter, languages); return "Meeting transcribed again locally."; }, document);
         // A cancelled or failed pass leaves the transcript as it was, so the rows edited on the page stay, still unsaved.
         if (finished) { WriteToNotesFolder(document); ForgetOffer(document.Id); }
         if (finished || !edited) Show(document); else KeepEdits(document, shown);
@@ -957,7 +1252,7 @@ internal sealed partial class MeetingsPanel
                 return;
             }
             if ((ChooseExportFile ?? PickExportFile)(kind) is not { } file) return;
-            if (kind == ExportKind.Backup) archive.Export(saved.Id, file, MeetingHistory.ExportedNotes(saved, withScreenshotNames: true));
+            if (kind == ExportKind.Backup) await Task.Run(() => archive.Export(saved.Id, file, MeetingHistory.ExportedNotes(saved, withScreenshotNames: true)));
             else MeetingArchive.WriteExport(file, kind switch
             {
                 ExportKind.Calendar => calendar!,
@@ -970,22 +1265,72 @@ internal sealed partial class MeetingsPanel
             report(kind == ExportKind.Calendar ? "Action items exported as calendar tasks to a local file; nothing was sent. Import the file into your calendar or task app."
                 : "Meeting exported. Exported text, audio and screenshots are private; keep the file in a location you control.");
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or JsonException)
         { ListsOf(document).Meeting.Report(new("history-export-failed", NoticeKind.Error, "Export failed", ex.Message)); }
     }
     // With Write notes to a folder on under Meeting defaults, the notes the meeting shows go to its own file there whenever they change.
-    private void WriteToNotesFolder(MeetingDocument document)
+    private Task notesWrites = Task.CompletedTask;
+    private void WriteToNotesFolder(MeetingDocument document) => QueueNotesWrite(document, null);
+    private void RenameInNotesFolder(MeetingDocument document, string previousTitle) => QueueNotesWrite(document, previousTitle);
+    private void QueueNotesWrite(MeetingDocument document, string? previousTitle)
     {
         if (!settings.WriteNotesToFolder) return;
+        var folder = settings.NotesFolder;
+        var snapshot = JsonSerializer.Deserialize<MeetingDocument>(JsonSerializer.Serialize(document))!;
+        notesWrites = PlaceInNotesFolderAsync(notesWrites, snapshot, folder, previousTitle);
+    }
+    private async Task PlaceInNotesFolderAsync(Task previous, MeetingDocument document, string folder, string? previousTitle)
+    {
         try
         {
-            var (file, written) = NotesFolder.Write(document, settings.NotesFolder, Settings.Root);
+            await previous;
+            if (!settings.WriteNotesToFolder || settings.NotesFolder != folder) return;
+            var result = await Task.Run(() => previousTitle is null ? NotesFolder.Write(document, folder, Settings.Root)
+                : NotesFolder.Rename(document, previousTitle, folder, Settings.Root));
+            if (result is not { } placed) return;
+            var (file, written) = placed;
             if (written) ListsOf(document).Meeting.Clear(NotesFolderFailedKey);
             else ListsOf(document).Meeting.Report(new(NotesFolderFailedKey, NoticeKind.Warning, "The notes file was left as it is",
                 $"“{Path.GetFileName(file)}” in your notes folder changed after Private Flow wrote it, so it was not replaced. Delete or rename it to have the notes written there again."));
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
-        { ListsOf(document).Meeting.Report(new(NotesFolderFailedKey, NoticeKind.Error, "The notes were not written to your notes folder", ex.Message + " Change the folder under Settings → Meeting defaults.")); }
+        {
+            // A refused folder needs another folder; a file that could not be written or moved, as while another program holds it open, stays as it was.
+            var advice = ex is InvalidOperationException ? " Change the folder under Settings → Meeting defaults." : " The file there stays as it was; close the program that has it open and save or rename again, or change the folder under Settings → Meeting defaults.";
+            ListsOf(document).Meeting.Report(new(NotesFolderFailedKey, NoticeKind.Error, "The notes were not written to your notes folder", ex.Message + advice,
+                Action: new("Retry", () => RetryNotesWrite(document.Id, previousTitle))));
+        }
+    }
+    private void RetryNotesWrite(string id, string? previousTitle)
+    {
+        try { QueueNotesWrite(archive.Load(id), previousTitle); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+        { historyNotices.Report(new("history-read-failed", NoticeKind.Error, "The meeting could not be read", ex.Message)); }
+    }
+    internal async Task RestoreAsync(string path)
+    {
+        await ArchiveReady;
+        if (ImportRefused() || !await ConfirmAsync("Restore backup", "Create a separate local meeting with the saved transcript, notes, marks, screenshots and any retained audio? Existing meetings are unchanged.", "Restore") || ImportRefused()) return;
+        using var cancellation = new CancellationTokenSource();
+        BeginFinishing(_ => cancellation.Cancel(), "Restoring meeting backup", FinishingTexts.Import);
+        MeetingDocument? restored = null;
+        var message = "Restore cancelled.";
+        try
+        {
+            restored = await Task.Run(() => archive.Restore(path, cancellation.Token));
+            meetingNotices.Clear("meeting-restore-failed");
+            message = "Meeting restored. Open History to review it.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException)
+        {
+            message = "Meeting backup could not be restored.";
+            meetingNotices.Report(new("meeting-restore-failed", NoticeKind.Error, message, ex.Message));
+        }
+        finally { EndFinishing(message, message, restored is null && !cancellation.IsCancellationRequested); }
+        if (restored is null || KeepsUnsavedEdits(restored)) return;
+        Show(restored);
+        if (HostShowing) openHistory();
     }
     private async Task DeleteAsync()
     {
@@ -993,19 +1338,31 @@ internal sealed partial class MeetingsPanel
         if (!await ConfirmAsync("Delete meeting", "Permanently delete this meeting with its local audio and screenshots?", "Delete meeting")) return;
         try
         {
-            archive.Delete(document.Id); ClearSelection(); transcript.Clear();
-            Refresh(); report("Meeting deleted from this PC.");
+            archive.Delete(document.Id); ClearSelection(); ShowPreview([]);
+            await RefreshAsync(); report("Meeting deleted from this PC.");
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
         { ListsOf(document).Meeting.Report(new("history-delete-failed", NoticeKind.Error, "The meeting was not deleted", ex.Message)); }
     }
     private async Task DeleteExpiredAsync()
     {
-        if (IsRecording || NotesBeingWritten(archive.Expired(settings.MeetingRetentionDays, DateTimeOffset.UtcNow), historyNotices)) return;
-        if (!await ConfirmAsync("Delete expired meetings", "Permanently delete completed meetings older than the saved retention period?", "Delete expired meetings")) return;
-        try { report($"Deleted {archive.DeleteExpired(settings.MeetingRetentionDays, DateTimeOffset.UtcNow)} expired meetings."); historyNotices.Clear("history-expired-not-deleted"); Refresh(); }
+        if (IsRecording) return;
+        try
+        {
+            var days = settings.MeetingRetentionDays;
+            var now = DateTimeOffset.UtcNow;
+            var candidates = await Task.Run(() => archive.Expired(days, now));
+            if (IsRecording || NotesBeingWritten(candidates, historyNotices)) return;
+            if (candidates.Count == 0) { ShowRetention(); return; }
+            var titles = string.Join("\n", candidates.Select(item => $"{item.Started.LocalDateTime:d}  {item.Title}"));
+            if (!await ConfirmAsync("Delete expired meetings", $"Permanently delete these {candidates.Count} meetings, including local audio and screenshots? Exported notes and backups remain.\n\n{titles}", "Delete these meetings")
+                || NotesBeingWritten(candidates, historyNotices)) return;
+            report($"Deleted {archive.DeleteConfirmed(candidates, days, now)} expired meetings.");
+            historyNotices.Clear("history-expired-not-deleted");
+            await RefreshAsync();
+        }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
-        { historyNotices.Report(new("history-expired-not-deleted", NoticeKind.Error, "Expired meetings were not deleted", ex.Message)); }
+        { historyNotices.Report(new("history-expired-not-deleted", NoticeKind.Error, "Some meetings could not be deleted", ex.Message)); await RefreshAsync(); }
     }
     // Actions that change the archive or start work wait while a meeting records or a transcript is finished; reading and searching do not.
     private void SetHistoryActions(bool enabled)

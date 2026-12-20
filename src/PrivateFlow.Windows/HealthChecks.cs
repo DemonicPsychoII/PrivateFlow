@@ -6,6 +6,7 @@ namespace PrivateFlow.Windows;
 
 internal static class HealthChecks
 {
+    internal static long? LastInsertionMilliseconds { get; set; }
     private static double? cold, warm;
     // An optional model that was never set up has an empty path, which FileInfo rejects.
     private static long Size(string path) { try { return new FileInfo(path).Length; } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return 0; } }
@@ -18,7 +19,7 @@ internal static class HealthChecks
         LocalRewriteModelBytes = Size(settings.LocalRewriteModelPath), MeetingNotesModelBytes = Size(settings.MeetingNotesModelPath), settings.SpeechDetection, settings.KeepModelWarm,
         MicrophonePinned = settings.MicrophoneId.Length > 0, ProfileCount = settings.Profiles.Count,
         CorrectionCount = settings.Corrections.Count, SnippetCount = settings.Snippets.Count,
-        ColdSpeechSeconds = cold, WarmSpeechSeconds = warm, AudioNetworkTransfer = false
+        ColdSpeechSeconds = cold, WarmSpeechSeconds = warm, LastInsertionMilliseconds, AudioNetworkTransfer = false
     };
     public static string Describe(Settings settings) =>
         $"Speech runtime: {(File.Exists(settings.EnginePath) ? "ready" : "missing")}\nSpeech model: {Size(settings.ModelPath) / 1024 / 1024} MB\n" +

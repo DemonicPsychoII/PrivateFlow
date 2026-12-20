@@ -169,13 +169,19 @@ public static class SpeechSegmentation
     // loudest tenth of its segments). Without both, as with headphones or when nobody spoke into the microphone, the segment stays:
     // a duplicated show line costs less than a lost reply. Microphone segments come with their level in dBFS (Level).
     public static IReadOnlySet<int> Echoes(IReadOnlyList<(TranscriptSegment Segment, double Level)> microphone, IReadOnlyList<TranscriptSegment> system,
-        double share = 0.6, double tolerance = 0.5, double quieterBy = 10)
+        double share = 0.6, double tolerance = 0.5, double quieterBy = 10, CancellationToken token = default)
     {
         if (microphone.Count == 0) return new HashSet<int>();
         var levels = microphone.Select(entry => entry.Level).Order().ToArray();
         var speech = levels[(int)Math.Ceiling(0.9 * levels.Length) - 1];
-        return Enumerable.Range(0, microphone.Count)
-            .Where(index => microphone[index].Level <= speech - quieterBy && SaysSystemWords(microphone[index].Segment, system, share, tolerance)).ToHashSet();
+        var echoes = new HashSet<int>();
+        for (var index = 0; index < microphone.Count; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            var entry = microphone[index];
+            if (entry.Level <= speech - quieterBy && SaysSystemWords(entry.Segment, system, share, tolerance)) echoes.Add(index);
+        }
+        return echoes;
     }
     // System words take times spread evenly over their segment, so a long system segment does not lend the microphone words said
     // many seconds away.

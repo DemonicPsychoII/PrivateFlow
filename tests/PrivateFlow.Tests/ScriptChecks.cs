@@ -25,7 +25,7 @@ static class ScriptChecks
                 $marked = Get-MarkedReference "No hay $ningun error; $jamas." 'es'
                 if (-not $marked.Contains("[$ningun]") -or -not $marked.Contains("[$jamas]")) { throw 'Accented Spanish negations were not marked.' }
                 $joaquin = 'Joaqu' + [char]0xed + 'n'
-                foreach ($script in 'meeting-eval.ps1','full-eval.ps1') {
+                foreach ($script in 'meeting-eval.ps1','verify.ps1') {
                     $tree = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Scripts $script), [ref]$tokens, [ref]$errors)
                     if ($errors) { throw "Syntax errors in $script" }
                     $literals = @($tree.FindAll({param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst]}, $true) | ForEach-Object Value)

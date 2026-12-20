@@ -39,6 +39,7 @@ internal sealed class TrayIcon : IDisposable
     // A gently moving tray mark while transcribing; the pill shows the same state.
     public void AnimateProcessing()
     {
+        if (!System.Windows.SystemParameters.ClientAreaAnimation) return;
         if (++processingFrame % 3 == 0) notifyIcon.Icon = BrandArt.TrayIcon(BrandState.Processing, processingFrame / 3 % 9);
     }
     public void ShowBalloon(int milliseconds, string title, string text, Forms.ToolTipIcon icon) => notifyIcon.ShowBalloonTip(milliseconds, title, text, icon);

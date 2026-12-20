@@ -1,7 +1,9 @@
 ﻿# Runs every automated check of Private Flow and prints one pass/fail line with the accuracy metrics the next
 # improvement round is judged on. Local only: real engines, synthetic and real speech, isolated data folders.
-# Default (installed engine): build with pure checks, smoke test, workspace check, dictation and meeting accuracy.
-# -Full adds every speech backend and model setup-engine.ps1 offers, in an isolated data root under artifacts\engine-matrix.
+# Default (installed engine): build with pure checks, smoke test, workspace check, worker faults, imports, dictation and meeting
+# accuracy. -Full adds every speech backend and model setup-engine.ps1 offers, each in an isolated data root. The pure checks, engine
+# checks and evaluations run as the jobs of scripts/verify.ps1 -Tier engine -WithPure, side by side as GPU memory and processor cores
+# allow, each engine job with the resources it used; the summary reads their reports.
 [CmdletBinding()]
 param(
     [switch]$Full,
@@ -15,7 +17,9 @@ param(
     [string]$Recordings = $env:PRIVATE_FLOW_EVALUATION_RECORDINGS,
     # A model to try for the final pass: every engine with a meeting model runs its meeting steps again with this one in its place
     # (downloaded once into artifacts\test-assets, pinned in eval-common.ps1).
-    [ValidateSet('', 'large-v3-q5_0')][string]$TrialFinalPassModel = ''
+    [ValidateSet('', 'large-v3-q5_0')][string]$TrialFinalPassModel = '',
+    # GPU jobs at once, as verify.ps1 -GpuSlots: 0 runs them side by side while the GPU memory they need fits, 1 one at a time.
+    [ValidateRange(0, 16)][int]$GpuSlots = 0
 )
 . (Join-Path $PSScriptRoot 'eval-common.ps1')
 $taskRoot = Join-Path $EvalOutput 'full-eval'
@@ -37,10 +41,11 @@ function Invoke-Script([string]$script, [string[]]$arguments) {
 }
 
 if (-not $SkipBuild) {
-    Invoke-Step 'Build, pure checks and portable package' {
-        $output = Invoke-Script 'build.ps1' @('-Portable')
-        if ($output -notmatch '(\d+) safety and preference checks passed') { throw 'The pure checks did not report.' }
-        "$($Matches[1]) pure checks passed"
+    # The pure checks run as verify.ps1's jobs beside the engine jobs instead of one after the other before them.
+    Invoke-Step 'Build and portable package' {
+        $output = Invoke-Script 'build.ps1' @('-Portable', '-SkipSafetyChecks')
+        if ($output -notmatch 'Verification host: ') { throw 'The build did not report the verification host.' }
+        'package and verification host built'
     }
 }
 Invoke-Step 'Uninstall script (fake installations in TEMP)' {
@@ -51,14 +56,37 @@ Invoke-Step 'Uninstall script (fake installations in TEMP)' {
 $App = Get-EvalApp $App
 $Verification = Get-VerificationHost $App
 $taskInstalled = Get-InstalledEngine
-Invoke-Step 'Smoke test (installed engine, synthetic speech)' { $null = Invoke-Script 'smoke-test.ps1' @('-App', $App); 'negation and number kept' }
-Invoke-Step 'Workspace verification (--verify-workspace)' {
-    $data = Join-Path $taskRoot 'workspace-data'; $output = Join-Path $taskRoot 'workspace'
-    Write-EvalSettings $data $taskInstalled 'auto' $true
-    $result = Invoke-WorkspaceVerification $Verification $data $output
-    if (-not $result.Passed) { throw "Workspace verification failed after $(@($result.Checks).Count) checks: $($result.Error)" }
-    "$(@($result.Checks).Count) checks passed"
+
+# The smoke test, the workspace verification, the worker faults, the imports, every setup and every evaluation, and after a build the
+# pure checks: verify.ps1's jobs, each in its own folder. Its report gives each engine job as a step of this run, the pure checks as one.
+$taskEngineOutput = Join-Path $taskRoot 'engine'
+$taskEngineArguments = @('-Tier', 'engine', '-SkipBuild', '-App', $App, '-Output', $taskEngineOutput, '-GpuSlots', "$GpuSlots") + @($(if (-not $SkipBuild) { '-WithPure' })) +
+    @($(if ($Full) { '-Full'; '-Backends'; (@($Backends | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) -join ',') })) + @($(if ($TrialFinalPassModel) { '-TrialFinalPassModel'; $TrialFinalPassModel }))
+$taskPreviousRecordings = $env:PRIVATE_FLOW_EVALUATION_RECORDINGS
+Write-Host '== Engine checks and evaluations (scripts/verify.ps1 -Tier engine)' -ForegroundColor Cyan
+try {
+    $env:PRIVATE_FLOW_EVALUATION_RECORDINGS = $(if ($Recordings -and (Test-Path -LiteralPath $Recordings -PathType Container)) { (Resolve-Path -LiteralPath $Recordings).Path } else { $null })
+    $null = Invoke-Script 'verify.ps1' $taskEngineArguments
+} catch { Write-Host "FAIL engine checks: $_" -ForegroundColor Red }
+finally { $env:PRIVATE_FLOW_EVALUATION_RECORDINGS = $taskPreviousRecordings }
+$taskEngineReport = $(if (Test-Path -LiteralPath (Join-Path $taskEngineOutput 'report.json')) { Get-Content -LiteralPath (Join-Path $taskEngineOutput 'report.json') -Raw -Encoding UTF8 | ConvertFrom-Json })
+if (-not $taskEngineReport) { $taskSteps.Add([pscustomobject]@{ Name = 'Engine checks and evaluations'; Passed = $false; Detail = 'verify.ps1 wrote no report'; Minutes = 0 }) }
+$taskPureJobs = @($(if ($taskEngineReport) { $taskEngineReport.steps | Where-Object { $_.step -like 'pure/*' } }))
+if ($taskPureJobs.Count) {
+    $taskPureFailed = @($taskPureJobs | Where-Object result -ne 'pass')
+    $taskPureChecks = ($taskPureJobs | Where-Object resultFile | ForEach-Object { (Get-Content -LiteralPath $_.resultFile -Raw -Encoding UTF8 | ConvertFrom-Json).checks } | Measure-Object -Sum).Sum
+    $taskPureStarts = @($taskPureJobs | Where-Object started | ForEach-Object { [DateTimeOffset]$_.started })
+    $taskPureEnd = @($taskPureJobs | Where-Object started | ForEach-Object { ([DateTimeOffset]$_.started).AddSeconds($_.durationSeconds) } | Sort-Object)[-1]
+    $taskSteps.Add([pscustomobject]@{ Name = "Pure checks ($($taskPureJobs.Count) groups beside the engine jobs)"; Passed = $taskPureFailed.Count -eq 0
+        Detail = $(if ($taskPureFailed.Count) { "failed: $(@($taskPureFailed | ForEach-Object { "$($_.step): $($_.detail)" }) -join '; ')" } else { "$taskPureChecks pure checks passed" })
+        Minutes = $(if ($taskPureStarts.Count) { [math]::Round(($taskPureEnd - ($taskPureStarts | Sort-Object)[0]).TotalMinutes, 1) } else { 0 }) })
 }
+foreach ($taskJob in @($(if ($taskEngineReport) { $taskEngineReport.steps | Where-Object { $_.step -notlike 'pure/*' } }))) {
+    $taskDetail = $(if ($taskJob.detail) { $taskJob.detail } elseif ($taskJob.step -eq 'engine/workspace-verification' -and $taskJob.resultFile) { "$(@((Get-Content -LiteralPath $taskJob.resultFile -Raw -Encoding UTF8 | ConvertFrom-Json).Checks).Count) checks passed" } else { '' })
+    if ($taskJob.ranAgain) { $taskDetail = "ran again alone: $($taskJob.ranAgain)" }
+    $taskSteps.Add([pscustomobject]@{ Name = $taskJob.step; Passed = $taskJob.result -eq 'pass'; Detail = $taskDetail; Minutes = [math]::Round($taskJob.durationSeconds / 60, 1); Resources = $taskJob.resources })
+}
+
 if ($DesktopChecks) {
     foreach ($taskMode in '--verify-overlay', '--verify-insert') {
         Invoke-Step "Desktop check $taskMode" {
@@ -76,78 +104,22 @@ if ($DesktopChecks) {
     Invoke-Step 'UI smoke test (UI Automation, isolated data)' { $null = Invoke-Script 'ui-smoke-test.ps1' @('-App', $Verification); 'passed' }
 }
 
-# The engines to measure: the installed one (read only) and, with -Full, every pinned backend and model in an isolated root.
-$taskEngines = @($taskInstalled)
-if ($Full) {
-    $taskMatrix = Join-Path $EvalArtifacts 'engine-matrix'
-    $taskOwner = Join-Path $env:LOCALAPPDATA 'PrivateFlow'
-    foreach ($taskBackend in @($Backends | ForEach-Object { $_ -split ',' } | Where-Object { $_ })) {
-        if ($taskBackend -eq 'cuda12' -and -not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) { continue }
-        # Automatic on the GPU is large-v3-turbo with large-v3 for the final pass.
-        foreach ($taskModel in @($(if ($taskBackend -eq 'cuda12') { 'auto' }), 'large-v3-turbo-q8_0', 'medium', 'base') | Where-Object { $_ }) {
-            if ("$taskBackend-$taskModel" -eq $taskInstalled.Label) { continue }
-            Invoke-Step "Engine setup $taskBackend $taskModel (isolated)" {
-                # Files the installed copy already verified are copied, not downloaded again: its unpacked engine build with the marker
-                # setup-engine.ps1 checks it by, or the archive an earlier version kept, and the models, whose hashes it checks.
-                foreach ($taskSeed in @(@('runtime', $taskBackend), @('downloads', $(if ($taskBackend -eq 'cuda12') { 'whisper-cublas-12.4.0-bin-x64.zip' } else { 'whisper-bin-x64.zip' })), @('models', "ggml-$taskModel.bin"), @('models', 'ggml-large-v3.bin'), @('models', 'ggml-silero-v6.2.0.bin'))) {
-                    $from = Join-Path $taskOwner "$($taskSeed[0])\$($taskSeed[1])"; $to = Join-Path $taskMatrix "$($taskSeed[0])\$($taskSeed[1])"
-                    if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath $to)) { New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Recurse }
-                }
-                $null = Invoke-Script 'setup-engine.ps1' @('-Backend', $taskBackend, '-Model', $taskModel, '-DataRoot', $taskMatrix)
-                $written = Get-Content -LiteralPath (Join-Path $taskMatrix 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-                $meeting = "$($written.MeetingModelPath)"
-                $script:taskEngines += [pscustomobject]@{ Label = "$taskBackend-$([IO.Path]::GetFileNameWithoutExtension($written.ModelPath).Replace('ggml-', ''))" + $(if ($meeting) { '+' + [IO.Path]::GetFileNameWithoutExtension($meeting).Replace('ggml-', '') }); EnginePath = $written.EnginePath; ModelPath = $written.ModelPath
-                    MeetingModelPath = $meeting; VadModelPath = $written.VadModelPath }
-                "$taskBackend $taskModel ready"
-            }
+# Every report of the engine jobs by its name; the reports of a configuration split into jobs per scenario or language (processor
+# setups) are joined into one.
+function Read-EngineReports([string]$Kind) {
+    $merged = [ordered]@{}
+    foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $taskEngineOutput 'jobs') -Recurse -Filter '*.json' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq 'reports' -and $_.Directory.Parent.Name -eq "$Kind-eval" } | Sort-Object FullName)) {
+        $report = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $merged.Contains($file.Name)) { $merged[$file.Name] = $report; continue }
+        foreach ($list in 'Scenarios', 'Cases', 'Groups', 'Functional', 'Recordings') {
+            if ($report.PSObject.Properties[$list]) { $merged[$file.Name].$list = @($merged[$file.Name].$list) + @($report.$list) }
         }
     }
+    $merged
 }
-
-foreach ($taskEngine in @($(if ($TrialFinalPassModel) { $taskEngines | Where-Object MeetingModelPath }))) {
-    Invoke-Step "Trial final-pass model $TrialFinalPassModel for $($taskEngine.Label)" {
-        $trial = Use-TrialFinalPassModel $taskEngine $TrialFinalPassModel
-        $script:taskEngines += $trial | Add-Member -NotePropertyName MeetingOnly -NotePropertyValue $true -PassThru
-        "$($trial.Label) ready"
-    }
-}
-
-$taskDictation = $(if ($Full) { @('auto', 'auto-no-detection', 'fixed', 'fixed-no-detection') } else { @('auto', 'auto-no-detection', 'fixed') })
-$taskRealSpeech = $(if ($Full) { 40 } else { 25 })
-foreach ($taskEngine in $taskEngines) {
-    $taskEngineArguments = @('-App', $Verification, '-EnginePath', $taskEngine.EnginePath, '-ModelPath', $taskEngine.ModelPath, '-VadModelPath', $taskEngine.VadModelPath, '-EngineLabel', $taskEngine.Label) +
-        $(if ($taskEngine.MeetingModelPath) { @('-MeetingModelPath', $taskEngine.MeetingModelPath) } else { @() })
-    # On the CPU, medium and large-v3-turbo take about 1.8 s per second of audio on a laptop processor; they get the shipped
-    # configuration with fewer real utterances and the meeting scenarios closest to the mixed-channel scenarios.
-    $taskSlow = $taskEngine.Label -match '^cpu-(medium|large)'
-    # Dictation does not use the final-pass model, so a trial of one runs the meeting steps only.
-    if (-not $taskEngine.MeetingOnly) {
-        Invoke-Step "Dictation accuracy $($taskEngine.Label)" {
-            $configurations = $(if ($taskSlow) { @('auto') } else { $taskDictation })
-            $null = Invoke-Script 'dictation-eval.ps1' ($taskEngineArguments + @('-Configuration', ($configurations -join ','), '-RealSpeech', $(if ($taskSlow) { 10 } else { $taskRealSpeech }))); "$($configurations.Count) configurations"
-        }
-    }
-    $taskMeeting = $(if ($taskSlow) { @('auto') } elseif ($taskEngine -eq $taskInstalled -and $Full) { @('auto', 'auto-no-detection', 'en', 'es') } else { @('auto', 'auto-no-detection') })
-    $taskScenarios = $(if ($taskSlow) { 'three-speakers,mixed-channel-en-es,code-switching-en-es,real-speech-en-es' } else { '*' })
-    Invoke-Step "Meeting accuracy $($taskEngine.Label)" {
-        $null = Invoke-Script 'meeting-eval.ps1' ($taskEngineArguments + @('-Configuration', ($taskMeeting -join ','), '-Scenario', $taskScenarios, '-RealSpeech', $(if ($taskSlow) { 6 } else { 12 }))); "$($taskMeeting.Count) configurations"
-    }
-    # A user who never types a meeting vocabulary: some colleagues' names in the dictation vocabulary next to unrelated terms,
-    # two names taught as corrections, a meeting title; Keiko and Joachim are missing, as they would be.
-    if ($Full -and $taskEngine.MeetingModelPath) {
-        # Goal 1 compares the final pass with this oracle: every utterance alone, cut at its known times, in its known language, same model.
-        Invoke-Step "Meeting oracle $($taskEngine.Label)" {
-            $null = Invoke-Script 'meeting-eval.ps1' ($taskEngineArguments + @('-Configuration', 'auto', '-Mode', 'oracle')); 'auto'
-        }
-        if ($Recordings -and (Test-Path -LiteralPath $Recordings -PathType Container)) {
-            Invoke-Step "Own recordings $($taskEngine.Label)" { $null = Invoke-Script 'meeting-eval.ps1' ($taskEngineArguments + @('-Scenario', 'none', '-Recordings', $Recordings)); 'counts only' }
-        }
-        Invoke-Step "Meeting accuracy $($taskEngine.Label), vocabulary the user already gave the app" {
-            $null = Invoke-Script 'meeting-eval.ps1' ($taskEngineArguments + @('-Configuration', 'auto', '-Tag', 'vocabulary', '-Title', 'Design review', '-DictationVocabulary', 'Claude Code, Codex, GPT, Zephyr, Priya, Okafor, Lindqvist',
-                '-Corrections', 'Mariano=Mariana;Joaquin=Joaquín;Tobi=Tobias')); 'auto'
-        }
-    }
-}
+$taskMeetingReports = Read-EngineReports 'meeting'
+$taskDictationReports = Read-EngineReports 'dictation'
 
 # Headline numbers per configuration: word recall and critical-item recall, strict, with formatting-only differences apart.
 function New-Tally { [pscustomobject]@{ Words = 0; Matched = 0; Formatting = 0; Insertions = 0; Items = 0; Recalled = 0; ItemFormatting = 0 } }
@@ -162,8 +134,8 @@ function Format-Tally($tally) {
         (100 * ($tally.Matched + $tally.Formatting) / $tally.Words), $(if ($tally.Items) { 100 * ($tally.Recalled + $tally.ItemFormatting) / $tally.Items } else { 100 })
 }
 $taskRows = New-Object System.Collections.Generic.List[object]
-foreach ($taskFile in Get-ChildItem -LiteralPath (Join-Path $EvalOutput 'meeting-eval\reports') -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $taskStarted) {
-    $report = Get-Content -LiteralPath $taskFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($taskName in @($taskMeetingReports.Keys | Where-Object { $_ -notlike '*-recordings*' })) {
+    $report = $taskMeetingReports[$taskName]
     $sets = [ordered]@{ synthetic = (New-Tally); 'mixed-channel' = (New-Tally); real = (New-Tally) }
     $languages = @{}
     foreach ($scenario in $report.Scenarios) {
@@ -176,10 +148,10 @@ foreach ($taskFile in Get-ChildItem -LiteralPath (Join-Path $EvalOutput 'meeting
             Add-Tally $languages[$key] $group.Words $group.CriticalItems $group.CriticalRecalled $group.CriticalFormattingOnly
         }
     }
-    $taskRows.Add([pscustomobject]@{ Kind = 'meeting'; Configuration = "$($taskFile.BaseName) ($(@($report.Scenarios).Count))"; Sets = $sets; Languages = $languages; Checks = $null })
+    $taskRows.Add([pscustomobject]@{ Kind = 'meeting'; Configuration = "$([IO.Path]::GetFileNameWithoutExtension($taskName)) ($(@($report.Scenarios).Count))"; Sets = $sets; Languages = $languages; Checks = $null })
 }
-foreach ($taskFile in Get-ChildItem -LiteralPath (Join-Path $EvalOutput 'dictation-eval\reports') -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $taskStarted) {
-    $report = Get-Content -LiteralPath $taskFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($taskName in @($taskDictationReports.Keys)) {
+    $report = $taskDictationReports[$taskName]
     $sets = [ordered]@{ synthetic = (New-Tally); 'synthetic Clean' = (New-Tally); real = (New-Tally) }
     $languages = @{}
     foreach ($group in $report.Groups | Where-Object { $_.Language }) {
@@ -191,15 +163,27 @@ foreach ($taskFile in Get-ChildItem -LiteralPath (Join-Path $EvalOutput 'dictati
         if ($group.Style -eq 'Clean' -and $group.Source -eq 'synthetic') { Add-Tally $sets['synthetic Clean'] $group.Words $group.CriticalItems $group.CriticalRecalled $group.CriticalFormattingOnly }
     }
     $endToEnd = @($report.Cases | ForEach-Object { $_.Checks })
-    $taskRows.Add([pscustomobject]@{ Kind = 'dictation'; Configuration = "$($taskFile.BaseName) ($(@($report.Cases).Count))"; Sets = $sets; Languages = $languages
+    $taskRows.Add([pscustomobject]@{ Kind = 'dictation'; Configuration = "$([IO.Path]::GetFileNameWithoutExtension($taskName)) ($(@($report.Cases).Count))"; Sets = $sets; Languages = $languages
         Checks = "$(@($endToEnd | Where-Object Passed).Count)/$($endToEnd.Count)"; Functional = @($report.Functional) })
 }
 
 $taskSummary = New-Object System.Collections.Generic.List[string]
 function Out-Summary([string]$text) { Write-Host $text; $taskSummary.Add($text) }
 Out-Summary ''
-Out-Summary "Private Flow full evaluation, $(Get-Date -Format 'yyyy-MM-dd HH:mm'), $(if ($Full) { 'full' } else { 'default' }) run"
+Out-Summary "Private Flow full evaluation, $(Get-Date -Format 'yyyy-MM-dd HH:mm'), $(if ($Full) { 'full' } else { 'default' }) run, $([math]::Round(((Get-Date) - $taskStarted).TotalMinutes, 1)) min"
 foreach ($taskStep in $taskSteps) { Out-Summary ('{0} {1,-58} {2,5} min  {3}' -f $(if ($taskStep.Passed) { 'PASS' } else { 'FAIL' }), $taskStep.Name, $taskStep.Minutes, $taskStep.Detail.Trim().Split("`n")[-1].Trim()) }
+if ($taskEngineReport) {
+    Out-Summary ''
+    Out-Summary "Engine jobs: $($taskEngineReport.wallClockSeconds) s wall clock for $($taskEngineReport.jobSeconds) s of job time; resources per job (processor cores on average, memory and GPU memory at the peak, and how busy the whole GPU was on average while it ran, shared with the job beside it):"
+    foreach ($taskStep in @($taskSteps | Where-Object { $_.PSObject.Properties['Resources'] -and $_.Resources -and -not $_.Resources.error })) {
+        Out-Summary ('  {0,-66} {1,5:0.0} cores {2,7:0} MiB RAM {3,7:0} MiB GPU {4,4:0} %' -f $taskStep.Name, $taskStep.Resources.cpuCoresAverage, $taskStep.Resources.workingSetPeakMiB, $taskStep.Resources.gpuMemoryPeakMiB, $taskStep.Resources.wholeGpuUtilizationAverage)
+    }
+    $taskMachine = $taskEngineReport.machine
+    if ($taskMachine -and $taskMachine.Gpu) {
+        Out-Summary ('Machine during the engine jobs: processor {0:0} % on average; {1} busy {2:0} % on average, {3:0} MiB of {4:0} MiB at the peak, {5:0} W on average{6}' -f $taskMachine.CpuPercentAverage, $taskMachine.Gpu,
+            $taskMachine.GpuUtilizationAverage, $taskMachine.GpuMemoryUsedPeakMiB, $taskMachine.GpuMemoryTotalMiB, $taskMachine.GpuPowerAverageWatts, $(if (@($taskMachine.ThrottleReasons).Count) { ', slowed by ' + (@($taskMachine.ThrottleReasons) -join ', ') }))
+    }
+}
 $taskFunctional = @($taskRows | Where-Object Kind -eq 'dictation' | ForEach-Object { $_.Functional } | Where-Object { $_ })
 Out-Summary "Functional checks inside the dictation runs: $(@($taskFunctional | Where-Object Passed).Count)/$($taskFunctional.Count) passed"
 @($taskFunctional | Where-Object { -not $_.Passed } | Select-Object -ExpandProperty Description -Unique) | ForEach-Object { Out-Summary "  FAIL $_" }
@@ -220,10 +204,9 @@ foreach ($taskRow in $taskRows) {
 Out-Summary ''
 foreach ($taskRow in $taskRows | Where-Object Kind -eq 'dictation') { Out-Summary "End-to-end feature checks $($taskRow.Configuration): $($taskRow.Checks) (depend on the recognized text; details in the dictation summary)" }
 # The meeting goals of docs\VALIDATION.md for the installed engine and the recommended GPU setup.
-$taskReportFolder = Join-Path $EvalOutput 'meeting-eval\reports'
-function Read-Report([string]$name) { $file = Join-Path $taskReportFolder $name; if ((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).LastWriteTime -ge $taskStarted) { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } }
+function Read-Report([string]$name) { $taskMeetingReports[$name] }
 $taskTargets = @(@('installed engine', $taskInstalled.Label), @('recommended GPU setup', 'cuda12-large-v3-turbo-q8_0+large-v3')) +
-    @($taskEngines | Where-Object MeetingOnly | ForEach-Object { , @("trial final-pass model $TrialFinalPassModel", $_.Label) })
+    @($(if ($TrialFinalPassModel) { @($taskMeetingReports.Keys | Where-Object { $_ -like "*+$TrialFinalPassModel-piper-auto.json" } | ForEach-Object { , @("trial final-pass model $TrialFinalPassModel", $_.Replace('-piper-auto.json', '')) }) }))
 foreach ($taskTarget in $taskTargets) {
     $taskFinal = Read-Report "$($taskTarget[1])-piper-auto.json"
     if (-not $taskFinal) { continue }

@@ -135,8 +135,10 @@ static class PublicationChecks
                     Check(rejected.Exit != 0 && rejected.Output.Contains("Private detail in published file") && rejected.Output.Contains(reason),
                         $"{name}: release notes with {reason} are refused, naming the file and the pattern ({detail})");
                 }
-                File.WriteAllText(notes, "- A quintet ran a marathon.");
-                Check(ExportAlso(notes) is { Exit: 0 }, $"{name}: an author's name inside longer words is no name");
+                File.WriteAllText(notes, "- A quintet ran a marathon past the cámara list.");
+                Check(ExportAlso(notes) is { Exit: 0 }, $"{name}: an author's name inside longer words, also after a letter outside ASCII, is no name");
+                var accentedWord = ExportAlso(Package(package => File.WriteAllText(Path.Combine(package, "scenarios.txt"), "El sistema de la cámara no funciona.")));
+                Check(accentedWord.Exit == 0, $"{name}: a UTF-8 text file whose longer word holds an author's name after a letter outside ASCII passes ({accentedWord.Output.Trim()})");
                 foreach (var (label, change, expected) in new (string, Action<string>, string)[] {
                     ("a text file with a private address", package => File.WriteAllText(Path.Combine(package, "private-capture.txt"), "Server " + privateAddress), "private-capture.txt contains the private address"),
                     ("a settings file with a version-shaped private address", package => File.WriteAllText(Path.Combine(package, "settings.json"), "{\"Version\":\"" + string.Join('.', 10, 1, 2, 3) + "\"}"), "settings.json contains the private address"),
@@ -155,7 +157,11 @@ static class PublicationChecks
                     ("a part of an author's name split across a JSON and a percent escape", package => File.WriteAllText(Path.Combine(package, "settings.json"), "{\"note\":\"\\u004d%61ra\"}"), "settings.json contains a part of the name of a Git identity"),
                     ("a JSON-escaped part of an author's name in UTF-16LE without a byte-order mark", package => File.WriteAllBytes(Path.Combine(package, "notes.json"), Encoding.Unicode.GetBytes("{\"note\":\"\\u004dara\"}")), "notes.json contains a part of the name of a Git identity"),
                     ("a part of an author's name in camel case in a text file", package => File.WriteAllText(Path.Combine(package, "credits.txt"), "Signature`nMara"), "credits.txt contains a part of the name of a Git identity"),
-                    ("a part of an author's name as UTF-16 in a binary file", package => File.WriteAllBytes(Path.Combine(package, "symbols.pdb"), new byte[] { 0, 255 }.Concat(Encoding.Unicode.GetBytes("Signed by QUINT")).ToArray()), "symbols.pdb contains a part of the name of a Git identity"),
+                    ("a part of an author's name in curly quotes as UTF-8 in a binary file", package => File.WriteAllBytes(Path.Combine(package, "symbols.dll"), new byte[] { 0, 255 }.Concat(Encoding.UTF8.GetBytes("Built by “Mara here”")).ToArray()), "symbols.dll contains a part of the name of a Git identity"),
+                    // In a binary the bytes before a string may be its length, which read as a letter outside ASCII.
+                    ("a part of an author's name after a length that reads as a letter, in UTF-8 in a binary file", package => File.WriteAllBytes(Path.Combine(package, "symbols.dll"), new byte[] { 0, 255, 0, 0, 0xC3, 0xA1 }.Concat(Encoding.UTF8.GetBytes("mara wrote this.")).ToArray()), "symbols.dll contains a part of the name of a Git identity"),
+                    ("a part of an author's name after a length that reads as a letter, in UTF-16LE in a binary file", package => File.WriteAllBytes(Path.Combine(package, "symbols.pdb"), new byte[] { 0, 255, 0, 0, 0x41, 0x01 }.Concat(Encoding.Unicode.GetBytes("Mara wrote this.".PadRight(321))).ToArray()), "symbols.pdb contains a part of the name of a Git identity"),
+                    ("a part of an author's name as UTF-16 in a binary file",package => File.WriteAllBytes(Path.Combine(package, "symbols.pdb"), new byte[] { 0, 255 }.Concat(Encoding.Unicode.GetBytes("Signed by QUINT")).ToArray()), "symbols.pdb contains a part of the name of a Git identity"),
                     ("a percent-encoded runner label", package => File.WriteAllText(Path.Combine(package, "link.txt"), "https://example.org/" + runnerLabel.Replace("-", "%2D")), "link.txt contains the internal runner label"),
                     ("the runner label as ASCII in a binary file", package => File.WriteAllBytes(Path.Combine(package, "symbols.dll"), new byte[] { 0, 255 }.Concat(Encoding.ASCII.GetBytes(runnerLabel.ToUpperInvariant())).ToArray()), "symbols.dll contains the internal runner label"),
                     // The development repository a binary would compare builds in, as ASCII and as UTF-16LE, and a call of an excluded script.
@@ -451,9 +457,8 @@ static class PublicationChecks
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
         while (repository is not null && !File.Exists(Path.Combine(repository.FullName, "scripts", "export-public.ps1"))) repository = repository.Parent;
         if (repository is null) throw new Exception("The checkout was not found.");
-        // The real deps.json of the built app, which the build writes before these checks run.
-        var built = Directory.EnumerateFiles(Path.Combine(repository.FullName, "src", "PrivateFlow.Windows", "bin"), "PrivateFlow.deps.json", SearchOption.AllDirectories)
-            .OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+        // Pure checks run before a package exists. The test host is built by the same SDK and always has its dependency manifest.
+        var built = Path.ChangeExtension(typeof(PublicationChecks).Assembly.Location, ".deps.json");
         var address = string.Join('.', 192, 168, 7, 8);
         var version = string.Join('.', 10, 0, 0, 0);
         string Lines(IEnumerable<string> lines) => string.Join("\n", lines);
@@ -501,7 +506,7 @@ static class PublicationChecks
         try
         {
             var table = Path.Combine(root, "cases.json");
-            File.WriteAllText(table, System.Text.Json.JsonSerializer.Serialize(cases.Select(item => new { item.Label, item.Json, item.Accepted }).Append(new { Label = "the real deps.json of the built app", Json = built is null ? "" : File.ReadAllText(built), Accepted = true })));
+            File.WriteAllText(table, System.Text.Json.JsonSerializer.Serialize(cases.Select(item => new { item.Label, item.Json, item.Accepted }).Append(new { Label = "the real deps.json of the built test host", Json = File.ReadAllText(built), Accepted = true })));
             var runner = Path.Combine(root, "check.ps1");
             File.WriteAllText(runner, """
                 param([string]$Exporter, [string]$Table)
@@ -524,7 +529,7 @@ static class PublicationChecks
                 if (!process.WaitForExit(60000)) { process.Kill(true); throw new Exception("Dependency exemption check timed out."); }
                 var lines = output.Result.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 Check(process.ExitCode == 0 && lines.Length == cases.Length + 1, $"{Path.GetFileName(shell)} runs the dependency exemption table ({errors.Result.Trim()})");
-                foreach (var (item, line) in cases.Select(item => (Label: item.Label, Accepted: item.Accepted)).Append((Label: "the real deps.json of the built app", Accepted: true)).Zip(lines))
+                foreach (var (item, line) in cases.Select(item => (Label: item.Label, Accepted: item.Accepted)).Append((Label: "the real deps.json of the built test host", Accepted: true)).Zip(lines))
                     Check(line.StartsWith(item.Accepted ? "ACCEPTED" : "REFUSED"), $"{Path.GetFileName(shell)}: {(item.Accepted ? "accepts" : "refuses")} {item.Label} ({line})");
             }
         }

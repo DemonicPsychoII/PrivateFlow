@@ -187,6 +187,8 @@ class ReleaseChecks(unittest.TestCase):
                 {'path': 'cs/PresentationCore.resources.dll', 'size': 0, 'sha256': hashlib.sha256(b'').hexdigest()},
                 {'path': 'scripts/models.json', 'size': 2, 'sha256': hashlib.sha256(b'{}').hexdigest()}])
             self.assertTrue(text.isascii())
+            (app / 'Install Private Flow.cmd').write_bytes(b'launcher')
+            self.assertIn('Install Private Flow.cmd', release.inventory_text(app, '0.5.7'))
             (app / 'bad name.txt').write_bytes(b'')
             with self.assertRaises(ValueError):
                 release.inventory_text(app, '0.5.7')

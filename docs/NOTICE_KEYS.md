@@ -32,6 +32,10 @@ Every warning, error or note card has a key that names its condition (see `Notic
 | `history-export-failed` | History, meeting | outcome | the next successful export of the meeting |
 | `history-no-action-items` | History, meeting | outcome | the next export of the meeting's action items that finds some |
 | `history-no-audio` | History, meeting | outcome | the next Re-transcribe |
+| `history-read-failed` | History | outcome | the next successful refresh |
+| `history-unreadable` | History | condition | every meeting record can be opened on refresh |
+| `meeting-restore-failed` | Meetings | outcome | a backup restores successfully |
+| `notes-preview` | History, notes | condition | saved notes are shown again |
 | `history-not-read` | History | outcome | the next successful read of a saved meeting |
 | `history-not-renamed` | History, meeting | outcome | the next successful rename of the meeting |
 | `history-not-saved` | History, meeting | outcome (Save edits, or Save in the question of Quit or Update, which then shows History with the card; while Action items are shown, the status line points to it and History has a dot on the sidebar) | the next successful Save edits |
@@ -98,12 +102,16 @@ Every warning, error or note card has a key that names its condition (see `Notic
 | `shortcut-meeting-hint` | Shortcuts | outcome (note) | the field's next state: a combination saved or discarded, the field back at its help, or the next hint |
 | `shortcut-meeting-rejected` | Shortcuts | outcome | the next combination the field takes, Backspace, Discard, or a successful save |
 | `shortcut-memo-altgr` | Shortcuts | condition; standing (no pointer, no dot) while the combination shown is the saved one | the memo shortcut shown is one AltGr types nothing with, or none |
+| `shortcut-switch-output-altgr` | Shortcuts | condition; standing (no pointer, no dot) while the combination shown is the saved one | the output switch shortcut shown is one AltGr types nothing with, or none |
 | `shortcut-memo-hint` | Shortcuts | outcome (note) | the field's next state: a combination saved or discarded, the field back at its help, or the next hint |
+| `shortcut-switch-output-hint` | Shortcuts | outcome (note) | the field's next state: a combination saved or discarded, the field back at its help, or the next hint |
 | `shortcut-memo-rejected` | Shortcuts | outcome | the next combination the field takes, Backspace, Discard, or a successful save |
+| `shortcut-switch-output-rejected` | Shortcuts | outcome | the next combination the field takes, Backspace, Discard, or a successful save |
 | `shortcut-taken-dictation` | Dictate | condition | the dictation shortcut registers |
 | `shortcut-taken-mark` | Meetings | condition | the mark shortcut registers |
 | `shortcut-taken-meeting` | Meetings | condition | the meeting shortcut registers |
 | `shortcut-taken-memo` | Dictate | condition | the memo shortcut registers |
+| `shortcut-taken-switch-output` | Dictate | condition | the output switch shortcut registers |
 | `shortcuts-locked` | Shortcuts | condition | the dictation or file transcription ends |
 | `shortcuts-removed-at-start` | Shortcuts | outcome | dismiss only: the shortcuts are cleared once at start and stored cleared, so no later start raises it again |
 | `speech-check-failed` | Speech recognition | outcome | the next Run check |

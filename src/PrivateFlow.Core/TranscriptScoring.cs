@@ -100,7 +100,7 @@ public static class TranscriptScoring
     public static IReadOnlyList<(string Text, bool Minutes)> SearchWords(string text)
     {
         var found = new List<(string Text, bool Minutes)>();
-        foreach (var clause in Clauses(text))
+        foreach (var clause in Clauses(NormalizeTimes(text)))
         {
             var words = FoldNumbers(Tokens(clause, mixed: true), articles: true).Select(word => word == "minuto" ? "minute" : word).ToList();
             // "twelve oh five" is 12:05: the spoken zero goes, as the written one does in "12:05".
@@ -144,8 +144,13 @@ public static class TranscriptScoring
     // a minute mark ("minute", "minuto", "Minute"), and digits such as "1149" right after a word that introduces a time ("at", "to",
     // "until", "a las", "hasta", "um", "bis"). Candidates for notes, not rewrites, so "move it to 345" is listed as 3:45 for the reader to check.
     private static readonly HashSet<string> TimeCues = new(StringComparer.Ordinal) { "at", "to", "until", "till", "from", "by", "las", "hasta", "desde", "um", "bis", "ab", "gegen" };
+    private static string NormalizeTimes(string text) => Regex.Replace(text,
+        @"\b(at|to|until|um|gegen|bis|las|hasta|desde) ([01]?[0-9]|2[0-3]),\s+([0-5][0-9])\b(?!\s*(?:%|percent|prozent|por ciento|people|personen|personas|minutes|minuten|minutos|euros?|dollars?|dólares|usd|eur|[$€£]))",
+        "$1 $2:$3", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static IReadOnlyList<string> TimeReferences(string text)
     {
+        text = NormalizeTimes(text);
         var times = new List<string>();
         foreach (Match match in Regex.Matches(text, @"(?<![0-9])([01]?[0-9]|2[0-3]):([0-5][0-9])(?![0-9])")) times.Add($"{int.Parse(match.Groups[1].Value)}:{match.Groups[2].Value}");
         foreach (var words in Clauses(text).Select(Words))
@@ -157,7 +162,7 @@ public static class TranscriptScoring
                 // before a unit are a quantity, as a single digit is ("at 12 15 percent"), except before the word that ends a spoken
                 // time ("at 14 30 hours", "a las 18 30 horas").
                 else if (IsHour(words[index]) && IsNumber(next) && next.Length == 2 && int.Parse(next) is >= 10 and <= 59
-                    && (!BeforeUnit(words, index + 1) || words[index + 2] is "hours" or "horas")) { times.Add($"{words[index]}:{next}"); index++; }
+                    && (!BeforeUnit(words, index + 1) || index > 0 && TimeCues.Contains(words[index - 1]) && words[index + 2] is "hours" or "horas")) { times.Add($"{words[index]}:{next}"); index++; }
                 else if (TimeCues.Contains(words[index]) && IsNumber(next) && next.Length is 3 or 4 && int.Parse(next[..^2]) <= 23 && int.Parse(next[^2..]) <= 59) times.Add($"{next[..^2]}:{next[^2..]}");
                 // Minutes below ten count only after a time word or a spoken "oh".
                 else if (index + 2 < words.Count && IsMinuteDigit(words, index + 2) && (TimeCues.Contains(words[index]) && IsHour(next) || IsHour(words[index]) && next == "oh"))
@@ -284,7 +289,7 @@ public static class TranscriptScoring
             // Digits with a written multiplier, as Spanish and German write large numbers: "20 mil", "3 Tausend".
             if (IsNumber(token) && token.Length <= 3 && next is { Kind: NumberKind.Thousand })
             { Flush(); group = int.Parse(token); last = NumberKind.Hundreds; continue; }
-            var article = articles && token is "ein" or "eine" && next is null && !(index + 1 < tokens.Count && (tokens[index + 1] == "uhr" || IsNumber(tokens[index + 1])));
+            var article = articles && (token is "un" or "una" && !(index > 0 && tokens[index - 1] == "la") || token is "ein" or "eine" && next is null && !(index + 1 < tokens.Count && (tokens[index + 1] == "uhr" || IsNumber(tokens[index + 1]))));
             if (NumberWord(token) is { } number && !article)
             {
                 if (!Accept(number.Value, number.Kind)) { Flush(); Accept(number.Value, number.Kind); }

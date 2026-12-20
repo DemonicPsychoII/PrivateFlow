@@ -124,6 +124,7 @@ public enum DictationInsertion
     PasteRefused,
     // A voice memo: saved to the memo list, never pasted and never put on the clipboard.
     SaveMemo,
+    CopyPath,
 }
 
 // Every change of a dictation's state and what it does. The controller carries out the actions and holds the resources.
@@ -223,6 +224,8 @@ public static class DictationTable
         : waited ? DictationInsertion.PasteAfterWait : DictationInsertion.Paste;
     // The app pastes; the test build (an audio library in place of the microphone) only in the disposable test VM, a diagnostic instance
     // of the verification host never: pastes into real apps belong in the VM (AGENTS.md).
+    public static DictationInsertion RecordingInsertion(bool autoInsert, bool pasteAllowed) =>
+        !pasteAllowed ? DictationInsertion.PasteRefused : autoInsert ? DictationInsertion.Paste : DictationInsertion.CopyPath;
     public static bool PasteAllowed(bool testBuild, bool diagnostic, bool inTestVm) => !diagnostic && (!testBuild || inTestVm);
     // A clipboard the paste could not save is never replaced by the copy either (clipboardUnreadable).
     public static bool CopiesWhenNotPasted(DictationInsertion insertion, bool clipboardUnreadable = false) => insertion == DictationInsertion.Paste && !clipboardUnreadable;

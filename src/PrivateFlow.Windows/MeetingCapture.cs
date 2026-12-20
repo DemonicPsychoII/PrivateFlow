@@ -50,15 +50,20 @@ internal sealed class MeetingCapture : IDisposable
             Languages = string.Join(",", SpeechLanguages.Parse(languages)) is { Length: > 0 } chosen ? chosen : SpeechLanguages.Offered, Vocabulary = vocabulary.Trim() };
     }
     // A null device identifier leaves that channel out; an empty one follows the Windows default.
-    public void Start(string? microphoneId, string? playbackId, MicrophoneDevices devices)
+    public void Start(string? microphoneId, string? playbackId, MicrophoneDevices devices, AudioApplication? application = null)
     {
-        if (microphoneId is null && playbackId is null) throw new InvalidOperationException("Choose microphone, system audio, or both.");
+        if (microphoneId is null && playbackId is null && application is null) throw new InvalidOperationException("Choose microphone, system audio, or both.");
         var sources = new List<(IAudioSource Source, string Channel, string Device)>();
         string? fallback = null;
         try
         {
             if (microphoneId is not null) { var device = devices.Open(microphoneId); sources.Add((new AudioRecorder(device), "mic", device.FriendlyName)); }
-            if (playbackId is not null)
+            if (application is not null)
+            {
+                using var process = application.Open();
+                sources.Add((new AudioRecorder(new ApplicationAudio(application)), "system", $"{application.Name} and child processes"));
+            }
+            else if (playbackId is not null)
             {
                 var device = devices.OpenPlayback(playbackId);
                 fallback = PlaybackFallbackNotice(playbackId, device.ID, device.FriendlyName);
@@ -245,13 +250,13 @@ internal sealed class MeetingCapture : IDisposable
     }
     // The final pass over the audio still on disk: unfinished meetings and meetings with retained audio. Audio is deleted only after
     // the transcript is saved, and only when the meeting does not retain it.
-    public static async Task RetryAsync(MeetingArchive archive, MeetingDocument document, Settings settings, CancellationToken token, IProgress<MeetingProgress>? progress = null)
+    public static async Task RetryAsync(MeetingArchive archive, MeetingDocument document, Settings settings, CancellationToken token, IProgress<MeetingProgress>? progress = null, string? languages = null)
     {
         archive.RecoverUnlistedChunks(document);
         // A meeting a crash ended while recording has no end time; its audio tells how long it ran.
         if (document.Ended is null && document.Chunks.Count > 0) document.Ended = document.Started.AddSeconds(document.Chunks.Max(chunk => chunk.Offset + chunk.Duration));
         var session = settings.Snapshot(); session.OutputStyle = OutputStyle.Clean;
-        try { await FinalizeAsync(archive, document, session, progress, token); }
+        try { await FinalizeAsync(archive, document, session, progress, token, languages); }
         // A meeting saved complete, before the pass or by it, stays complete: a failed pass or save leaves the meeting as it was saved before.
         catch (Exception ex) when (!token.IsCancellationRequested && document.Status != "Complete")
         {
@@ -290,13 +295,16 @@ internal sealed class MeetingCapture : IDisposable
         if (document.Segments.Count == 0) { MeetingImport.Discard(archive, document); throw new ImportRefusedException(MeetingImport.NoSpeech(path)); }
         return document;
     }
-    private static async Task FinalizeAsync(MeetingArchive archive, MeetingDocument document, Settings settings, IProgress<MeetingProgress>? progress, CancellationToken token)
+    private static async Task FinalizeAsync(MeetingArchive archive, MeetingDocument document, Settings settings, IProgress<MeetingProgress>? progress, CancellationToken token, string? languages = null)
     {
-        await archive.CompleteAsync(document, () => MeetingTranscriber.FinalizeAsync(archive, document, settings, progress, token));
-        // The transcript is final and saved; audio a scanner or another program holds open right now is deleted at the next start.
-        if (!document.RetainAudio)
-            try { archive.DeleteAudio(document.Id); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        await archive.CompleteAsync(document, () =>
+        {
+            if (languages is not null) document.Languages = languages;
+            return MeetingTranscriber.FinalizeAsync(archive, document, settings, progress, token);
+        }, token);
+        archive.DeleteLeftoverAudio([document]);
     }
+    internal Task PendingWrites => Task.WhenAll(writes);
     public void Dispose()
     {
         cancellation.Cancel(); preview.Cancel();

@@ -1,3 +1,47 @@
+# Private Flow 0.5.60
+
+- Cancelling a meeting while its audio devices open now removes the recording before History refreshes.
+
+- Save dictation as a local WAV and copy or automatically paste its path. An optional shortcut switches between text and audio, including during a recording. WAV keeps the entire recording without transcription or API calls.
+
+- Install from the extracted folder and check your shortcut and speech setup on first launch. Opening Private Flow again brings up the existing window.
+- Choose one application and its child processes for meeting audio on supported Windows versions. Closing the application stops capture. Output-device recording remains the default.
+- Restore a meeting backup as a separate copy. History flags unreadable meetings and lists the meetings you are about to delete. Backups exclude audio waiting for deletion after transcription.
+- The privacy badge includes automatic notes exports and API destinations. Retry a failed notes-folder write after restoring access.
+- Long meetings can use several model requests. Review the count and confirm before sending multiple API requests. Each citation identifies one transcript row, even when speakers overlap.
+- Prioritize names in a long vocabulary. Private Flow can check for merged numbers and missing speech from long vocabulary lists by listening again locally without hints. Meeting notes recognize more decisions and tasks and flag additional missing or unreliable safeguards in English, German and Spanish.
+- If local notes delay dictation, the tray reports when polishing resumes or the wait expires. Cancelling a queued polish keeps the cleaned text for review without pasting.
+
+- Dictate shows the recording time, paste target and where the text goes. Review changes against the original words, copy or export the result, and find your voice memos below it.
+- Meetings shows separate levels for your microphone and PC audio, with speakers beside the live transcript. Finish unfinished recordings individually or together. History brings search, action items, citations, unsaved edits and the choice of notes writer together.
+- Settings groups shortcuts by task, shows conflicts beside each shortcut and lists models with their size and installation state. The window follows Windows contrast themes and reduced motion preferences.
+- A waveform in a speech bubble identifies Private Flow. The tray icon distinguishes dictation, meeting capture and processing.
+
+# Private Flow 0.5.59
+
+- Settings are saved as you change them, a text field when you leave it. Save preferences, Discard and the question “Save your changes?” for preferences are gone; the header of Settings says Saved and offers Undo for the last change. The chips under the Dictate and Meetings composers apply at once.
+- A value that cannot be saved, such as a number of days outside 1 to 3650 or two profiles with the same name, no longer holds back your other changes: a card in its section says why, the stored value stays in use, and Use the stored value brings it back. Settings stays open until it is settled.
+- A shortcut is registered when you press it in its field. Terms added to or deleted from the vocabulary list are stored at once; text still in the entry field is a term only once added.
+
+# Private Flow 0.5.58
+
+- A meeting no longer asks for a title before it starts. After Stop and finish, the finished meeting opens on History with its title selected, so typing names it and Enter saves; a meeting finished in the background, or stopped to finish later, waits on History with the pencil. The title therefore no longer adds its words to the first transcript's spelling hints; the Vocabulary page does, and Re-transcribe takes the title.
+- With Write notes to a folder on, renaming a meeting renames its notes file with it and updates the notes inside; a file you changed is renamed too and keeps its content.
+
+# Private Flow 0.5.57
+
+- Buttons, text fields, drop-downs, switches, chips and option marks have an edge that is clearly visible on the black window; before, it was close to invisible. Placeholder text and the reason shown under an unfinished meeting are easier to read, the search field looks like a field, and the labels of the blue buttons and of the red Stop button have more contrast.
+
+# Private Flow 0.5.56
+
+- The top of the window and of Settings says where your audio and text go: a shield with “On this PC” while nothing is set up to send text, or the API symbol with “API in use” in red while the Concise text style, a profile with it or meeting notes through the API are chosen, also before the choice is saved. Hovering names what is sent and where; pressing it opens the setting. The same two symbols mark each text style and each way to write meeting notes in Settings, and the text style chip under the Dictate composer.
+
+# Private Flow 0.5.55
+
+- Cancelling while Private Flow checks for echoes keeps the meeting audio and the previous transcript.
+- German phrases such as Straße also work when dictated with a capital ẞ.
+- Meeting search waits for a pause in typing and reuses words from unchanged rows. Meeting transcription avoids copying audio during language detection and skips echo checks when the system transcript is empty.
+
 # Private Flow 0.5.54 (beta): release council fixes (2026-11-28)
 
 - The privacy text in Settings, the Concise style's description and the guide now say that Concise sends your vocabulary with the dictated text, as it always has, so names you accept from a meeting transcript reach your API with Concise too.

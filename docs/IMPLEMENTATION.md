@@ -47,6 +47,29 @@ Implementation of fourteen feature opportunities was requested on 2026-10-13.
     the PC, is never sent to the API and is deleted with the meeting.
     Import recording decodes an audio file the user already has into the same
     channel chunks on this PC and runs the same final pass; the file is only read.
+    A meeting starts with the default title; finished while its page is watched,
+    it opens on History with the title editor, and a rename moves its file in
+    the notes folder (`NotesFolder.Rename`).
+15. The window says at its top where audio and text go (`ContentPrivacy`): "On
+    this PC" while no preference can send text, "API in use" while the Concise
+    text style without Literal mode, a profile with it, or meeting notes
+    through the API are chosen. It is built from the stored preferences and the
+    shown ones together, so a choice counts while it is not stored yet and a
+    stored one until it is replaced; the indicator may say "API in use" too
+    early or too long, never "On this PC" while text can be sent. It only
+    displays: what is sent is decided where it always was (`DictationPipeline`,
+    the notes button).
+16. Preferences are stored as they change (`MainWindow.StoreChanges`), each
+    control's settings on their own (`PreferenceSections.Storable`), so a value
+    that cannot be stored waits on a card in its section and does not hold back
+    the others; a text field of Settings is stored when it loses the keyboard.
+    The shared settings object still holds exactly what `settings.json` stores,
+    and a dictation or a meeting takes its preferences from it alone, after a
+    store that was still queued has run. Changed shortcuts are registered with
+    Windows before it is decided what is stored, so nothing is stored that
+    depended on a combination Windows refused. Undo shows the values from before
+    the last change and stores them; another writer's store of one of them
+    ends it.
 
 Persistent dictation history remains off. Voice memos are the one exception (the
 owner, 2026-11-23): the text of the newest 5 memos, never audio, stays in

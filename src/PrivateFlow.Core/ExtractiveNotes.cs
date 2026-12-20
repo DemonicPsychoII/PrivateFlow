@@ -88,10 +88,15 @@ public static partial class ExtractiveNotes
         // A row that says one of the section's cues, quoted with who said it, also one that opens with thanks or an apology ("Sorry, the
         // alarm fires too late."); questions belong to the open questions, unless the section lists them too, as the safety review's
         // hazards do, which has none.
+        bool Contradicted(Row row) => row.Index + 1 < rows.Length && Reversal().IsMatch(rows[row.Index + 1].Lower);
         string[] CueLines(NotesSection section) => [.. rows
             .Select(row => (Row: row, Listed: NotesTemplates.Listed(section, [.. row.Sentences.Select(Lower)], [.. row.Sentences.Select(IsQuestion)])))
-            .Where(found => found.Listed.Count > 0)
-            .Select(found => "- " + Said(found.Row, Quote(found.Row, sentence => found.Listed.Any(index => found.Row.Sentences[index] == sentence))) + " " + Cited([found.Row]))];
+            .Where(found => found.Listed.Count > 0 && !(section.Key == "mitigations" && Contradicted(found.Row))
+                || section.Key == "hazards" && Contradicted(found.Row) && section.NegatedFrom is { } safeguard
+                    && found.Row.Sentences.Any(sentence => NotesTemplates.Cued(safeguard, Lower(sentence))))
+            .Select(found => section.Key == "hazards" && Contradicted(found.Row)
+                ? "- " + Said(found.Row, found.Row.Segment.Text) + " · " + Said(rows[found.Row.Index + 1], rows[found.Row.Index + 1].Segment.Text) + " " + Cited([found.Row, rows[found.Row.Index + 1]])
+                : "- " + Said(found.Row, Quote(found.Row, sentence => found.Listed.Any(index => found.Row.Sentences[index] == sentence))) + " " + Cited([found.Row]))];
         var template = NotesTemplates.Of(document);
         var text = new StringBuilder(template.RuleCaveat);
         foreach (var section in template.Sections)
@@ -498,15 +503,17 @@ public static partial class ExtractiveNotes
     // A period after a digit ends no sentence: German dates and ordinals ("den 3. April", "Freitag, der 14. März").
     [GeneratedRegex(@"(?<=[!?]|(?<!\d)\.)\s+(?=\S)", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex SentenceBreak();
+    [GeneratedRegex(@"^(?:(?:yes|ja|sí),? )?(?:but |aber |pero )?(?:no(?=[.!]?$)|nein(?=[.!]?$)|(?:it(?: is|'s)|that is) (?:bypassed|disabled|broken|unreliable|missing|switched off|not working)|(?:er|sie|es|das|der|die) (?:ist|wird) (?:deaktiviert|defekt|umgangen|abgeschaltet)|está (?:desactivad[oa]|rot[oa]|estropead[oa]))\b", Invariant, MatchTimeoutMilliseconds)]
+    private static partial Regex Reversal();
     [GeneratedRegex(@"[\p{L}\p{N}]+(?:['.][\p{L}\p{N}]+)*", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex WordPattern();
-    [GeneratedRegex(@"^(?:who|what|when|where|why|how|which|do|does|did|is|are|was|were|can|could|should|shall|will|would|has|have|wer|was|wann|wo|warum|wieso|wie|welche|welcher|kannst|können|sollen|soll|hast|habt|ist|sind|gibt|qué|quién|cuándo|dónde|por qué|cómo|cuál|cuánto|cuántos)\b", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"^(?:who|what|when|where|why|how|which|do|does|did|is|are|was|were|can|could|should|shall|will|would|has|have|wer|was|wann|wo|warum|wieso|wie|welche|welcher|kannst|können|sollen|soll|hast|habt|haben wir|hat jemand|ist|sind|gibt|qué|quién|cuándo|dónde|por qué|cómo|cuál|cuánto|cuántos)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex QuestionStart();
     [GeneratedRegex(@"^\p{L}+,?\s+(?=(?:are|is|do|did|can|could|will|kannst|hast|bist|puedes|tienes)\b)", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex LeadingName();
     [GeneratedRegex(@"\b(?:(?:can|could) you (?:all |guys )?(?:hear|see) (?:me|us|my screen|the screen)|am i on mute|you're on mute|you are on mute|(?:hört|seht) ihr (?:mich|uns|meinen bildschirm)|(?:hörst|siehst) du (?:mich|meinen bildschirm)|(?:könnt|kannst) (?:ihr|du) mich (?:hören|sehen)|kannst du meinen bildschirm sehen|me (?:oyes|oís|oyen|escuchas|escucháis|escuchan|ves|veis)|se me (?:oye|escucha|ve)|puedes (?:oírme|verme|ver mi pantalla)|(?:ves|veis) mi pantalla)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex AudioCheckPattern();
-    [GeneratedRegex(@"^(?:agreed|i agree|we agree|sounds (?:good|great|fine)|fine (?:with|by) me|works for me|that works|let's do (?:it|that)|good idea|deal\b|me parece bien|de acuerdo|estoy de acuerdo|buena idea|einverstanden|abgemacht|machen wir so|sehe ich auch so|gute idee|passt für mich)", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"^(?:agreed|i agree|we agree|sí, claro, hazlo|sounds (?:good|great|fine)|fine (?:with|by) me|works for me|that works|let's do (?:it|that)|good idea|deal\b|me parece bien|de acuerdo|estoy de acuerdo|buena idea|einverstanden|abgemacht|machen wir so|sehe ich auch so|gute idee|passt für mich)", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex StrongAgreementStart();
     [GeneratedRegex(@"^(?:yes|yeah|yep|exactly|ja|genau|sí|si|exacto|claro)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex YesStart();
@@ -516,7 +523,7 @@ public static partial class ExtractiveNotes
     private static partial Regex NegationPattern();
     [GeneratedRegex(@"\b(?:i can't|i cannot|i won't|i'm afraid|not this week|no time|i'd rather not|imposible|no puedo|yo no puedo|no me da tiempo|kann ich (?:leider )?nicht|ich kann (?:das )?(?:leider )?nicht|das kann ich leider nicht|leider nicht|schaffe ich nicht|keine zeit|geht (?:bei mir )?nicht)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex DeclinePattern();
-    [GeneratedRegex(@"\b(?:we'll see|let's see|not sure|no idea|don't know|do not know|later|park (?:that|it)|let's park|figure (?:that|it) out|come back to (?:that|it|you)|get back to you|(?:i|we)(?:'d| would)? (?:need|have) to check|next (?:time|meeting)|offline|tbd|to be decided|depends on|can't promise|ya veremos|lo vemos|más tarde|más adelante|no sé|no lo sé|ni idea|lo dejamos para|lo hablamos|depende|tengo que (?:mirar|consultar|preguntar|comprobar)|lo tengo que (?:mirar|consultar)|mal sehen|schauen wir|weiß ich nicht|keine ahnung|später|klären wir|(?:müssen|sollten) wir (?:noch )?(?:genau )?klären|noch offen|vertagen|nächstes mal|hängt davon ab|muss ich (?:nachschauen|prüfen|klären)|nachfragen)\b", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"\b(?:we'll see|let's see|let's decide (?:that |it )?(?:after|later)|lo tengo que hablar|no lo decido|ich weiß nicht|still undecided|we haven't settled|not sure|no idea|don't know|do not know|later|park (?:that|it)|let's park|figure (?:that|it) out|come back to (?:that|it|you)|get back to you|(?:i|we)(?:'d| would)? (?:need|have) to check|next (?:time|meeting)|offline|tbd|to be decided|depends on|can't promise|ya veremos|lo vemos|más tarde|más adelante|no sé|no lo sé|ni idea|lo dejamos para|lo hablamos|depende|tengo que (?:mirar|consultar|preguntar|comprobar)|lo tengo que (?:mirar|consultar)|mal sehen|schauen wir|weiß ich nicht|keine ahnung|später|klären wir|(?:müssen|sollten) wir (?:noch )?(?:genau )?klären|noch offen|vertagen|nächstes mal|hängt davon ab|muss ich (?:nachschauen|prüfen|klären)|nachfragen)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex DeferralPattern();
     [GeneratedRegex(@"\b(?:(?:we|they|i|all|everyone) (?:have |had |'ve )?(?:decided|agreed)\b(?!\s*[.!]*$)|was decided|it's decided|that's decided|the decision is|we're going with|we'll go with|let's go with|(?:then|so) (?:we(?:'ll)?|let's) (?:go with|take|keep)|\w+ it is[.!]*$|approved|decidimos|hemos decidido|está decidido|acordamos|hemos acordado|quedamos en que|hemos quedado en|aprobado|entonces (?:vamos con|hacemos|nos quedamos con|lo dejamos)|nos quedamos con|beschlossen|entschieden|vereinbart|festgelegt|genehmigt|abgemacht|machen wir so|bleibt es (?:bei|beim)|dann (?:nehmen|machen|liefern|bleiben|gehen|lassen) wir|wir nehmen)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex DecisionPattern();
@@ -524,7 +531,7 @@ public static partial class ExtractiveNotes
     private static partial Regex NegatedDecisionPattern();
     [GeneratedRegex(@"\b(?:said|says|told|mentioned|claimed|claims|meinte|gemeint|sagte|gesagt|behauptet|dijo|comentó|dice que|decía)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex ReportedPattern();
-    [GeneratedRegex(@"\b(?:i propose|i suggest|i'd suggest|i would suggest|my (?:proposal|suggestion) is|let's (?!start|begin|move on|continue|go on|wrap up|park|see|talk|stop|hear|not)|let us (?!start|begin)|we should|shall we|should we|why don't we|how about we|what if we|can we agree|we(?:'ll| will| won't| will not| don't| do not)? (?:go with|keep|move|stay|take|use|ship|launch|print|book|drop|skip|cancel|postpone|meet|release|send|switch)\b|propongo|sugiero|mi propuesta|deberíamos|podríamos|qué tal si|y si\b|hagamos|vamos con\b|nos quedamos con|(?:lanzamos|enviamos|mantenemos|movemos|cambiamos|cogemos|tomamos|usamos|imprimimos|reservamos|cancelamos|aplazamos|hacemos|llevamos|compramos|pedimos|quedamos|enseñamos|vemos|publicamos|sacamos)\b|ich schlage vor|schlage ich vor|mein vorschlag|wir sollten|lass(?:t)? uns|sollen wir|wollen wir|wie wäre es|dann lieber|(?:nehmen|machen|bleiben|liefern|gehen|lassen|verschieben|bestellen|starten|treffen|schalten) wir|wir (?:nehmen|machen|bleiben|liefern|gehen|lassen|verschieben|bestellen|starten|treffen|schalten))", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"\b(?:i'd go with|i would go with|then we pay|entonces les damos|i propose|i suggest|i'd suggest|i would suggest|my (?:proposal|suggestion) is|let's (?!start|begin|move on|continue|go on|wrap up|park|see|talk|stop|hear|not)|let us (?!start|begin)|we should|shall we|should we|why don't we|how about we|what if we|can we agree|we(?:'ll| will| won't| will not| don't| do not)? (?:go with|keep|move|stay|take|use|ship|launch|print|book|drop|skip|cancel|postpone|meet|release|send|switch)\b|propongo|sugiero|mi propuesta|deberíamos|podríamos|qué tal si|y si\b|hagamos|vamos con\b|nos quedamos con|(?:lanzamos|enviamos|mantenemos|movemos|cambiamos|cogemos|tomamos|usamos|imprimimos|reservamos|cancelamos|aplazamos|hacemos|llevamos|compramos|pedimos|quedamos|enseñamos|vemos|publicamos|sacamos)\b|ich schlage vor|schlage ich vor|mein vorschlag|wir sollten|lass(?:t)? uns|sollen wir|wollen wir|wie wäre es|dann lieber|(?:nehmen|machen|bleiben|liefern|gehen|lassen|verschieben|bestellen|starten|treffen|schalten) wir|wir (?:nehmen|machen|bleiben|liefern|gehen|lassen|verschieben|bestellen|starten|treffen|schalten))", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex ProposalPattern();
     [GeneratedRegex(@"\b(?:the plan|der plan|el plan)\b|\bwe\b[^?]*, right\?$|\bwir\b[^?]*, oder\?$|(?:\bnosotros\b|mos\b)[^?]*(?:¿verdad\?|¿no\?|, no\?)$", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex ConfirmationPattern();
@@ -534,7 +541,7 @@ public static partial class ExtractiveNotes
     private static partial Regex ChangePattern();
     [GeneratedRegex(@"\b(?:agenda|topics|three things|two things|four things|points for today|today we have|today we'll|we have (?:\w+ )?(?:topics|points|things)|go through|orden del día|temas|puntos|tagesordnung|themen|punkte auf|stehen \w+ punkte)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex AgendaPattern();
-    [GeneratedRegex(@"\b(?:i(?:'ll| will| am going to|'m going to| shall)\b|let me (?:check|send|write|book|look into|find out|prepare|take care)|leave it (?:to|with) me|will do\b|i can (?:do|take|send|check|handle|write|prepare|book|look into)\b|me encargo|me ocupo|lo hago|lo preparo|la preparo|la termino|lo termino|lo reviso|la reviso|te lo (?:mando|envío|paso)|voy a (?!ver|decir|compartir|ser)|la tienes|lo tienes|(?:compro|mando|envío|preparo|reviso|llamo|escribo|reservo|confirmo|termino) (?:yo|el|la|los|las|mañana|hoy|esta)|ich (?:mache|übernehme|kümmere mich|schicke|schreibe|bestelle|frage|kläre|prüfe|buche|melde|sage|werde|kann das machen)|mach(?:e)? ich|übernehme ich|schicke ich|kümmere ich mich|erledige ich|kann ich machen|sag ich|frag ich)", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"\b(?:i(?:'ll| will| am going to|'m going to| shall)\b|let me (?:check|send|write|book|look into|find out|prepare|take care)|leave it (?:to|with) me|will do\b|i can (?:do|take|send|check|handle|write|prepare|book|look into)\b|me encargo|me ocupo|lo hago|lo preparo|la preparo|la termino|lo termino|lo reviso|la reviso|te lo (?:mando|envío|paso)|voy a (?!ver|decir|compartir|ser)|la tienes|lo tienes|(?:compro|mando|envío|preparo|reviso|llamo|escribo|reservo|confirmo|termino) (?:yo|el|la|los|las|mañana|hoy|esta)|le llamo|lo escribo yo|tengo que (?:mirar|revisar|consultar)|das schaue ich mir an|ich (?:ergänze|frag\b|mache|übernehme|kümmere mich|schicke|schreibe|bestelle|frage|kläre|prüfe|buche|melde|sage|werde|kann das machen)|mach(?:e)? ich|übernehme ich|schicke ich|kümmere ich mich|erledige ich|kann ich machen|sag ich|frag ich)", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex CommitmentPattern();
     [GeneratedRegex(@"\b(?:i'll be (?:honest|quick|brief|there|back|right)|i'll (?:share|stop|mute|unmute|hand over|pass|let you|switch)|i will (?:share|stop)|ich (?:werde|mache) (?:kurz )?(?:den bildschirm|das headset)|voy a (?:compartir|cambiar))\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex NotCommitmentPattern();
@@ -564,7 +571,7 @@ public static partial class ExtractiveNotes
     private static partial Regex NegatedCommitmentPattern();
     [GeneratedRegex(@"\b(?:still open|that's open|remains open|open point|ist (?:das )?(?:jetzt )?offen|bleibt offen|sigue pendiente|queda pendiente|queda abierto)\b", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex StillOpenPattern();
-    [GeneratedRegex(@"(?<![\d.])\d+\.\d+(?:\.\d+)*(?![\d.])", Invariant, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"(?<![\d.])\d+\.\d+(?:\.\d+)*(?!\d|\.\d)", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex VersionPattern();
     [GeneratedRegex(@"^\d{1,2}\.\d{1,2}\.\d{4}$", Invariant, MatchTimeoutMilliseconds)]
     private static partial Regex DottedDatePattern();
@@ -574,9 +581,9 @@ public static partial class ExtractiveNotes
     private static partial Regex MeridiemPattern();
     [GeneratedRegex(@"\b(?:version|versión|release|build|v)\s*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex VersionCueBefore();
-    [GeneratedRegex(@"\b(?:at|um|las|bis|ab|until|from|by|gegen|hasta|desde)\s*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"\b(?:at|um|las|bis|ab|until|from|by|gegen|hasta|desde|(?<!upgrade )(?<!update )(?<!downgrade )(?<!version )to|till|says|set for|scheduled for|tomorrow|today|tonight|morgen|heute|mañana|hoy|monday|tuesday|wednesday|thursday|friday|saturday|sunday|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|lunes|martes|miércoles|jueves|viernes|sábado|domingo)\s*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex TimeCueBefore();
-    [GeneratedRegex(@"^\s*(?:uhr|h|horas)\b", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
+    [GeneratedRegex(@"^\s*(?:uhr|h|horas|[ap]\.?m)\b", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex ClockUnitAfter();
     [GeneratedRegex(@"(?:^|[.!?]\s)[\s¿¡]*(?:(?:yes|yeah|yep|ok|okay|right|exactly|sure|fine|ja|genau|gut|klar|sí|si|vale|claro|exacto|bueno|perfecto)[\s,.!?¿¡]+)*$", InvariantIgnoringCase, MatchTimeoutMilliseconds)]
     private static partial Regex ConfirmationBefore();

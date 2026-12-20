@@ -60,11 +60,19 @@ internal static class MeetingTranscriber
         token.ThrowIfCancellationRequested();
         if (audio.Count > 0) { document.TranscriptModel = model.Name; document.ModelFallback = model.Fallback; document.TranscriptBeams = FewestBeams(runs); }
         progress?.Report(new("Saving the transcript", 1));
-        if (segments.TryGetValue("mic", out var microphone) && segments.TryGetValue("system", out var system))
+        if (segments.TryGetValue("mic", out var microphone) && segments.TryGetValue("system", out var system) && system.Count > 0)
         {
-            var echoes = SpeechSegmentation.Echoes(microphone.Select(segment => (segment, SpeechSegmentation.Level(audio["mic"].Read(segment.Start, segment.End)))).ToArray(), system);
+            var levels = new (TranscriptSegment Segment, double Level)[microphone.Count];
+            for (var index = 0; index < microphone.Count; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                var segment = microphone[index];
+                levels[index] = (segment, SpeechSegmentation.Level(audio["mic"].Read(segment.Start, segment.End)));
+            }
+            var echoes = SpeechSegmentation.Echoes(levels, system, token: token);
             segments["mic"] = microphone.Where((_, index) => !echoes.Contains(index)).ToList();
         }
+        token.ThrowIfCancellationRequested();
         Replace(document, channels, segments);
         document.MissingAudioSeconds = missingSeconds;
         return runs;
@@ -146,6 +154,9 @@ internal static class MeetingTranscriber
     private static bool SameModel(string first, string second) => string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
     private static async Task WarmAsync(Settings settings)
     {
+        // Warming the dictation model inherits the final pass's execution context, but needs its own memory policy.
+        SpeechWorker.FinalPassLoads = false;
+        SpeechWorker.OtherModelLeft = false;
         try { await WhisperEngine.LoadAsync(settings, CancellationToken.None); }
         catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or IOException) { }
     }
@@ -166,11 +177,12 @@ internal static class MeetingTranscriber
         foreach (var region in regions)
         {
             progress?.Report(new("Detecting languages", DetectionShare + LanguageShare * pieces.Count / regions.Count));
+            token.ThrowIfCancellationRequested();
             var samples = audio.Read(region.Start, region.End);
             var gain = SpeechSegmentation.Gain(samples);
             gains.Add(gain);
             var detected = languages.Count == 1 || samples.Length < 1600 ? languages.ToDictionary(language => language, language => language == languages[0] ? 1.0 : 0.0)
-                : await WhisperEngine.DetectLanguageAsync(Scale(samples, gain), settings, string.Join(",", languages), token);
+                : await WhisperEngine.DetectLanguageAsync(ScaleInPlace(samples, gain), settings, string.Join(",", languages), token);
             pieces.Add(new(region.Start, region.End, detected));
         }
         return (pieces, gains, SpeechSegmentation.Runs(pieces, SpeechSegmentation.ChooseLanguages(pieces, SwitchPenalty)));
@@ -190,7 +202,12 @@ internal static class MeetingTranscriber
         }
         return samples;
     }
-    private static float[] Scale(float[] samples, float gain) => gain == 1 ? samples : samples.Select(sample => sample * gain).ToArray();
+    private static float[] ScaleInPlace(float[] samples, float gain)
+    {
+        if (gain != 1)
+            for (var index = 0; index < samples.Length; index++) samples[index] *= gain;
+        return samples;
+    }
 
     // Final segments replace the preview wherever the final pass had audio; preview text of audio deleted earlier stays.
     private static void Replace(MeetingDocument document, IEnumerable<IGrouping<string, MeetingChunk>> channels, Dictionary<string, List<TranscriptSegment>> segments)

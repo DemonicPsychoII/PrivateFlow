@@ -26,15 +26,17 @@ internal static class WindowCapture
     private static readonly string OwnProcessName = Process.GetCurrentProcess().ProcessName;
     private static readonly string? OwnProduct = System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyProductAttribute>(typeof(WindowCapture).Assembly)?.Product;
     // A copy of this program under another file name, such as a renamed portable copy, by the product name in its file's version.
-    private static bool IsThisProduct(uint processId)
+    private static bool? IsThisProduct(uint processId)
     {
-        if (string.IsNullOrEmpty(OwnProduct)) return false;
+        if (string.IsNullOrEmpty(OwnProduct)) return null;
         try
         {
             using var process = Process.GetProcessById((int)processId);
-            return process.MainModule?.FileName is { } file && FileVersionInfo.GetVersionInfo(file).ProductName == OwnProduct;
+            if (process.MainModule?.FileName is not { } file) return null;
+            var product = FileVersionInfo.GetVersionInfo(file).ProductName;
+            return string.IsNullOrWhiteSpace(product) ? null : product.Equals(OwnProduct, StringComparison.OrdinalIgnoreCase);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or IOException or NotSupportedException) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or IOException or NotSupportedException or UnauthorizedAccessException) { return null; }
     }
     // What decides whether this window may be captured (MeetingMarks.ScreenshotRefusal) and whether it is still the window that was
     // checked; the verification reads it for its own fixture window, which needs no foreground.
@@ -52,8 +54,8 @@ internal static class WindowCapture
         var hidden = !IsWindowVisible(window) || DwmGetWindowAttribute(window, Cloaked, out int cloak, sizeof(int)) == 0 && cloak != 0;
         var excluded = !GetWindowDisplayAffinity(window, out var affinity) || affinity != 0;
         // Another process of this program counts as Private Flow too, such as the message of a second start: it is never captured.
-        var own = processId == Environment.ProcessId || name.Length > 0 && name.Equals(OwnProcessName, StringComparison.OrdinalIgnoreCase) || IsThisProduct(processId);
-        return new(true, secureDesktop, own, name, IsIconic(window), hidden, IsHungAppWindow(window), size.Width, size.Height,
+        var own = processId == Environment.ProcessId || name.Equals(OwnProcessName, StringComparison.OrdinalIgnoreCase) ? true : IsThisProduct(processId);
+        return new(true, secureDesktop, own == true, own is null ? "" : name, IsIconic(window), hidden, IsHungAppWindow(window), size.Width, size.Height,
             excluded, processId, threadId, started, GetForegroundWindow() == window);
     }
     // The facts of this window now, on the desktop that takes the input now.
@@ -122,7 +124,7 @@ internal static class WindowCapture
     }
 
     // False on a secure desktop, such as the sign-in screen or a security prompt, and when the input desktop cannot be read.
-    private static bool OnUsersDesktop()
+    internal static bool OnUsersDesktop()
     {
         var desktop = OpenInputDesktop(0, false, DesktopReadObjects);
         if (desktop == 0) return false;

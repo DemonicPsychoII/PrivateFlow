@@ -139,8 +139,12 @@ public static class NotesTemplates
     // section is listed in the section NegatedIn names, by its sentences with that cue, the negation or the question.
     public static IReadOnlyList<int> Listed(NotesSection section, IReadOnlyList<string> sentences, IReadOnlyList<bool> questions)
     {
-        bool Negated(Regex negation) => questions.Contains(true) || sentences.Any(negation.IsMatch);
+        bool Negated(Regex negation) => questions.Contains(true) || sentences.Any(sentence => negation.IsMatch(sentence)
+            || DisabledSafeguard.IsMatch(sentence));
         var listed = Enumerable.Range(0, sentences.Count).Where(index => (section.Questions || !questions[index]) && Says(section, sentences[index])).ToList();
+        if (section.Key == "blockers")
+            for (var index = 0; index < sentences.Count; index++)
+                if (!listed.Contains(index) && BlockerException.IsMatch(sentences[index])) listed.Add(index);
         if (section.NegationPattern is { } own && Negated(own)) return [];
         if (section.NegatedFrom is { NegationPattern: { } negation } negated && Negated(negation) && sentences.Any(sentence => Says(negated, sentence)))
             return [.. Enumerable.Range(0, sentences.Count).Where(index => listed.Contains(index) || questions[index] || Says(negated, sentences[index]) || negation.IsMatch(sentences[index]))];
@@ -162,6 +166,8 @@ public static class NotesTemplates
     // A cue right after a negation, with at most two words between and the negation's 's ("nothing's fixed"), is not matched.
     private static Regex? CuePattern(List<string>? cues, List<string>? negationsBefore) => cues is not { Count: > 0 } ? null
         : Bounded((negationsBefore is { Count: > 0 } ? "(?<!" + AnyOf(negationsBefore, LettersAndHyphen) + @"(?:'s)?(?:\s+[\p{L}\p{N}'-]+){0,2}\s+)" : "") + AnyOf(cues, Letters));
+    private static readonly Regex BlockerException = Bounded(@"\b(?:no blockers? except|keine? blocker außer|ningún bloqueo (?:excepto|salvo))\b");
+    private static readonly Regex DisabledSafeguard = Bounded(@"\b(?:(?:turn(?:ed|s)?|switch(?:ed|es)?|shut(?:s)?) (?:the |an? )?(?:alarm|interlock|watchdog|second sensor) off|schaltet(?:e|en|en wir)? (?:den |die |das )?(?:alarm|verriegelung|watchdog) (?:aus|ab))\b");
     private static Regex Bounded(string pattern) => new(pattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(MatchTimeoutMilliseconds));
     private static string ReadEmbedded(string name)
     {

@@ -22,7 +22,7 @@ internal sealed partial class MeetingsPanel
 
     private Button NextTemplateChip()
     {
-        nextTemplateChip = WorkspacePages.Chip("IconNotes", "Meeting notes template", nextTemplateText);
+        nextTemplateChip = WorkspacePages.Chip("Notes", "Meeting notes template", nextTemplateText);
         nextTemplateChip.Click += (_, _) => WorkspacePages.Choices(nextTemplateChip, TemplateChoices(nextTemplate, ChooseNextTemplate, meetingNotices));
         ShowTemplate(nextTemplateChip, nextTemplateText, "Meeting notes template", NotesTemplates.Find(nextTemplate)!);
         return nextTemplateChip;
@@ -36,7 +36,7 @@ internal sealed partial class MeetingsPanel
 
     private FrameworkElement ShownTemplateRow()
     {
-        shownTemplateChip = WorkspacePages.Chip("IconNotes", "Notes template of this meeting", shownTemplateText);
+        shownTemplateChip = WorkspacePages.Chip("Notes", "Notes template of this meeting", shownTemplateText);
         shownTemplateChip.Click += (_, _) => { if (selected is { } document) WorkspacePages.Choices(shownTemplateChip, TemplateChoices(NotesTemplates.Of(document).Id, ChooseShownTemplate, historyNotices, IsRecording)); };
         shownTemplateChip.Margin = new(0);
         return new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new(0, 0, 0, 12), Children = { shownTemplateChip } };

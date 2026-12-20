@@ -15,6 +15,7 @@ internal sealed class MirroredWaveform : AnimatedWave
     private readonly double[] upward = new double[Count], downward = new double[Count];
     private Brush systemInk = Ink;
     public MirroredWaveform(Color systemColor) => SystemColor = systemColor;
+    public bool SeparateChannels { get; init; }
     public Color SystemColor
     {
         get => ((SolidColorBrush)systemInk).Color;
@@ -52,6 +53,17 @@ internal sealed class MirroredWaveform : AnimatedWave
     internal int Redraws { get; private set; }
     protected override void OnRender(DrawingContext drawing)
     {
+        if (SeparateChannels)
+        {
+            for (var index = 0; index < Half; index++)
+            {
+                var microphoneHeight = Math.Max(3, upward[index] * ActualHeight);
+                var systemHeight = Math.Max(3, downward[index] * ActualHeight);
+                drawing.DrawRoundedRectangle(WorkspacePages.Theme<Brush>("Ink"), null, new Rect(index * 5, (ActualHeight - microphoneHeight) / 2, 3, microphoneHeight), 1.5, 1.5);
+                drawing.DrawRoundedRectangle(systemInk, null, new Rect(ActualWidth - 43 + index * 5, (ActualHeight - systemHeight) / 2, 3, systemHeight), 1.5, 1.5);
+            }
+            return;
+        }
         var gap = (ActualWidth - Count * BarWidth) / (Count - 1);
         var centre = ActualHeight / 2;
         for (var i = 0; i < Count; i++)

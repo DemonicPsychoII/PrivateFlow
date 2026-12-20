@@ -24,6 +24,7 @@ dotnet publish src/PrivateFlow.Windows/PrivateFlow.Windows.csproj -c Release -r 
 python3 -I scripts/release.py check-symbols artifacts/app
 cp README.md LICENSE THIRD_PARTY_NOTICES.md artifacts/app/
 mkdir -p artifacts/app/scripts
+cp 'scripts/Install Private Flow.cmd' artifacts/app/
 for script in 'setup-engine.ps1' 'setup-rewrite.ps1' 'settings-file.ps1' 'runtime-archives.ps1' 'models.json' 'install.ps1' 'uninstall.ps1'; do
   cp "scripts/$script" artifacts/app/scripts/
 done

@@ -9,14 +9,14 @@ using ComboBox = System.Windows.Controls.ComboBox;
 namespace PrivateFlow.Windows;
 
 // Settings → Models: every downloadable model in one list with its size, state, where it runs and its Install and Remove, then which
-// model each feature uses. Install and Remove act at once; the choices wait for Save preferences like every other value.
+// model each feature uses. Install and Remove act at once; the choices are stored as they are made, like every other preference.
 internal sealed partial class WorkspacePages
 {
     private readonly NoticeStack modelsNotices = new("Models notices");
     private readonly Action<string> openSettings;
     public WorkspacePage Models { get; }
     // A model list row's parts that follow the settings and the running operations.
-    private sealed record ModelRow(ListedModel Model, TextBlock Sizes, TextBlock State, TextBlock RunsOn, Button Install, Button Remove, SetupProgressView Progress);
+    private sealed record ModelRow(ListedModel Model, TextBlock Sizes, TextBlock State, TextBlock RunsOn, System.Windows.Shapes.Ellipse Dot, Button Install, Button Remove, SetupProgressView Progress);
     private readonly List<ModelRow> modelRows = [];
     // The model whose setup runs now, and every bar and button that shows it, wherever it is offered.
     private string? installingKey;
@@ -34,21 +34,70 @@ internal sealed partial class WorkspacePages
         NotesModelForNotesKey = "notes-model-for-notes", NotesModelForPolishKey = "notes-model-for-polish";
     private System.Windows.Controls.ComboBox? polishChoice;
 
+    private static Grid ModelColumns(FrameworkElement name, FrameworkElement size, FrameworkElement state, FrameworkElement action)
+    {
+        var grid = new System.Windows.Controls.Grid();
+        foreach (var width in new[] { GridLength.Auto, new GridLength(72), new GridLength(110), new GridLength(85) })
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
+        grid.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+        var cells = new[] { name, size, state, action };
+        for (var index = 0; index < cells.Length; index++)
+        {
+            var cell = cells[index];
+            System.Windows.Controls.Grid.SetColumn(cell, index);
+            cell.VerticalAlignment = VerticalAlignment.Center;
+            grid.Children.Add(cell);
+        }
+        action.HorizontalAlignment = System.Windows.HorizontalAlignment.Right;
+        return grid;
+    }
+
+    private static Border MeasuredChoice(string title, string summary, string measurement, UIElement choice)
+    {
+        var details = Description(measurement);
+        details.Visibility = Visibility.Collapsed;
+        details.Margin = new(0, 8, 0, 0);
+        var link = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("How this was measured")) { Foreground = Theme<System.Windows.Media.Brush>("NoteText") };
+        link.Click += (_, _) =>
+        {
+            Show(details, details.Visibility != Visibility.Visible);
+            link.Inlines.Clear();
+            link.Inlines.Add(details.Visibility == Visibility.Visible ? "Hide measurement" : "How this was measured");
+        };
+        var description = Description(summary + " ");
+        description.Inlines.Add(link);
+        var line = new DockPanel();
+        DockPanel.SetDock(choice, Dock.Right);
+        line.Children.Add(choice);
+        line.Children.Add(Stack(new TextBlock { Text = title, Style = Theme("RowTitle") }, description));
+        return BodyRow(Stack(line, details));
+    }
+
     private WorkspacePage BuildModels()
     {
-        var transcriptionRows = new List<Border>(); var localRows = new List<Border>();
+        var rows = new List<Border> { BodyRow(ModelColumns(Description("Model"), Description("Size"), Description("State"), new TextBlock())) };
         foreach (var model in ModelList.All)
         {
-            var sizes = Description(""); var state = Description(""); var runsOn = Description("");
-            foreach (var line in new[] { sizes, state, runsOn }) line.Margin = new(0, 2, 0, 0);
-            var (install, progress) = Offer(model, $"Install ({ModelList.Size(ModelList.DownloadBytes(model, SpeechSetup.HasNvidiaGpu))})");
+            var sizes = Description("");
+            var state = Description("");
+            var runsOn = Description("");
+            var (install, progress) = Offer(model, "Install");
+            install.Padding = new(9, 3, 9, 3);
             progress.Margin = new(0, 6, 0, 0);
-            var remove = Button("Remove", () => _ = RemoveAsync(model), "Danger");
-            AutomationProperties.SetName(remove, "Remove " + model.Pinned.Name);
-            modelRows.Add(new(model, sizes, state, runsOn, install, remove, progress));
-            var row = Row(Stack(new TextBlock { Text = model.Pinned.Name, Style = Theme("RowTitle") }, Description(model.Purpose), sizes, state, runsOn, progress), Actions(install, remove));
-            (model.Use is ModelUse.Polish or ModelUse.Notes ? localRows : transcriptionRows).Add(row);
-            modelCards.Add((model.Use is ModelUse.Polish or ModelUse.Notes ? LocalCardTitle : TranscriptionCardTitle, model.Key));
+            var remove = Button("•••", () => { }, "Ghost");
+            var delete = new System.Windows.Controls.MenuItem { Header = "Remove " + model.Pinned.Name, Foreground = Theme<System.Windows.Media.Brush>("DangerText") };
+            delete.Click += (_, _) => _ = RemoveAsync(model);
+            remove.ContextMenu = new System.Windows.Controls.ContextMenu { PlacementTarget = remove, Items = { delete } };
+            remove.Click += (_, _) => remove.ContextMenu.IsOpen = true;
+            AutomationProperties.SetName(remove, "Actions for " + model.Pinned.Name);
+            var dot = new System.Windows.Shapes.Ellipse { Width = 8, Height = 8, StrokeThickness = 1.5, Margin = new(0, 0, 6, 0) };
+            modelRows.Add(new(model, sizes, state, runsOn, dot, install, remove, progress));
+            var name = Stack(new TextBlock { Text = model.Pinned.Name, Style = Theme("RowTitle") }, Description(model.Purpose));
+            name.Margin = new(0, 0, 10, 0);
+            var status = new DockPanel { Children = { dot, state } };
+            var columns = ModelColumns(name, sizes, status, Actions(install, remove));
+            columns.ToolTip = runsOn;
+            rows.Add(BodyRow(Stack(columns, progress)));
         }
         settings.Saved += RefreshModels;
         var (speechRow, choiceRows) = BuildUsedFor();
@@ -57,24 +106,15 @@ internal sealed partial class WorkspacePages
         choiceRows.Children.Clear(); choiceRowsInCard.AddRange(choices);
         var content = Page(
             modelsNotices,
-            Section("Models", true),
-            SectionDescription("Every model Private Flow can download, what it is for and where it runs. Install and Remove act at once, outside Save preferences; nothing is downloaded before you press Install. Downloads are pinned and verified, and audio and text stay on this PC."),
-            BuildRecommended(),
-            Section(TranscriptionCardTitle),
-            SectionDescription("Speech recognition with whisper.cpp: the engine build and the models for dictation, the final pass of meetings and files, and voice detection."),
-            Card([speechRow, .. transcriptionRows]),
-            Section(LocalProcessingTitle),
-            SectionDescription("Language models run by llama.cpp on this PC for Local polish and meeting notes. The choices below are preferences: Save preferences stores them, Discard undoes them."),
-            Card([.. localRows, .. choices]));
+            Card([.. rows]),
+            Section("How they run"),
+            Card([.. choices, speechRow]),
+            BuildRecommended());
         RefreshModels();
         // The PC is read when the section is first shown, not at start.
         content.IsVisibleChanged += (_, _) => { if (content.IsVisible && recommendation is null && !recommending) _ = RefreshRecommendationAsync(); };
         return new(content, null);
     }
-    private const string TranscriptionCardTitle = "Transcription models", LocalCardTitle = "Local processing models", LocalProcessingTitle = LocalCardTitle;
-    // Which card holds each model's row, for the verification.
-    private readonly List<(string Card, string Key)> modelCards = [];
-    internal IReadOnlyList<(string Card, string Key)> ModelCards => modelCards;
     private SetupProgressView NewProgress(string key)
     {
         var view = new SetupProgressView();
@@ -127,27 +167,27 @@ internal sealed partial class WorkspacePages
 
     // Installing the meeting notes model leaves notes rule-based (or with the API) and Local polish on its own model; the Write notes button
     // on the Notes tab shows only once the model writes the notes. Right after the install, a card offers each switch. Like Install, the
-    // offer acts at once, but what it does is choose the model below, an unsaved change that Save preferences stores like a click there.
+    // offer acts at once: it chooses the model below, which is stored like a click there.
     private void OfferNotesModel()
     {
         // The figures are those of the GPU; on the processor the first polish took 14 s, longer than with the Local polish model.
         if (SpeechSetup.HasNvidiaGpu && ModelList.IsCudaBuild(settings.MeetingNotesEnginePath) && settings.MeetingNotesGpuLayers != 0
             && settings.LocalPolishModel == LocalPolishModel.PolishModel && ShownPolishModel() == LocalPolishModel.PolishModel)
             modelsNotices.Report(new(NotesModelForPolishKey, NoticeKind.Note, "Use the meeting notes model for Local polish too?",
-                "On the GPU the first polish took 4.8 to 5.0 s instead of about 10 s with the Local polish model, then 0.42 s; it holds about 3.1 GB of GPU memory while loaded. The choice waits for Save preferences.",
+                "On the GPU the first polish took 4.8 to 5.0 s instead of about 10 s with the Local polish model, then 0.42 s; it holds about 3.1 GB of GPU memory while loaded.",
                 Action: new("Use it for Local polish", () =>
                 {
                     ChoosePolishModel(LocalPolishModel.MeetingNotesModel);
-                    Report("Local polish: the meeting notes model is chosen below. Save preferences stores it.");
+                    Report("Local polish uses the meeting notes model from now on. Undo takes the choice back.");
                 })));
         // In front of the pile, as it is the one the install was for.
         if (settings.MeetingNotesStyle != MeetingNotesStyle.LocalModel && meetings.ShownNotesStyle != MeetingNotesStyle.LocalModel)
             modelsNotices.Report(new(NotesModelForNotesKey, NoticeKind.Note, "Write meeting notes with the new model?",
                 (settings.MeetingNotesStyle == MeetingNotesStyle.Api ? "Notes are still written through the API." : "Notes are still built by rules, so the Notes tab has no Write notes button.")
-                + " The choice waits for Save preferences.", Action: new("Use it for meeting notes", () =>
+                , Action: new("Use it for meeting notes", () =>
                 {
                     meetings.ChooseNotesStyle(MeetingNotesStyle.LocalModel);
-                    Report("Meeting notes: the meeting notes model is chosen below. Save preferences stores it.");
+                    Report("Meeting notes are written by the meeting notes model from now on. Undo takes the choice back.");
                 })));
     }
     // An offer ends once its choice is shown or saved, or once the model is gone.
@@ -237,10 +277,20 @@ internal sealed partial class WorkspacePages
             var installed = ModelList.IsInstalled(settings, model);
             var installing = installingKey == model.Key;
             var onDisk = installed && File.Exists(ModelList.ModelPath(settings, model)) ? new FileInfo(ModelList.ModelPath(settings, model)).Length : model.Pinned.Bytes;
-            row.Sizes.Text = $"Download {ModelList.Size(ModelList.DownloadBytes(model, nvidia))} · {ModelList.Size(onDisk)} on disk for the model file";
-            row.State.Text = installing ? "Installing" : !installed ? "Not installed"
-                : ModelList.NeededBy(settings, model) is { } needed ? "Installed. " + NoticeText.Short(needed) : "Installed. Nothing uses it now.";
-            row.RunsOn.Text = ModelList.RunsOn(settings, model, nvidia);
+            var download = ModelList.Size(ModelList.DownloadBytes(model, nvidia));
+            row.Sizes.Text = installed ? ModelList.Size(onDisk) : download;
+            row.State.Text = installing ? "Installing" : installed ? "Installed" : "Not installed";
+            row.State.Foreground = Theme<System.Windows.Media.Brush>("Secondary");
+            row.Dot.Stroke = installed ? Theme<System.Windows.Media.Brush>("Ready") : Theme<System.Windows.Media.Brush>("Muted");
+            row.Dot.Fill = installed ? row.Dot.Stroke : null;
+            var usage = installed ? ModelList.NeededBy(settings, model) ?? "Nothing uses it now." : "";
+            row.RunsOn.Text = $"{ModelList.RunsOn(settings, model, nvidia)} {usage} Download {download}."
+                + (installed ? $" {ModelList.Size(onDisk)} on disk for the model file." : "");
+            row.RunsOn.MaxWidth = 340;
+            AutomationProperties.SetHelpText(row.State, row.RunsOn.Text);
+            AutomationProperties.SetHelpText(row.Remove, row.RunsOn.Text);
+            AutomationProperties.SetHelpText(row.Install, row.RunsOn.Text);
+            row.Install.ToolTip = $"Download {download} for {model.Pinned.Name}";
             Show(row.Remove, installed && !installing);
             row.Remove.IsEnabled = free;
             Show(row.Install, !installed || installing);
@@ -248,7 +298,7 @@ internal sealed partial class WorkspacePages
         foreach (var (key, button, label, namedByModel) in installButtons)
         {
             var installing = installingKey == key;
-            button.Content = installing ? "Cancel installing" : label;
+            button.Content = installing ? (label == "Install" ? "Cancel" : "Cancel installing") : label;
             AutomationProperties.SetName(button, !namedByModel ? (string)button.Content : (installing ? "Cancel installing " : "Install ") + ModelCatalogue.Model(key).Name);
             if (installing) button.ClearValue(FrameworkElement.StyleProperty); else button.Style = Theme("Primary");
             button.IsEnabled = installing || free;
@@ -297,9 +347,9 @@ internal sealed partial class WorkspacePages
         var notesForPolish = Offer(ModelList.Find(ModelCatalogue.NotesModel), $"Install ({ModelList.Size(MeetingNotesModel.DownloadBytes)})", false);
         notesForPolish.Progress.Margin = new(0, 6, 0, 0);
         var polishMissing = Row(Stack(polishMissingText, polishProgress, notesForPolish.Progress), Actions(polishInstall, notesForPolish.Button));
-        var notesRunsOnRow = Row(Stack(new TextBlock { Text = "Meeting notes model runs on", Style = Theme("RowTitle") },
-            Description("Measured with a synthetic 50-minute meeting of 106 rows on an 8 GB NVIDIA GPU: notes in 28 s on the GPU, 166 s on the processor only, within the time limit of about 18 minutes. " +
-                "Local polish with this model: 0.4 s typical on the GPU, 2.5 s on the processor.")), notesRunsOn);
+        var notesRunsOnRow = MeasuredChoice("Meeting notes model runs on", "GPU memory use depends on the layers loaded.",
+            "Measured with a synthetic 50-minute meeting of 106 rows on an 8 GB NVIDIA GPU: notes in 28 s on the GPU, 166 s on the processor only, within the time limit of about 18 minutes. " +
+                "Local polish with this model: 0.4 s typical on the GPU, 2.5 s on the processor.", notesRunsOn);
         refreshUsedFor = () =>
         {
             var gpu = SpeechSetup.Processor(settings.EnginePath) == "GPU";
@@ -327,17 +377,15 @@ internal sealed partial class WorkspacePages
         preferencesStored.Add(_ => RefreshModels());
         var speechRow = Row(Stack(new TextBlock { Text = "Speech recognition in use", Style = Theme("RowTitle") }, speech), openSpeech);
         var notesStyle = BodyRow(Stack(new TextBlock { Text = "Meeting notes", Style = Theme("RowTitle") },
-            Description("How the Notes tab on the History page writes a meeting's notes. A model writes them only when you press the button for that meeting. " +
-                "The Local polish model (Qwen3-4B, about the same size) is not offered for notes: in its one test, on the processor with an earlier prompt, it cited unrelated rows and missed both pricing decisions of a 53-row meeting and took 165 to 280 s. " +
-                "It has not been measured on the GPU or with today's prompt, so whether one download could serve both features that way is open."),
+            Description("Choose a default writer. A model runs only when you choose it for a meeting in History."),
             meetings.NotesStyleChoice));
         return (speechRow, Stack(
-                Row(Stack(new TextBlock { Text = "Local polish uses", Style = Theme("RowTitle") },
-                    Description("The two models are about the same size, so the meeting notes model lets one download serve notes and polish. Measured with the app's own checks: " +
+                MeasuredChoice("Local polish uses", "Clean until installed.",
+                    "The two models are about the same size, so the meeting notes model lets one download serve notes and polish. Measured with the app's own checks: " +
                         "the meeting notes model polished 33 of 36 test dictations, 0.4 s typical on the GPU, where it holds about 3.1 GB while it stays loaded, and 2.5 s on the processor only; " +
                         "the Local polish model polished 20 of 22 in an earlier test with other cases, 0.5 to 1.6 s on the processor. These times are with the model loaded. After Private Flow starts, " +
                         "or once the model was unloaded, it loads while you dictate: about 10 s for the Local polish model on the processor. Keep Local polish warm under Speech recognition sets how long it stays loaded. " +
-                        "A dictation still waits while meeting notes are written.")), polishChoice),
+                        "A dictation still waits while meeting notes are written.", polishChoice),
                 polishMissing,
                 notesRunsOnRow,
                 notesStyle));

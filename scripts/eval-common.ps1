@@ -37,17 +37,54 @@ $EvalTrialModels = [ordered]@{
 }
 
 # Bytes, when given, is checked too; a file of another size is downloaded again without hashing it first.
+# Within one verify.ps1 run, engine/prepare-clips hashes every asset before the jobs after it start, and they inherit
+# PRIVATE_FLOW_ASSETS_VERIFIED; a file left as it was since then (size and write time, recorded beside it) is not hashed again.
 function Get-PinnedFile([string]$Url, [string]$File, [string]$Hash, [long]$Bytes = -1) {
     function Test-Size([string]$Path) { $Bytes -lt 0 -or (Get-Item -LiteralPath $Path).Length -eq $Bytes }
-    if ((Test-Path -LiteralPath $File) -and (Test-Size $File) -and ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -eq $Hash)) { return $File }
+    $stamp = "$File.verified"
+    if ((Test-Path -LiteralPath $File) -and (Test-Size $File)) {
+        $item = Get-Item -LiteralPath $File
+        $state = "$Hash $($item.Length) $($item.LastWriteTimeUtc.Ticks)"
+        if ($env:PRIVATE_FLOW_ASSETS_VERIFIED -and (Test-Path -LiteralPath $stamp) -and "$(Get-Content -LiteralPath $stamp -Raw)".Trim() -eq $state) { return $File }
+        if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -eq $Hash) { [IO.File]::WriteAllText($stamp, $state); return $File }
+    }
     New-Item -ItemType Directory -Force -Path (Split-Path $File -Parent) | Out-Null
     Write-Host "Downloading $([IO.Path]::GetFileName($File))..."
     & (Join-Path $env:SystemRoot 'System32\curl.exe') --fail --location --silent --show-error --retry 3 --output "$File.partial" $Url
     if ($LASTEXITCODE -ne 0) { throw "Download of $Url failed." }
     if (-not (Test-Size "$File.partial") -or (Get-FileHash -LiteralPath "$File.partial" -Algorithm SHA256).Hash -ne $Hash) { Remove-Item -LiteralPath "$File.partial"; throw "Size or checksum mismatch for $File; nothing was kept." }
     Move-Item -LiteralPath "$File.partial" -Destination $File -Force
+    $item = Get-Item -LiteralPath $File
+    [IO.File]::WriteAllText($stamp, "$Hash $($item.Length) $($item.LastWriteTimeUtc.Ticks)")
     $File
 }
+# The allocation unit of the volume a path is on, 4,096 bytes when Windows does not say (no drive letter, no such path).
+function Get-AllocationUnit([string]$Path) {
+    $root = $(if ($Path -and (Test-Path -LiteralPath $Path)) { [IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Path).ProviderPath) })
+    if ($root -match '^[A-Za-z]:\\$') {
+        $volume = Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter = '$($root.Substring(0, 2))'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($volume -and $volume.BlockSize -gt 0) { return [long]$volume.BlockSize }
+    }
+    [long]4096
+}
+# The space files take: Files and Bytes of every distinct file under the paths (a folder counts recursively, hidden files included),
+# OnDiskBytes with each file rounded up to the allocation unit, and the paths that do not exist. ClusterBytes 0 reads the allocation
+# unit of the first existing path's volume, 4,096 when Windows does not say.
+function Get-DiskUsage([string[]]$Path, [long]$ClusterBytes = 0) {
+    $given = @($Path | Where-Object { $_ })
+    $existing = @($given | Where-Object { Test-Path -LiteralPath $_ })
+    if ($ClusterBytes -le 0) { $ClusterBytes = Get-AllocationUnit $(if ($existing.Count) { $existing[0] } else { '' }) }
+    $files = @{}
+    foreach ($entry in $existing) {
+        $item = Get-Item -LiteralPath $entry -Force
+        $found = $(if ($item.PSIsContainer) { @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force -ErrorAction Stop) } else { @($item) })
+        foreach ($file in $found) { $files[$file.FullName.ToLowerInvariant()] = [long]$file.Length }
+    }
+    $bytes = [long]0; $onDisk = [long]0
+    foreach ($length in $files.Values) { $bytes += $length; $onDisk += [long][math]::Ceiling($length / [double]$ClusterBytes) * $ClusterBytes }
+    [pscustomobject]@{ Files = $files.Count; Bytes = $bytes; OnDiskBytes = $onDisk; Missing = @($given | Where-Object { -not (Test-Path -LiteralPath $_) }) }
+}
+
 # A trial model, downloaded once into the test assets and verified on every run; returns its path.
 function Get-TrialModel([string]$Name) {
     $model = $EvalTrialModels[$Name]
@@ -174,9 +211,77 @@ function Get-RealSpeech([int]$Count) {
     $items
 }
 
+# Fills an isolated setup root with the engine build and the models a setup needs before setup-engine.ps1 checks them, so a setup
+# downloads only what no earlier setup on this PC verified. The files come from a cache of this checkout (artifacts\engine-cache),
+# which takes them once from the installed data folder or from the full evaluation's earlier engine matrix and is never written
+# again; the root gets hard links to them, or copies where the volume takes no links. Nothing writes into a linked file:
+# setup-engine.ps1 replaces a model by moving a new download over its name, and unpacks a runtime over its files only when it is not
+# in place for the pinned archive (runtime-archives.ps1), so the cache keeps only a runtime in place, under the pinned archive's hash.
+# Afterwards Save-EngineRoot keeps what a setup downloaded or unpacked.
+$EvalEngineCache = Join-Path $EvalArtifacts 'engine-cache'
+. (Join-Path $PSScriptRoot 'runtime-archives.ps1')
+function Get-PinnedRuntimeHash([string]$Backend) {
+    $catalogue = Get-Content -LiteralPath (Join-Path $EvalRepository 'scripts\models.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    "$(@($catalogue.Runtimes | Where-Object Key -eq "whisper-$Backend")[0].Sha256)"
+}
+function Initialize-EngineRoot([string]$Root, [string]$Backend, [string[]]$ModelFiles) {
+    $hash = Get-PinnedRuntimeHash $Backend
+    $sources = @((Join-Path $env:LOCALAPPDATA 'PrivateFlow'), (Join-Path $EvalArtifacts 'engine-matrix'))
+    $parts = @([pscustomobject]@{ InRoot = "runtime\$Backend"; Cached = "runtime\$Backend-$hash"; Runtime = $true }) +
+        @($ModelFiles | ForEach-Object { [pscustomobject]@{ InRoot = "models\$_"; Cached = "models\$_"; Runtime = $false } })
+    Invoke-EngineCacheLock {
+        foreach ($part in $parts) {
+            $cached = Join-Path $EvalEngineCache $part.Cached
+            if (Test-Path -LiteralPath $cached) { continue }
+            $from = @($sources | ForEach-Object { Join-Path $_ $part.InRoot } | Where-Object { (Test-Path -LiteralPath $_) -and (-not $part.Runtime -or (Test-RuntimeInPlace $_ @($hash))) }) | Select-Object -First 1
+            if (-not $from) { continue }
+            New-Item -ItemType Directory -Force -Path (Split-Path $cached -Parent) | Out-Null
+            Copy-Item -LiteralPath $from -Destination "$cached.partial" -Recurse -Force
+            Move-Item -LiteralPath "$cached.partial" -Destination $cached
+        }
+    }
+    foreach ($part in $parts) {
+        $cached = Join-Path $EvalEngineCache $part.Cached
+        if (Test-Path -LiteralPath $cached) { Add-EngineLinks $cached (Join-Path $Root $part.InRoot) }
+    }
+}
+# Keeps the runtime a setup unpacked into its root and the models it downloaded there in the cache, so the next setup links them.
+function Save-EngineRoot([string]$Root, [string]$Backend) {
+    $hash = Get-PinnedRuntimeHash $Backend
+    Invoke-EngineCacheLock {
+        $runtime = Join-Path $Root "runtime\$Backend"; $cached = Join-Path $EvalEngineCache "runtime\$Backend-$hash"
+        if (-not (Test-Path -LiteralPath $cached) -and (Test-Path -LiteralPath $runtime) -and (Test-RuntimeInPlace $runtime @($hash))) {
+            if (Test-Path -LiteralPath "$cached.partial") { Remove-Item -LiteralPath "$cached.partial" -Recurse -Force }
+            Add-EngineLinks $runtime "$cached.partial"
+            Move-Item -LiteralPath "$cached.partial" -Destination $cached
+        }
+        foreach ($model in @(Get-ChildItem -LiteralPath (Join-Path $Root 'models') -Filter '*.bin' -File -ErrorAction SilentlyContinue)) {
+            Add-EngineLinks $model.FullName (Join-Path $EvalEngineCache "models\$($model.Name)")
+        }
+    }
+}
+# Gives every file of a file or folder a hard link at the same place under To, or a copy where the volume takes no links; a file
+# already there stays as it is.
+function Add-EngineLinks([string]$From, [string]$To) {
+    $item = Get-Item -LiteralPath $From -Force
+    $files = $(if ($item.PSIsContainer) { @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force) } else { @($item) })
+    foreach ($file in $files) {
+        $target = $(if ($item.PSIsContainer) { Join-Path $To $file.FullName.Substring($item.FullName.Length).TrimStart('\') } else { $To })
+        if (Test-Path -LiteralPath $target) { continue }
+        New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+        try { New-Item -ItemType HardLink -Path $target -Target $file.FullName -ErrorAction Stop | Out-Null }
+        catch { Copy-Item -LiteralPath $file.FullName -Destination $target }
+    }
+}
+function Invoke-EngineCacheLock([scriptblock]$Action) {
+    $lock = New-Object Threading.Mutex($false, 'Local\PrivateFlow-engine-cache')
+    try { try { $null = $lock.WaitOne() } catch [Threading.AbandonedMutexException] { } ; & $Action } finally { $lock.ReleaseMutex(); $lock.Dispose() }
+}
+
 # The installed engine is only read; evaluations always write their own settings into an isolated data folder.
 function Get-InstalledEngine {
-    $file = Join-Path $env:LOCALAPPDATA 'PrivateFlow\settings.json'
+    $file = if ($env:PRIVATE_FLOW_VERIFY_ENGINE_ROOT) { Join-Path $env:PRIVATE_FLOW_VERIFY_ENGINE_ROOT 'settings.json' }
+            else { Join-Path $env:LOCALAPPDATA 'PrivateFlow\settings.json' }
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "No Private Flow settings at $file. Run scripts\setup-engine.ps1 first." }
     $owner = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
     foreach ($path in $owner.EnginePath, $owner.ModelPath, $owner.VadModelPath) {

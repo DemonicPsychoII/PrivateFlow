@@ -13,7 +13,7 @@
       "Cues": [
         "hazard*", "harm", "harms", "harmed", "harmful", "injur*", "hurt", "burn", "burns", "electric shock", "overheat*", "overdose", "underdose", "too much", "too little", "wrong dose",
         "unsafe", "failure mode", "single fault", "malfunction*", "fatal", "dangerous", "danger", "free flow", "occlusion", "leakage current", "misdiagnos*", "too high", "too low", "without warning",
-        "gefährdung*", "gefahr", "gefahren", "gefährlich", "schaden", "verletz*", "verbrenn*", "stromschlag", "überhitz*", "überdosis", "überdosierung", "unterdosierung", "zu viel", "zu wenig", "falsche dosis",
+        "diskonnektion*", "driftet", "zu lang", "schaltet sich ab", "fehlalarm*", "falschdosierung*", "gefährdung*", "gefahr", "gefahren", "gefährlich", "schaden", "verletz*", "verbrenn*", "stromschlag", "überhitz*", "überdosis", "überdosierung", "unterdosierung", "zu viel", "zu wenig", "falsche dosis",
         "fehlfunktion*", "fehlerfall", "einfehlerfall", "erstfehler", "tödlich", "ableitstrom", "okklusion", "zu hoch", "zu niedrig", "ohne warnung",
         "peligro", "peligros", "peligroso", "peligrosa", "daño*", "lesión", "lesiones", "quemadura*", "descarga eléctrica", "sobrecalent*", "sobredosis", "infradosis", "demasiado", "dosis incorrecta",
         "mal funcionamiento", "modo de fallo", "fallo único", "mortal", "corriente de fuga", "oclusión", "sin aviso"
@@ -26,13 +26,15 @@
       "Cues": [
         "mitigat*", "to prevent", "prevents", "safeguard*", "interlock*", "watchdog", "alarm*", "shuts off", "shut off", "shuts down", "cut-off", "cutoff", "fail-safe", "failsafe",
         "redundan*", "second sensor", "plausibility check", "self-test", "risk control", "control measure", "safety margin", "threshold*", "upper limit", "limits the", "instructions for use", "warning label",
-        "maßnahme*", "verhinder*", "absicher*", "verriegelung", "grenzwert*", "abschalt*", "zweiter sensor", "zweite sensor", "zweiten sensor", "zweitem sensor", "plausibilitätsprüfung", "selbsttest",
+        "akku übernimmt", "übernimmt der akku", "notabschaltung*", "maßnahme*", "verhinder*", "absicher*", "verriegelung", "grenzwert*", "abschalt*", "zweiter sensor", "zweite sensor", "zweiten sensor", "zweitem sensor", "plausibilitätsprüfung", "selbsttest",
         "risikobeherrschung", "sicherheitsabstand", "gebrauchsanweisung", "warnhinweis",
         "mitiga*", "para evitar", "evita", "salvaguarda*", "enclavamiento", "alarma*", "apaga*", "corta el", "segundo sensor", "comprobación de plausibilidad", "autoprueba",
         "control del riesgo", "medida de control", "margen de seguridad", "umbral*", "límite superior", "instrucciones de uso", "advertencia"
       ],
       "NegatedIn": "hazards",
       "Negations": [
+        "unreliable", "useless", "forgot", "is gone", "was shut off", "been shut off", "dead sensor", "switch off", "removes",
+        "hinüber", "unzuverlässig", "geht aus", "beim test aus", "unwirksam", "defekt*", "estropead*", "inútil", "poco fiable",
         "no", "not", "never", "nothing", "nobody", "none", "neither", "nor", "without", "cannot", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't", "weren't",
         "haven't", "hasn't", "hadn't", "won't", "wouldn't", "can't", "couldn't", "shouldn't", "mustn't", "lack*", "missing", "absent", "absence", "broken", "defective", "faulty",
         "disabl*", "deactivat*", "bypass*", "switched off", "turned off", "fail", "fails", "failed", "failing", "stopped working", "still open", "threshold is too", "thresholds are too",

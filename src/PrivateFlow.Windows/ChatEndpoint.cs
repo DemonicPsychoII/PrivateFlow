@@ -11,7 +11,7 @@ public static class ChatEndpoint
 {
     private static readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
     // clock decides when timeLimit has passed; the checks pass a clock they move by hand instead of waiting for it.
-    public static async Task<string> CompleteAsync(Settings settings, string system, string user, int maximumTokens, TimeSpan timeLimit, CancellationToken cancellation, TimeProvider? clock = null)
+    public static async Task<string> CompleteAsync(Settings settings, string system, string user, int maximumTokens, TimeSpan timeLimit, CancellationToken cancellation, TimeProvider? clock = null, Action<string>? sending = null)
     {
         if (string.IsNullOrWhiteSpace(settings.RewriteEndpoint)) throw new InvalidOperationException("No API base URL configured. Set it under Settings > Text style.");
         var key = Environment.GetEnvironmentVariable(settings.RewriteKeyVariable)
@@ -38,6 +38,7 @@ public static class ChatEndpoint
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         try
         {
+            sending?.Invoke(endpoint.Authority);
             using var response = await http.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"API returned {(int)response.StatusCode}.");
             using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(timeout.Token), cancellationToken: timeout.Token);

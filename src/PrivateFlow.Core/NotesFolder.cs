@@ -17,8 +17,9 @@ public static partial class NotesFolder
     public const int MaximumNameLength = 120;
     private const int MaximumCandidates = 100;
 
-    public static string FileStem(MeetingDocument document) =>
-        SafeFileName(document.Started.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + document.Title);
+    public static string FileStem(MeetingDocument document) => FileStem(document, document.Title);
+    private static string FileStem(MeetingDocument document, string title) =>
+        SafeFileName(document.Started.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + title);
 
     // A name Windows accepts for a file: no reserved characters, control or format characters, no trailing dot or space, no device name
     // such as CON, and short enough for the folder.
@@ -80,13 +81,44 @@ public static partial class NotesFolder
         if (Refusal(folder, dataRoot) is { } refusal) throw new InvalidOperationException(refusal);
         var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         var stem = FileStem(document);
-        var candidates = Enumerable.Range(1, MaximumCandidates).Select(number => Path.Combine(full, number == 1 ? stem + ".md" : $"{stem} ({number}).md")).ToArray();
+        var candidates = Candidates(full, stem);
         var content = Content(document);
-        if (candidates.FirstOrDefault(file => IsPlainFile(file) && BelongsTo(file, document.Id)) is { } own) return (own, Place(full, own, content, document.Id));
+        if (OwnFile(candidates, document.Id) is { } own) return (own, Place(full, own, content, document.Id));
         foreach (var file in candidates.Where(file => !Taken(file)))
             if (Place(full, file, content, null)) return (file, true);
         throw new InvalidOperationException($"The folder already has {MaximumCandidates} files named like “{stem}.md” that belong to other meetings or to you.");
     }
+
+    // The meeting's file follows a new title: it moves to the first free name of that title and then takes the notes as Write gives
+    // them to a meeting's own file, so a file changed since Private Flow wrote it keeps its content under the new name. Nothing is
+    // deleted and no file is moved over another. Null, with nothing written, when the meeting has no file under the previous title, so
+    // a rename alone never starts a file. Throws as Write does, and IOException when the file cannot be moved, as while another
+    // program holds it open.
+    public static (string File, bool Written)? Rename(MeetingDocument document, string previousTitle, string folder, string dataRoot)
+    {
+        if (Refusal(folder, dataRoot) is { } refusal) throw new InvalidOperationException(refusal);
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (OwnFile(Candidates(full, FileStem(document, previousTitle)), document.Id) is not { } previous) return null;
+        var candidates = Candidates(full, FileStem(document));
+        // With another file of the meeting already under the new title, that one takes the notes and this one stays where it is.
+        if (OwnFile([.. candidates.Where(file => !SameFile(file, previous))], document.Id) is null)
+            foreach (var file in candidates)
+            {
+                // A name of the new title the file already has: titles that give the same file name, or "Weekly (2)" renamed to
+                // "Weekly" while "Weekly.md" is another meeting's.
+                if (SameFile(file, previous)) break;
+                if (Taken(file)) continue;
+                try { File.Move(previous, file, false); break; }
+                // Another file took the name since it was found free; the next one is tried.
+                catch (IOException) when (Taken(file) && IsPlainFile(previous)) { }
+            }
+        return Write(document, folder, dataRoot);
+    }
+    // Windows names a file without regard to case, so "meeting.md" and "Meeting.md" are one file there.
+    private static bool SameFile(string one, string other) => string.Equals(one, other, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    private static string[] Candidates(string folder, string stem) =>
+        [.. Enumerable.Range(1, MaximumCandidates).Select(number => Path.Combine(folder, number == 1 ? stem + ".md" : $"{stem} ({number}).md"))];
+    private static string? OwnFile(string[] candidates, string meetingId) => candidates.FirstOrDefault(file => IsPlainFile(file) && BelongsTo(file, meetingId));
 
     public static string Content(MeetingDocument document) => Framed(document.Id, MeetingHistory.ExportedNotes(document) + "\n");
     private static string Framed(string meetingId, string notes) => Header(meetingId, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(notes)))) + notes;

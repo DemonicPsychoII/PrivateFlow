@@ -51,6 +51,8 @@ public sealed class MeetingDocument
     // when nothing. Not stored.
     [JsonIgnore]
     public string Damage { get; set; } = "";
+    [JsonIgnore]
+    public bool CleanupPending { get; set; }
     public override string ToString() => $"{Started.LocalDateTime:yyyy-MM-dd HH:mm} — {Title} ({Status})";
 }
 public sealed class MeetingChunk
@@ -70,7 +72,13 @@ public sealed class MeetingSegment
     public double End { get; set; }
     public string Speaker { get; set; } = "Unknown";
     public string Channel { get; set; } = "";
-    public string Text { get; set; } = "";
+    private IReadOnlyList<(string Text, bool Minutes)>? searchWords;
+    internal IReadOnlyList<(string Text, bool Minutes)> SearchWords => searchWords ??= TranscriptScoring.SearchWords(Text);
+    public string Text
+    {
+        get;
+        set { field = value; searchWords = null; }
+    } = "";
     // False for a row of a damaged file whose start no clock can show, such as 1e12 s: it keeps its text and is listed last without a
     // time, and the notes and subtitles, which need a time, leave it out.
     [JsonIgnore]
@@ -108,7 +116,8 @@ public sealed partial class MeetingArchive
         if (File.Exists(path)) EnsurePlain(path);
         return path;
     }
-    public void Save(MeetingDocument document)
+    public void Save(MeetingDocument document) => Save(document, CancellationToken.None);
+    private void Save(MeetingDocument document, CancellationToken token)
     {
         var directory = DirectoryFor(document.Id); Directory.CreateDirectory(directory);
         var file = Path.Combine(directory, "meeting.json");
@@ -116,18 +125,24 @@ public sealed partial class MeetingArchive
         var partial = file + ".partial"; if (File.Exists(partial)) EnsurePlain(partial);
         using (var stream = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None))
         { JsonSerializer.Serialize(stream, document, new JsonSerializerOptions { WriteIndented = true }); stream.Flush(true); }
+        if (token.IsCancellationRequested)
+        {
+            File.Delete(partial);
+            token.ThrowIfCancellationRequested();
+        }
         File.Move(partial, file, true);
     }
     // Runs the final pass, which gives the meeting its new transcript, and saves the meeting as complete. When the pass or the save fails,
     // every stored part of the meeting is as it was before, so no page shows a transcript or a status as saved that is not.
-    public async Task CompleteAsync(MeetingDocument document, Func<Task> finalPass)
+    public async Task CompleteAsync(MeetingDocument document, Func<Task> finalPass, CancellationToken token = default)
     {
         var before = JsonSerializer.Serialize(document);
         try
         {
             await finalPass();
+            token.ThrowIfCancellationRequested();
             document.Ended ??= DateTimeOffset.UtcNow; document.Status = "Complete"; document.UnfinishedReason = "";
-            Save(document);
+            Save(document, token);
             // Saved, the file keeps only the rows without a time; audio left out when the meeting was read is listed again before every final pass.
             document.Damage = DescribeDamage(document.Segments.Count(segment => !segment.HasTime));
         }
@@ -212,15 +227,17 @@ public sealed partial class MeetingArchive
         return document;
     }
     // Every meeting but imports that are not kept and wait to be deleted, which nothing shows.
-    public List<MeetingDocument> List()
+    public List<MeetingDocument> List() => List(out _);
+    public List<MeetingDocument> List(out int unreadable)
     {
+        unreadable = 0;
         var documents = new List<MeetingDocument>(); var discarded = Discarded().ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var directory in Directory.EnumerateDirectories(Root))
         {
             var id = Path.GetFileName(directory);
             if (!Guid.TryParseExact(id, "N", out _) || discarded.Contains(id)) continue;
             try { documents.Add(Load(id)); }
-            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or UnauthorizedAccessException) { }
+            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or UnauthorizedAccessException) { unreadable++; }
         }
         return documents.OrderByDescending(d => d.Started).ToList();
     }
@@ -312,9 +329,16 @@ public sealed partial class MeetingArchive
         var deleted = 0;
         foreach (var document in documents.Where(document => document.Status == "Complete" && !document.RetainAudio))
         {
-            var files = AudioFiles(document.Id).ToArray();
-            foreach (var file in files) File.Delete(file);
-            deleted += files.Length;
+            document.CleanupPending = false;
+            try
+            {
+                foreach (var file in AudioFiles(document.Id))
+                {
+                    try { File.Delete(file); deleted++; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { document.CleanupPending = true; }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { document.CleanupPending = true; }
         }
         return deleted;
     }
@@ -390,9 +414,26 @@ public sealed partial class MeetingArchive
     public static DateTimeOffset? RetentionStart(MeetingDocument document) => document.Imported ?? document.Ended;
     public int DeleteExpired(int days, DateTimeOffset now)
     {
-        var expired = Expired(days, now);
-        foreach (var document in expired) Delete(document.Id);
-        return expired.Count;
+        return DeleteConfirmed(Expired(days, now), days, now);
+    }
+    public int DeleteConfirmed(IEnumerable<MeetingDocument> confirmed, int days, DateTimeOffset cutoff)
+    {
+        var count = 0;
+        var failures = new List<string>();
+        foreach (var candidate in confirmed.DistinctBy(item => item.Id))
+        {
+            try
+            {
+                var current = Load(candidate.Id);
+                if (current.Status != "Complete" || RetentionStart(current) is not { } since || since >= cutoff.AddDays(-Math.Clamp(days, 1, 3650))) continue;
+                Delete(current.Id);
+                count++;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+            { failures.Add(candidate.Title); }
+        }
+        if (failures.Count > 0) throw new IOException($"Deleted {count}. Could not remove {string.Join(", ", failures)}. Close other programs using these meetings and retry.");
+        return count;
     }
     // The meeting as a ZIP of its record, its audio chunks and the screenshots its marks name, with notes, when given, as notes.md. Nothing
     // else in its folder goes in, such as an unfinished write or a picture no mark names.
@@ -402,8 +443,9 @@ public sealed partial class MeetingArchive
         if (target.StartsWith(Root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Export backups outside the live meeting archive.");
         var directory = DirectoryFor(id); VerifyTree(directory);
         var document = Load(id);
-        string[] files = [Path.Combine(directory, "meeting.json"), .. AudioFiles(id).Where(file => !file.EndsWith(".partial", StringComparison.Ordinal)),
-            .. document.Marks.Where(mark => mark.Screenshot.Length > 0).Select(mark => ScreenshotPath(id, mark.Screenshot)).Distinct().Where(File.Exists)];
+        string[] files = [Path.Combine(directory, "meeting.json"), .. (document.Status == "Complete" && !document.RetainAudio ? Array.Empty<string>() : AudioFiles(id).Where(file => !file.EndsWith(".partial", StringComparison.Ordinal))),
+            .. document.Marks.Where(mark => mark.Screenshot.Length > 0).Select(mark => ScreenshotPath(id, mark.Screenshot)).Distinct()];
+        ValidateRetainedAudio(document, files.Select(file => Path.GetFileName(file)));
         var temporary = target + "." + Guid.NewGuid().ToString("N") + ".partial";
         try
         {
@@ -411,7 +453,18 @@ public sealed partial class MeetingArchive
             {
             using (var zip = new ZipArchive(written, ZipArchiveMode.Create, leaveOpen: true))
             {
-                foreach (var file in files) zip.CreateEntryFromFile(file, Path.GetFileName(file), CompressionLevel.Optimal);
+                foreach (var file in files)
+                {
+                    if (file.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && !File.Exists(file))
+                        throw new InvalidDataException($"The marked screenshot {Path.GetFileName(file)} is missing. Restore it from an intact copy and try again.");
+                    using var source = File.OpenRead(file);
+                    if (file.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) ValidateScreenshot(source);
+                    if (file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) && !CompleteWave(file))
+                        throw new InvalidDataException("Invalid recording in backup.");
+                    source.Position = 0;
+                    using var entry = zip.CreateEntry(Path.GetFileName(file), CompressionLevel.Optimal).Open();
+                    source.CopyTo(entry);
+                }
                 if (notes is not null)
                     using (var writer = new StreamWriter(zip.CreateEntry(BackupNotes, CompressionLevel.Optimal).Open(), new UTF8Encoding(false)))
                         writer.Write(notes);
@@ -482,8 +535,9 @@ public sealed partial class MeetingArchive
             afterNumber = number;
         }
         if (terms.Count == 0) return [];
-        return documents.SelectMany(d => d.Segments.Select(s => (Document: d, Segment: s, Words: TranscriptScoring.SearchWords(s.Text))))
-            .Select(found => new EvidenceHit(found.Document.Id, found.Document.Title, found.Segment, terms.Distinct().Count(term => Says(found.Words, term))))
+        var distinctTerms = terms.Distinct().ToArray();
+        return documents.SelectMany(d => d.Segments.Select(s => (Document: d, Segment: s, Words: s.SearchWords)))
+            .Select(found => new EvidenceHit(found.Document.Id, found.Document.Title, found.Segment, distinctTerms.Count(term => Says(found.Words, term))))
             .Where(hit => hit.Score > 0).OrderByDescending(hit => hit.Score).ThenBy(hit => hit.Segment.Start).Take(maximum).ToArray();
     }
     // Words in a row spell the term: "9am" in "9 a.m.", "1234" in "12:34" (several words only with a number among them, so

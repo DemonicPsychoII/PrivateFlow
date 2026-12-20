@@ -45,16 +45,22 @@ function Find-DeniedBytes([byte[]]$Bytes, [object[]]$Deny) {
     # UTF-16LE, so letters outside ASCII, such as an umlaut, are found in either case too. A word rule is searched in the
     # content as it is, with its neighbours read as bytes of UTF-8 or as units of UTF-16LE, and only beside at least four
     # printable ASCII characters on one side, as in a string: a short word would otherwise turn up by chance in compressed data.
-    # Text files are searched as text as well, without that condition.
+    # Text files are searched as text as well, without that condition. A file that is UTF-8 text throughout is searched for word
+    # rules in UTF-8 as text only: read as bytes, the second byte of a letter such as an accented a is no letter, so a longer word,
+    # such as the Spanish for "mechanical", would hold a name. In other files those bytes may be a binary field, not text.
     $latin1 = [Text.Encoding]::GetEncoding(28591)
     $original = $latin1.GetString($Bytes)
     $content = $original.ToLowerInvariant()
+    $utf8Text = $false
+    try { $utf8Text = ([Text.UTF8Encoding]::new($false, $true)).GetString($Bytes).IndexOf([char]0) -lt 0 } catch [Text.DecoderFallbackException] { }
     foreach ($rule in $Deny) {
         if ($rule.Word) {
             $utf8 = $wordStart + [regex]::Escape($latin1.GetString([Text.Encoding]::UTF8.GetBytes($rule.Text))) + $wordEnd
             $utf16 = '(?-i:(?<![\p{L}\p{N}]\x00)|(?<=[\p{Ll}\p{N}]\x00)(?=\p{Lu}))' + [regex]::Escape($latin1.GetString([Text.Encoding]::Unicode.GetBytes($rule.Text))) +
                 '(?-i:(?![\p{L}\p{N}]\x00)|(?<=\p{Ll}\x00)(?=\p{Lu}\x00))'
-            foreach ($pattern in "(?:(?<=[\x20-\x7e]{4})$utf8|$utf8(?=[\x20-\x7e]{4}))", "(?:(?<=(?:[\x20-\x7e]\x00){4})$utf16|$utf16(?=(?:[\x20-\x7e]\x00){4}))") {
+            $patterns = @("(?:(?<=(?:[\x20-\x7e]\x00){4})$utf16|$utf16(?=(?:[\x20-\x7e]\x00){4}))")
+            if (-not $utf8Text) { $patterns += "(?:(?<=[\x20-\x7e]{4})$utf8|$utf8(?=[\x20-\x7e]{4}))" }
+            foreach ($pattern in $patterns) {
                 if ([regex]::IsMatch($original, $pattern, 'IgnoreCase')) { return $rule.Reason }
             }
             continue

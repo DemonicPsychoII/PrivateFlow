@@ -13,6 +13,9 @@ param(
     [ValidateSet('', 'en', 'de', 'es')][string]$Language = '',
     # Downloads the assets and synthesizes the clips, then stops (scripts/verify.ps1 does this once before its jobs).
     [switch]$PrepareOnly,
+    # Matched clips for each shipped pack and controls, scored separately from the standard corpus.
+    [switch]$TermPacksOnly,
+    [switch]$ShortBenchmark,
     [string]$EnginePath = '', [string]$ModelPath = '', [string]$VadModelPath = '', [string]$EngineLabel = '', [string]$MeetingModelPath = '',
     # Local polish with an installed llama-server and model: -LocalPolishModel PolishModel runs them as the app runs the Local polish
     # model (on the processor), MeetingNotesModel as it runs the meeting notes model (on the GPU, automatic layers). Without both
@@ -37,6 +40,7 @@ $taskTurn = 0
 # Spoken is what the voice says; Reference marks the words as spoken, Edited what Clean should paste when it differs.
 function Add-Case([string]$name, [string]$language, [string]$spoken, [hashtable]$options = @{}) {
     $speaker = $(if ($options.Speaker) { $options.Speaker } else { @('Alice', 'Ben', 'Carl')[$script:taskTurn++ % 3] })
+    if ($ShortBenchmark -and ($language -ne 'en' -or $name -notin 'numbers', 'names-vocabulary', 'technical')) { return }
     $voice = $taskVoices["$speaker|$language"]
     if (-not $voice) { return }
     $clip = $(if ($options.Clip) { $options.Clip } else { Get-Clip $voice $spoken })
@@ -122,7 +126,34 @@ Add-Case 'long' 'es' ('El plan de lanzamiento cambió otra vez esta semana. La c
     'Medimos [cuarenta y ocho] miliamperios en la alimentación, lo que [no] cabe en el presupuesto de [cuarenta] miliamperios. [Priya] repetirá la prueba mañana con [tres] placas. ' +
     'Si los valores siguen tan altos, [no] entregamos el [viernes], y se lo diré al cliente antes de las [cinco].') @{ Tags = @('multi-window') }
 
-if ($RealSpeech -gt 0) {
+if ($ShortBenchmark) {
+    if ($TermPacksOnly -or $RealSpeech -ne 0 -or $Language -ne 'en' -or $taskCases.Count -ne 3) { throw 'The short benchmark requires the three English synthetic cases only.' }
+}
+elseif ($TermPacksOnly) {
+    $taskCases.Clear()
+    $taskControls = if ($RealSpeech -gt 0) { @(Get-RealSpeech $RealSpeech) }
+    foreach ($packFile in Get-ChildItem (Join-Path $EvalRepository 'src\PrivateFlow.Core\TermPacks') -Filter '*.json' -File | Sort-Object Name) {
+        $pack = Get-Content -LiteralPath $packFile.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
+        $code = if ($packFile.BaseName -match '-(de|es)$') { $Matches[1] } else { 'en' }
+        $vocabulary = $pack.Terms -join ', '
+        $padding = (1..200 | ForEach-Object { "ControlTerm$_" }) -join ', '
+        $prefix = @{ en = 'Please do [not] change'; de = 'Bitte ändere [nicht]'; es = 'Por favor [no] cambies' }[$code]
+        foreach ($mode in 'disabled', 'enabled', 'oversized') {
+            $prompt = switch ($mode) { 'disabled' { '' } 'enabled' { $vocabulary } 'oversized' { "$padding, $vocabulary" } }
+            $name = "pack-$($packFile.BaseName)-$mode"
+            for ($offset = 0; $offset -lt $pack.Terms.Count; $offset += 4) {
+                $marked = @($pack.Terms | Select-Object -Skip $offset -First 4 | ForEach-Object { "[$_]" }) -join ', '
+                Add-Case "$name-$offset" $code "$prefix $marked." @{ Vocabulary = $prompt; Speaker = 'Alice'; Tags = @($name) }
+            }
+            # Library speech checks ordinary words and negations with the same vocabulary and recording across modes.
+            foreach ($control in @($taskControls | Where-Object Language -eq $code | Select-Object -First 3)) {
+                Add-Case "$name-$($control.Name)" $code $control.Text @{ Vocabulary = $prompt; Speaker = 'Alice'; Clip = $control.Clip; Source = 'real'; Tags = @($name) }
+            }
+        }
+    }
+    if ($taskCases.Count -eq 0) { throw 'No technical vocabulary cases found.' }
+}
+elseif ($RealSpeech -gt 0) {
     foreach ($taskItem in Get-RealSpeech $RealSpeech) {
         $taskCases.Add([ordered]@{ Name = $taskItem.Name; Language = $taskItem.Language; Clip = $taskItem.Clip; Source = 'real'; Reference = $taskItem.Text; Edited = $null
             SpokenFormatting = $false; LiteralMode = $false; TechnicalMode = $false; Vocabulary = ''; Corrections = @(); Snippets = @(); Checks = @(); Tags = @($taskItem.Gender) })
@@ -164,6 +195,12 @@ foreach ($taskEntry in $Configuration) {
     foreach ($taskGroup in $taskResult.Groups | Where-Object { $_.Language }) {
         Out-Summary ('{0,-10} {1,-12} {2,-4} {3,6} {4,7:P1} {5,7:P1} {6,9:P1} {7,10} {8,6} {9,9}' -f $taskGroup.Source, $taskGroup.Style, $taskGroup.Language, $taskGroup.Cases, $taskGroup.Words.WordErrorRate, $taskGroup.Words.WordRecall,
             $taskGroup.Words.RecallIgnoringFormatting, "$($taskGroup.CriticalRecalled)/$($taskGroup.CriticalItems)", $taskGroup.CriticalFormattingOnly, $taskGroup.WrongLanguage)
+    }
+    if ($TermPacksOnly) {
+        foreach ($group in $taskResult.Cases | Group-Object { "$($_.Tags[0])/$($_.Source)" }) {
+            $exact = @($group.Group | ForEach-Object { $_.Styles | Where-Object Style -eq 'Exact' })
+            Out-Summary "$($group.Name): critical words $(($exact | Measure-Object CriticalRecalled -Sum).Sum)/$(($exact | Measure-Object CriticalItems -Sum).Sum)"
+        }
     }
     $taskNoise = @($taskResult.Cases | Where-Object { $_.Tags -contains 'noise' })
     foreach ($taskCase in $taskNoise) { Out-Summary "Room noise at -60 dBFS produced: '$($taskCase.Raw)'" }

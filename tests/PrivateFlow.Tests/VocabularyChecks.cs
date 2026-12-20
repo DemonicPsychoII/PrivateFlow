@@ -8,6 +8,8 @@ static class VocabularyChecks
         var aliases = new[] { new PhraseRule { Original = "code x", Replacement = "Codex" } };
         var germanOnly = new[] { new PhraseRule { Original = "Hallo", Replacement = "Guten Tag", Language = "de" } };
         Same(new PreparedDictation("Hallo", germanOnly, [], "en", false, false).Text, "Hallo", "language-scoped dictionary does not leak into another language");
+        Same(new PreparedDictation("STRAẞE", [new PhraseRule { Original = "Straße", Replacement = "Weg" }], [], "de", false, false).Text,
+            "Weg", "a capital sharp S matches the same phrase in the regex and the replacement lookup");
         var spanishOnly = new[] { new PhraseRule { Original = "hola", Replacement = "Buenos días", Language = "es" } };
         TextLibraryValidation.Validate(spanishOnly, []);
         Same(new PreparedDictation("hola", spanishOnly, [], "es", false, false).Text, "Buenos días", "Spanish-scoped dictionary applies to Spanish dictation");
@@ -70,6 +72,50 @@ static class VocabularyChecks
     public static void VerifyTermPacks()
     {
         string? Refusal(Action action) { try { action(); return null; } catch (InvalidOperationException exception) { return exception.Message; } }
+        var names = Enumerable.Range(1, VocabularyTerms.EstimatedPromptTerms).Select(index => $"Project{index}").ToList();
+        var crowded = VocabularyTerms.Join(names.Append("Northwind"));
+        Check(!VocabularyTerms.NeedsUnpromptedCheck(VocabularyTerms.Join(names), "See the report.")
+            && VocabularyTerms.NeedsUnpromptedCheck(crowded, "See the report.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(crowded, "See the Northwind report.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(crowded, "")
+            && !VocabularyTerms.NeedsUnpromptedCheck(crowded, "Do not send it.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(crowded, "Never send 3 copies."),
+            "only an unsupported crowded prompt without a recognized fact needs the ordinary local decode");
+        Check(VocabularyTerms.PreferUnprompted("Send the report.", "Do not send the report.")
+            && VocabularyTerms.PreferUnprompted("See the report.", "See the report from 1998.")
+            && !VocabularyTerms.PreferUnprompted("Do not send it.", "Send it.")
+            && !VocabularyTerms.PreferUnprompted("Send the full report tomorrow.", "Send.")
+            && !VocabularyTerms.PreferUnprompted("Send the report.", "Delete the report at noon.")
+            && !VocabularyTerms.PreferUnprompted("See the report.", " "),
+            "an ordinary local decode may restore missing speech but cannot remove a negation or replace speech with silence");
+        const string numbered = "Drawing 8421, Plan 2025, River";
+        Check(VocabularyTerms.NeedsUnpromptedCheck(numbered, "Page 712 is missing.")
+            && VocabularyTerms.NeedsUnpromptedCheck("Plan 940; Spares", "Seite 510 fehlt."),
+            "unrelated numbers beside numbered vocabulary qualify for an independent decode");
+        Check(!VocabularyTerms.NeedsUnpromptedCheck("USB, I2C", "Page 712 is missing.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "Page 8421 is missing.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "The river is 751 miles long.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "Page 7 of 12 is missing.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "The total is 7.12.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "Use revision X712.")
+            && !VocabularyTerms.NeedsUnpromptedCheck(numbered, "Page seven is missing."),
+            "matching names or identifiers, separate numbers, decimals and words leave the first decode alone");
+        Check(VocabularyTerms.PreferUnprompted("Page 712 is missing.", "Page 7 of 12 is missing.")
+            && VocabularyTerms.PreferUnprompted("Seite 510 fehlt nicht.", "Seite 5 von 10 fehlt nicht.")
+            && VocabularyTerms.PreferUnprompted("No faltan 256.", "No faltan 2 de 56."),
+            "an independent decode can separate numbers with intervening speech");
+        Check(!VocabularyTerms.PreferUnprompted("Page 712.", "Page 712 of 800.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 4 of 12.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 7 of 99.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 7 of 123.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 7 of -12.")
+            && !VocabularyTerms.PreferUnprompted("Use 712 mg.", "Use 7 of 12 g.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 7.12.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page 7 of 12 on 4 copies.")
+            && !VocabularyTerms.PreferUnprompted("Page 712.", "Page seven.")
+            && !VocabularyTerms.PreferUnprompted("Do not change 712.", "Change 7 of 12.")
+            && !VocabularyTerms.PreferUnprompted("Seite 510 fehlt.", "Seite 5 von 10 fehlt nicht."),
+            "new values, formatting, a missing number and changed negations do not justify replacing the first decode");
         TermPack Pack(string name) => TermPacks.All.Single(pack => pack.Name == name);
         static bool Has(TermPack pack, params string[] terms) => terms.All(pack.Terms.Contains);
         Check(TermPacks.All.Select(pack => pack.Name).SequenceEqual(["Embedded systems", "Medical devices (English)", "Medical devices (German)", "Medical devices (Spanish)", "Software development"]),

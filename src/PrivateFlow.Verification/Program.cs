@@ -31,6 +31,15 @@ internal static class Program
         System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
         // The workspace verification's stand-in llama-server, which the app starts with llama-server's arguments.
         if (WorkspaceVerification.IsPolishServerStandIn(arguments)) return Settings.IsolatedRoot ? WorkspaceVerification.RunPolishServerStandIn(arguments) : 2;
+        // The benchmark tools run without WPF, so their own footprint stays small beside the processes they measure or load.
+        switch (arguments)
+        {
+            case ["--monitor-resources", var monitored, var monitorOutput, .. var interval] when interval.Length <= 1 && int.TryParse(monitored, out var processId)
+                && (interval is [] || int.TryParse(interval[0], out _)):
+                return Settings.IsolatedRoot ? ResourceMonitor.Run(processId, monitorOutput, interval is [var every] ? Math.Max(100, int.Parse(every)) : ResourceMonitor.DefaultIntervalMilliseconds) : 2;
+            case ["--busy-processors", var threads, var seconds] when int.TryParse(threads, out var threadCount) && int.TryParse(seconds, out var limit):
+                return Settings.IsolatedRoot ? ProcessorLoad.Run(threadCount, limit) : 2;
+        }
         // The speech engine starts this program again as its worker, as the app starts itself, and without WPF as in the app, so the
         // evaluations measure the worker the app runs.
         if (arguments is ["--speech-worker", var pipe, var engine, var model, var memory])
@@ -60,6 +69,12 @@ internal static class Program
         if (arguments is [var mode, ..] && InputModes.Contains(mode) && !DisposableTestVm.IsThisComputer) { Console.Error.WriteLine($"{mode}: {DisposableTestVm.Refusal}"); return false; }
         switch (arguments)
         {
+            case ["--verify-history"]:
+                App.DiagnosticMode = true; _ = WorkspaceVerification.VerifyHistoryAsync(host); return true;
+            case ["--verify-queued-dictation"]:
+                App.DiagnosticMode = true; _ = WorkspaceVerification.VerifyQueuedDictationAsync(host); return true;
+            case ["--verify-recording"]:
+                App.DiagnosticMode = true; _ = WorkspaceVerification.VerifyRecordingAsync(host); return true;
             case ["--verify-workspace", var report]:
                 App.DiagnosticMode = true; _ = WorkspaceVerification.RunAsync(report); return true;
             case ["--diagnostic-ui"]:

@@ -22,6 +22,8 @@ internal interface IDictationView
     // The Dictate page's cards: a warning, an error or a note about this dictation.
     NoticeList Notices { get; }
     void ShowRecording();
+    void ShowDestination(Settings snapshot, bool memo, string? application, ActivationShortcut? shortcut) { }
+    void ShowLevel(double seconds, float level) { }
     void ShowTranscribing();
     void ShowFileTranscription();
     void ShowIdle();
@@ -54,7 +56,30 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     private IAudioSource? recorder;
     private KeptAudio? kept;
     private Task<SpeechResult>? speechTask;
+    private DictationRecording? buffered;
+    private Task? collecting;
+    internal static string RecordingsFolder => System.IO.Path.Combine(Settings.Root, "Recordings");
+    internal bool CanSwitchOutput => IsRecording && buffered is not null;
+    internal bool SavingAudio => buffered?.WaveFile == true;
+
+    internal void SwitchOutput()
+    {
+        if (!CanSwitchOutput || sessionSettings is not { } snapshot || buffered is null) return;
+        if (buffered.WaveFile && (!System.IO.File.Exists(snapshot.EnginePath) || !System.IO.File.Exists(snapshot.ModelPath)))
+        {
+            const string message = "Still recording WAV. Set up speech recognition before switching to text.";
+            view.ShowStatus(message);
+            if (!view.WindowShowing) tray.ShowBalloon(4000, "Private Flow", message, Forms.ToolTipIcon.Warning);
+            return;
+        }
+        buffered.Switch();
+        snapshot.SaveDictationAudio = buffered.WaveFile;
+        hud?.ShowOutput(buffered.WaveFile);
+        view.ShowDestination(snapshot, false, targetApplication, recordingShortcut);
+    }
     private Settings? sessionSettings;
+    private string? targetApplication;
+    private ActivationShortcut? recordingShortcut;
     private CancellationTokenSource? cancellation;
     // Set while the polish of a transcribed dictation may wait for another task or run after it; KeepClean skips the polish with it.
     private CancellationTokenSource? skipPolish;
@@ -92,6 +117,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         var pressed = DictationTable.Pressed(state, heldShortcut, shortcut, shortcut is { } keys && Native.Held(keys));
         if (Handle(pressed).Actions.HasFlag(DictationActions.Start)) Start(false, shortcut, true);
     }
+    internal void Escape() => Handle(DictationEvent.Escape);
     public Task CancelAsync() => Handle(DictationEvent.Cancel).Done;
     public Task QuitAsync() => Handle(DictationEvent.Quit).Done;
     // Moves the dictation to the state the table gives for the event and carries out the actions that need nothing from the caller; the
@@ -107,6 +133,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         if (actions.HasFlag(DictationActions.ShowPill))
         {
             hud = new RecordingHud { Starting = true }; hud.Show();
+            if (buffered is not null) hud.ShowOutput(buffered.WaveFile);
             view.ShowRecording();
             if (!RegisterCancelShortcut()) Report(EscapeKey, NoticeKind.Warning, "Escape does not cancel this recording", "Another app holds Escape. Use Cancel in Private Flow.");
         }
@@ -114,7 +141,12 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         if (actions.HasFlag(DictationActions.RegisterEscape) && cancelShortcut is null) RegisterCancelShortcut();
         if (actions.HasFlag(DictationActions.ClearQueuedNotice)) view.Notices.Clear(QueuedKey);
         if (actions.HasFlag(DictationActions.AnnounceWait)) AnnounceWait();
-        if (actions.HasFlag(DictationActions.SayPolishing)) view.ShowStatus($"Polishing the dictation that waited for {queuedBehind}; {KeepsClean}");
+        if (actions.HasFlag(DictationActions.SayPolishing) || happened == DictationEvent.WaitTimedOut && actions.HasFlag(DictationActions.RegisterEscape))
+        {
+            var message = happened == DictationEvent.WaitTimedOut ? "The wait ended. Using Clean." : $"Polishing after {queuedBehind}. {KeepsClean}";
+            view.ShowStatus(message);
+            if (!view.WindowShowing) tray.ShowBalloon(5000, "Private Flow", message, Forms.ToolTipIcon.Info);
+        }
         if (actions.HasFlag(DictationActions.ShowWaiting)) ShowWaiting();
         // Block a new recording until the device has stopped and released its handle; what follows is said after that.
         if (actions.HasFlag(DictationActions.StopDevice)) return (actions, StopDeviceAsync(actions));
@@ -162,10 +194,18 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     {
         if (recorder is null) return;
         var elapsed = recorder.Seconds;
-        view.ShowStatus($"{(memo ? "Recording a memo" : "Recording")} • {elapsed:0}s • Esc cancels");
+        if (buffered is not null && state == DictationState.Recording && elapsed >= 3600)
+        {
+            sessionSettings!.AutoInsert = false;
+            tray.ShowBalloon(5000, "Private Flow", "Recording stopped at one hour. Automatic paste is off for this recording.", Forms.ToolTipIcon.Info);
+            Handle(DictationEvent.Press);
+            return;
+        }
+        view.ShowLevel(elapsed, 0);
         while (recorder.TryReadLevel(out var level))
         {
             hud?.PushLevel(level);
+            view.ShowLevel(elapsed, level);
             if (silence?.Add(level) == true)
             {
                 Report(SilentKey, NoticeKind.Warning, "No sound from the microphone", "Check mute, the input channel or the selected microphone.");
@@ -178,14 +218,14 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     public void FollowHeldShortcut()
     {
         if (heldShortcut is not { } held || !DictationTable.ReadsHeldKeys(state)) return;
-        if (Native.Down(0x1b)) Handle(DictationEvent.Escape);
+        if (Native.Down(0x1b)) Escape();
         else if (!Native.Held(held)) Handle(DictationEvent.Release);
     }
     // Called on every timer tick of a recording: starts the Local polish server once PolishWarmStart allows it for this dictation, so its
     // polish need not wait for the model to load. Tried again on later ticks while another task holds the local models.
     public void StartPolishEarly()
     {
-        if (polishStartRequested || state != DictationState.Recording || recorder is not { } recording || sessionSettings is not { } snapshot) return;
+        if (buffered is not null || polishStartRequested || state != DictationState.Recording || recorder is not { } recording || sessionSettings is not { } snapshot) return;
         var facts = new PolishWarmStartFacts(snapshot.OutputStyle, snapshot.LiteralMode, heldShortcut is not null, TimeSpan.FromSeconds(recording.Seconds),
             polishOnGpu, speechModelLoaded, LocalRewriter.Running is not null);
         if (PolishWarmStart.Starts(facts)) polishStartRequested = LocalRewriter.TryStartPolishEarly(snapshot);
@@ -196,6 +236,13 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         // The test build plays the next clip of its audio library in place of the microphone.
         _ = StartAsync(explicitProfile, shortcut, App.LibraryAudio is { } library ? library.Open : microphoneId => new AudioRecorder(devices.Open(microphoneId)), asMemo: asMemo);
     }
+    // Said only while this dictation's own load goes into too little GPU memory; null ends it once the model is loaded.
+    private void LoadingWithLowMemory(long started, GpuMemory? memory) => dispatcher.BeginInvoke(() =>
+    {
+        if (!policy.IsCurrent(started)) return;
+        if (memory is null) view.Notices.Clear(GpuMemoryKey);
+        else view.Notices.Raise(new(GpuMemoryKey, NoticeKind.Warning, "GPU memory is low", SpeechRuntime.GpuMemoryLowLoading(memory) + "."));
+    });
     // The verification passes a synthetic source for the microphone. stage hears "pill" once the pill has its frame, before the start
     // checks whether it was ended meanwhile, and "recording" once the microphone records.
     internal async Task StartAsync(bool explicitProfile, ActivationShortcut? shortcut, Func<string, IAudioSource> openMicrophone, Action<string>? stage = null, bool asMemo = false)
@@ -222,31 +269,29 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         }
         // Read before the pill shows; the pill never takes the focus or the foreground, so it could not change the target anyway. A memo
         // has no target window, so no application's profile applies to it either.
-        var target = asMemo ? default : Native.CaptureTarget();
+        var target = asMemo || App.DiagnosticMode ? default : Native.CaptureTarget();
         var snapshot = view.DictationPreferences();
-        var matching = asMemo ? null : MatchProfile(target);
+        var matching = asMemo || App.DiagnosticMode ? null : MatchProfile(target);
         if (!explicitProfile && matching is not null) snapshot.ApplyProfile(matching, false);
-        if (!System.IO.File.Exists(settings.EnginePath) || !System.IO.File.Exists(settings.ModelPath)) { view.SpeechNotSetUp(); return; }
+        if (asMemo) snapshot.SaveDictationAudio = false;
+        if (!snapshot.SaveDictationAudio && (!System.IO.File.Exists(settings.EnginePath) || !System.IO.File.Exists(settings.ModelPath))) { view.SpeechNotSetUp(); return; }
+        var application = target.Safe && snapshot.AutoInsert ? ProcessName(target.Process) : null;
         session = policy.Begin(target);
         ClearOwnNotices();
         sessionSettings = snapshot;
+        targetApplication = application;
+        recordingShortcut = shortcut;
         memo = asMemo;
         // A memo leaves the last dictation, its clip and the composer as they are.
-        if (!asMemo) LastClip = null;
+        buffered = !asMemo && (snapshot.SaveDictationAudio || snapshot.SwitchOutputShortcutKey != 0) ? new(snapshot.SaveDictationAudio) : null;
+        if (!asMemo && buffered is null) LastClip = null;
         kept = snapshot.KeepDictationClips && !asMemo ? new KeptAudio() : null;
         heldShortcut = snapshot.ShortcutBehavior == ShortcutBehavior.HoldToTalk ? shortcut : null;
-        polishOnGpu = snapshot.OutputStyle == OutputStyle.LocalPolish && LocalRewriter.PolishRunsOnGpu(snapshot);
+        polishOnGpu = buffered is null && snapshot.OutputStyle == OutputStyle.LocalPolish && LocalRewriter.PolishRunsOnGpu(snapshot);
         speechModelLoaded = polishStartRequested = false;
         cancellation = new CancellationTokenSource();
         var started = session;
         var token = cancellation.Token;
-        // Said only while this dictation's own load goes into too little GPU memory; null ends it once the model is loaded.
-        void LoadingWithLowMemory(GpuMemory? memory) => dispatcher.BeginInvoke(() =>
-        {
-            if (!policy.IsCurrent(started)) return;
-            if (memory is null) view.Notices.Clear(GpuMemoryKey);
-            else view.Notices.Raise(new(GpuMemoryKey, NoticeKind.Warning, "GPU memory is low", SpeechRuntime.GpuMemoryLowLoading(memory) + "."));
-        });
         void SpeechModelLoaded() => dispatcher.BeginInvoke(() => { if (policy.IsCurrent(started)) speechModelLoaded = true; });
         // The pill is the only sign of the press while the window is hidden. Opening the microphone holds this thread, longest at the
         // first press, so the pill shows first, dimmed as "starting" until the microphone records, and gets its frame drawn. From the
@@ -259,18 +304,27 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             stage?.Invoke("pill");
             // A stop, cancel, release or quit came first and ended the start: no device opens.
             if (!Handle(DictationEvent.PillShown, !policy.IsCurrent(started)).Actions.HasFlag(DictationActions.OpenDevice)) return;
+            view.ShowDestination(snapshot, memo, targetApplication, recordingShortcut);
             opened = openMicrophone(snapshot.MicrophoneId);
             // Ended while the device opened: closed at once, nothing recorded.
             if (Handle(DictationEvent.DeviceOpened, !policy.IsCurrent(started)).Actions.HasFlag(DictationActions.CloseDevice)) { opened.Dispose(); return; }
             var recording = recorder = opened;
             recording.Failed += () => dispatcher.BeginInvoke(() => Handle(DictationEvent.RecordingFailed, !policy.IsCurrent(started)));
             silence = new SilenceWatch();
+            if (buffered is not null && recording is AudioRecorder microphone) microphone.KeepShortTail();
             recording.Start();
             hud!.Starting = false;
+            if (buffered is not null) hud.ShowOutput(buffered.WaveFile);
             stage?.Invoke("recording");
             // A cold speech worker is a new process; started off this thread, it does not hold the interface.
+            if (buffered is not null)
+            {
+                collecting = buffered.CollectAsync(recording.Chunks, token);
+                _ = ObserveSpeechAsync(collecting, started);
+                return;
+            }
             var keeping = kept;
-            speechTask = Task.Run(() => ConsumeAsync(recording.Chunks, () => recording.Seconds, snapshot, token, LoadingWithLowMemory, keeping, SpeechModelLoaded));
+            speechTask = Task.Run(() => ConsumeAsync(recording.Chunks, () => recording.Seconds, snapshot, token, memory => LoadingWithLowMemory(started, memory), keeping, SpeechModelLoaded));
             _ = ObserveSpeechAsync(speechTask, started);
         }
         catch (Exception ex)
@@ -290,13 +344,48 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         var operation = session;
         var token = cancellation!.Token;
         view.ShowTranscribing();
-        view.ShowStatus("Transcribing…");
-        hud?.SetTranscribing();
+        var saveAudio = buffered?.WaveFile == true;
+        view.ShowStatus(saveAudio ? "Saving WAV…" : "Transcribing…");
+        hud?.SetTranscribing(saveAudio);
         var watch = Stopwatch.StartNew();
         try
         {
             await recording.StopAsync();
             token.ThrowIfCancellationRequested();
+            if (buffered is { } recordingAudio)
+            {
+                await collecting!;
+                token.ThrowIfCancellationRequested();
+                if (saveAudio)
+                {
+                    string path;
+                    while (true)
+                    {
+                        try { path = await Task.Run(() => recordingAudio.Save(RecordingsFolder, token), token); break; }
+                        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            sessionSettings!.AutoInsert = false;
+                            if (Forms.MessageBox.Show($"The WAV could not be saved. {ex.Message}\n\nFree space or check folder permissions, then retry. Cancel discards the recording.",
+                                "Private Flow", Forms.MessageBoxButtons.RetryCancel, Forms.MessageBoxIcon.Warning) != Forms.DialogResult.Retry)
+                                throw new OperationCanceledException();
+                        }
+                    }
+                    if (!policy.IsCurrent(operation) || token.IsCancellationRequested)
+                    {
+                        System.IO.File.Delete(path);
+                        return;
+                    }
+                    Handle(DictationEvent.PolishDone);
+                    await DeliverRecordingAsync(path, operation, token, watch);
+                    return;
+                }
+                LastClip = null;
+                var replay = recordingAudio.ForRecognition();
+                var keeping = kept;
+                var snapshot = sessionSettings!;
+                speechTask = Task.Run(() => ConsumeAsync(replay, () => recording.Seconds, snapshot, token, memory => LoadingWithLowMemory(operation, memory), keeping));
+            }
             var speech = await speechTask!;
             var raw = speech.Text;
             if (sessionSettings!.Language == "auto" && SpeechLanguages.IsSpoken(speech.Language)) sessionSettings.Language = speech.Language;
@@ -316,6 +405,12 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
                     Handle(polishRuns ? DictationEvent.WaitEnded : DictationEvent.WaitTimedOut, !policy.IsCurrent(operation) || token.IsCancellationRequested || skip.IsCancellationRequested)));
             }
             finally { Handle(DictationEvent.PolishDone); skipPolish = null; }
+            if (skip.IsCancellationRequested)
+            {
+                var clean = sessionSettings.Snapshot();
+                clean.OutputStyle = OutputStyle.Clean;
+                result = await DictationPipeline.ProcessAsync(raw, clean, token);
+            }
             var final = result.Final;
             var note = WhisperEngine.LowMemory is { } lowMemory ? (result.Notice is null ? "" : result.Notice + " • ") + SpeechRuntime.GpuMemoryLowNote(lowMemory) : result.Notice;
             // A dictation that waited may be pasted long after it was spoken, so a skipped polish is said outside the window too.
@@ -338,7 +433,13 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
             var insertion = DictationTable.Insertion(skip.IsCancellationRequested, final, sessionSettings!.AutoInsert, waited,
                 DictationTable.PasteAllowed(App.LibraryAudio is not null, App.DiagnosticMode, DisposableTestVm.IsThisComputer));
             // Cancelled while the polish waited or ran after the wait: the recognized text stays here, never pasted or copied.
-            if (insertion == DictationInsertion.KeepClean) { view.ShowStatus("Cancelled. Nothing was pasted; the recognized text is kept here."); return; }
+            if (insertion == DictationInsertion.KeepClean)
+            {
+                const string message = "Cancelled. Clean text is on Dictate. Nothing was pasted or copied.";
+                view.ShowStatus(message);
+                if (!view.WindowShowing) tray.ShowBalloon(5000, "Private Flow", message, Forms.ToolTipIcon.Info);
+                return;
+            }
             ShowNotices(result);
             if (insertion == DictationInsertion.NothingRecognized) { view.ShowStatus("Ready"); Report(OutcomeKey, NoticeKind.Note, "No text recognized", "Nothing was inserted."); return; }
             if (insertion == DictationInsertion.Review) { view.ShowStatus($"Ready to review • {watch.Elapsed.TotalSeconds:0.0}s"); view.OpenPage("Dictate"); return; }
@@ -349,30 +450,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
                     "Use Copy text to take it from the Dictate page.");
                 return;
             }
-            // A very short utterance can finish before the stop shortcut, or in hold to talk the rest of the held
-            // shortcut, is released; a paste with Ctrl/Alt still held would become a different shortcut in the target.
-            for (var retry = 0; retry < 50 && Native.ModifiersDown; retry++)
-                await Task.Delay(20, token);
-            // The window the dictation started in is pasted into only while it is still in front by itself: the pill never takes the
-            // foreground, so another window in front is one the user switched to, and bringing the old one back would take it away.
-            var selected = policy.Target;
-            var keysHeld = false;
-            bool StillValid(FocusTarget current)
-            {
-                keysHeld = Native.ModifiersDown;
-                return policy.IsCurrent(operation) && !token.IsCancellationRequested && policy.CanInsert(operation, current, keysHeld, final);
-            }
-            var pasted = StillValid(Native.CaptureTarget()) ? await Native.PasteAsync(final, StillValid, PasteTiming.RestoreDelay(ProcessName(selected.Process))) : InsertionResult.Unavailable;
-            var seconds = $"{watch.Elapsed.TotalSeconds:0.0}s";
-            if (pasted == InsertionResult.Complete) { view.ShowStatus($"Pasted • {seconds}"); return; }
-            // Do not pop the window over the user's work: leave the text on the clipboard instead, unless the dictation waited and the
-            // user may have copied something else since, or the clipboard could not be saved for the paste.
-            var clipboardUnreadable = pasted == InsertionResult.ClipboardUnreadable;
-            var copied = DictationTable.CopiesWhenNotPasted(insertion, clipboardUnreadable) && Native.SetClipboardText(final);
-            var reason = DictationPolicy.NotPastedReason(selected, Native.CaptureTarget(), clipboardUnreadable, keysHeld);
-            view.ShowStatus(copied ? $"Copied • press Ctrl+V • {seconds}" : "Ready");
-            Report(NotPastedKey, NoticeKind.Warning, "Not pasted: " + reason, copied ? "The text is on the clipboard; press Ctrl+V where you want it." : "Use Copy text to take it from the Dictate page.");
-            tray.ShowBalloon(2500, "Private Flow", copied ? "Copied — press Ctrl+V to paste." : "Open Private Flow to copy your text.", Forms.ToolTipIcon.None);
+            await PasteAsync(final, insertion, operation, token, watch, audio: false);
         }
         catch (OperationCanceledException) { view.ShowStatus("Cancelled. No pending insertion."); }
         // Full GPU memory is not fixed in the window, so the window does not open over the user's work; a hidden window gets a tray notice.
@@ -386,16 +464,64 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         {
             recording.Dispose();
             if (speechTask is not null) try { await speechTask; } catch { }
+            if (collecting is not null) try { await collecting; } catch { }
             speechTask = null;
             policy.Complete(operation);
             Handle(DictationEvent.Ended);
         }
     }
+    private async Task DeliverRecordingAsync(string path, long operation, CancellationToken token, Stopwatch watch)
+    {
+        if (!policy.IsCurrent(operation) || token.IsCancellationRequested) return;
+        var allowed = DictationTable.PasteAllowed(App.LibraryAudio is not null, App.DiagnosticMode, DisposableTestVm.IsThisComputer);
+        Report(OutcomeKey, NoticeKind.Note, "WAV saved on this PC", path);
+        var delivery = DictationTable.RecordingInsertion(sessionSettings!.AutoInsert, allowed);
+        if (delivery == DictationInsertion.PasteRefused) { view.ShowStatus("WAV saved. Clipboard and paste disabled in this test."); return; }
+        if (delivery == DictationInsertion.Paste)
+        {
+            await PasteAsync(path, DictationInsertion.Paste, operation, token, watch, audio: true);
+            return;
+        }
+        var copied = policy.IsCurrent(operation) && !token.IsCancellationRequested && Native.SetClipboardText(path);
+        var message = copied ? "WAV path copied. Press Ctrl+V to paste." : "WAV saved. Clipboard unavailable. Open Recordings on Dictate.";
+        view.ShowStatus(message);
+        if (!view.WindowShowing) tray.ShowBalloon(4000, "Private Flow", message, Forms.ToolTipIcon.Info);
+    }
+    private async Task PasteAsync(string final, DictationInsertion insertion, long operation, CancellationToken token, Stopwatch watch, bool audio)
+    {
+        // A very short utterance can finish before the stop shortcut, or in hold to talk the rest of the held
+        // shortcut, is released; a paste with Ctrl/Alt still held would become a different shortcut in the target.
+        for (var retry = 0; retry < 50 && Native.ModifiersDown; retry++)
+            await Task.Delay(20, token);
+        // The window the dictation started in is pasted into only while it is still in front by itself: the pill never takes the
+        // foreground, so another window in front is one the user switched to, and bringing the old one back would take it away.
+        var selected = policy.Target;
+        var keysHeld = false;
+        bool StillValid(FocusTarget current)
+        {
+            keysHeld = Native.ModifiersDown;
+            return policy.IsCurrent(operation) && !token.IsCancellationRequested && policy.CanInsert(operation, current, keysHeld, final);
+        }
+        var delivery = Stopwatch.StartNew();
+        var pasted = StillValid(Native.CaptureTarget()) ? await Native.PasteAsync(final, StillValid, PasteTiming.RestoreDelay(ProcessName(selected.Process))) : InsertionResult.Unavailable;
+        HealthChecks.LastInsertionMilliseconds = delivery.ElapsedMilliseconds;
+        var seconds = $"{watch.Elapsed.TotalSeconds:0.0}s";
+        if (pasted == InsertionResult.Complete) { view.ShowStatus(targetApplication is null ? $"Pasted • {seconds}" : $"Pasted into {targetApplication} · {seconds}"); return; }
+        // Do not pop the window over the user's work: leave the text on the clipboard instead, unless the dictation waited and the
+        // user may have copied something else since, or the clipboard could not be saved for the paste.
+        if (!policy.IsCurrent(operation) || token.IsCancellationRequested) return;
+        var clipboardUnreadable = pasted == InsertionResult.ClipboardUnreadable;
+        var copied = DictationTable.CopiesWhenNotPasted(insertion, clipboardUnreadable) && Native.SetClipboardText(final);
+        var reason = DictationPolicy.NotPastedReason(selected, Native.CaptureTarget(), clipboardUnreadable, keysHeld);
+        view.ShowStatus(copied ? $"Copied • press Ctrl+V • {seconds}" : "Ready");
+        Report(NotPastedKey, NoticeKind.Warning, "Not pasted: " + reason, audio ? copied ? "The WAV path is on the clipboard." : "Open Recordings on Dictate to find your WAV." : copied ? "The text is on the clipboard; press Ctrl+V where you want it." : "Use Copy text to take it from the Dictate page.");
+        tray.ShowBalloon(2500, "Private Flow", copied ? "Copied — press Ctrl+V to paste." : audio ? "Open Recordings on Dictate to find the WAV." : "Open Private Flow to copy your text.", Forms.ToolTipIcon.None);
+    }
     // A cancelled recording: the device stops, then the dictation ends and then says what the table gave after StopDevice.
     private async Task StopDeviceAsync(DictationActions then)
     {
         var recording = recorder!; recorder = null;
-        try { await recording.StopAsync(); if (speechTask is not null) await speechTask; }
+        try { await recording.StopAsync(); if (speechTask is not null) await speechTask; if (collecting is not null) await collecting; }
         // The cancel itself ends the speech task with OperationCanceledException; that is no error to report.
         catch (OperationCanceledException) { }
         catch (Exception ex) { Report(FailedKey, NoticeKind.Error, "The recording stopped with an error", ex.Message); }
@@ -452,6 +578,9 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     // The dictation's resources go: its cancellation, Escape and the pill; the Dictate page is idle.
     private void End()
     {
+        buffered = null;
+        collecting = null;
+        kept = null;
         cancellation?.Dispose(); cancellation = null;
         // The recording it was about is over.
         view.Notices.Clear(EscapeKey);
@@ -477,7 +606,7 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
     private const int DiagnosticEscape = -1;
     private bool RegisterCancelShortcut()
     {
-        cancelShortcut = App.DiagnosticMode ? DiagnosticEscape : shortcuts.Register(CancelShortcut, () => Handle(DictationEvent.Escape));
+        cancelShortcut = App.DiagnosticMode ? DiagnosticEscape : shortcuts.Register(CancelShortcut, Escape);
         return cancelShortcut is not null;
     }
     private void ReleaseCancelShortcut()
@@ -502,13 +631,14 @@ internal sealed class DictationController(Settings settings, MicrophoneDevices d
         await foreach (var chunk in chunks.ReadAllAsync(token))
         {
             kept?.Add(chunk.Samples);
+            if (chunk.Samples.Length < 160) continue;
             var result = await WhisperEngine.TranscribeChunkAsync(chunk.Samples, snapshot, token, WhisperEngine.AllowedLanguages(snapshot));
             SegmentAssembly.Append(segments, result.Segments, chunk.Offset);
             languages[result.Language] = languages.GetValueOrDefault(result.Language) + result.Seconds;
         }
         return new(segments, seconds(), languages.OrderByDescending(p => p.Value).Select(p => p.Key).FirstOrDefault() ?? snapshot.Language);
     }
-    private async Task ObserveSpeechAsync(Task<SpeechResult> task, long started)
+    private async Task ObserveSpeechAsync(Task task, long started)
     {
         try { await task; }
         catch { _ = dispatcher.BeginInvoke(() => Handle(DictationEvent.RecordingFailed, !policy.IsCurrent(started))); }

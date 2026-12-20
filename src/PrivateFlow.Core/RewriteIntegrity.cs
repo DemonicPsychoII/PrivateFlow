@@ -30,6 +30,8 @@ public static partial class RewriteIntegrity
         + (IsWordCharacter(value[^1]) ? @"(?![\p{L}\p{N}_]|(?:[-.]|::|->)[\p{L}\p{N}_])" : ""));
     private static bool IsWordCharacter(char character) => char.IsLetterOrDigit(character) || character == '_';
 
+    internal static bool HasNumberOrNegation(string text) => Numbers().IsMatch(text) || CriticalToken().IsMatch(text);
+
     private static IEnumerable<string> Critical(string text) => CriticalToken().Matches(text).Select(m => m.Value.ToLowerInvariant())
         .Concat(Numbers().Matches(text).Select(m => Regex.Replace(m.Value.Replace(',', '.'), @"\s+", "")))
         .OrderBy(s => s, StringComparer.Ordinal);

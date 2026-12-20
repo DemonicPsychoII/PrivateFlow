@@ -16,8 +16,28 @@ public static partial class WhisperEngine
     public static Task LoadAsync(Settings settings, CancellationToken token, Action<GpuMemory>? loadingWithLowMemory = null) => Worker.LoadAsync(settings, token, loadingWithLowMemory);
     public static void Shutdown() => Worker.Dispose();
     public static Task<IDisposable> ReserveAsync(CancellationToken token) => Worker.ReserveAsync(token);
-    public static Task<SpeechResult> TranscribeChunkAsync(float[] samples, Settings settings, CancellationToken token, string languages = "", int beamSize = 0) =>
-        Worker.TranscribeAsync(samples, settings, token, languages, beamSize);
+    public static async Task<SpeechResult> TranscribeChunkAsync(float[] samples, Settings settings, CancellationToken token, string languages = "", int beamSize = 0)
+    {
+        var result = await Worker.TranscribeAsync(samples, settings, token, languages, beamSize);
+        if (string.IsNullOrEmpty(settings.Vocabulary) || !VocabularyTerms.NeedsUnpromptedCheck(settings.Vocabulary, result.Text)) return result;
+
+        // A single independent decode keeps the language and segment timestamps together. Never splice in guessed digits.
+        token.ThrowIfCancellationRequested();
+        var check = settings.Snapshot();
+        check.Language = result.Language;
+        check.Vocabulary = "";
+        try
+        {
+            var alternative = await Worker.TranscribeAsync(samples, check, token, beamSize: beamSize);
+            if (alternative.Language == result.Language && VocabularyTerms.PreferUnprompted(result.Text, alternative.Text)) return alternative;
+        }
+        catch (Exception error) when (error is InvalidOperationException or TimeoutException or IOException)
+        {
+            // A failed optional check can keep the first decode. Cancellation always discards it.
+            token.ThrowIfCancellationRequested();
+        }
+        return result;
+    }
     public static async Task<IReadOnlyDictionary<string, double>> DetectLanguageAsync(float[] samples, Settings settings, string languages, CancellationToken token) =>
         (await Worker.RequestAsync(samples, settings, new("auto", "", settings.VadModelPath, false, languages, Operation: SpeechOperation.DetectLanguage), token)).LanguageProbabilities
         ?? throw new InvalidOperationException("Speech worker failed.");

@@ -68,6 +68,12 @@ foreach ($taskEntry in @(@{ Pinned = $(if (-not $taskEngineInstalled) { $taskAss
 $taskInvariant = [Globalization.CultureInfo]::InvariantCulture
 if ($taskMissingBytes -ge 1e9) { Write-Host ([string]::Format($taskInvariant, 'Download size: {0:0.0} GB', $taskMissingBytes / 1e9)) }
 elseif ($taskMissingBytes -gt 0) { Write-Host ([string]::Format($taskInvariant, 'Download size: {0:0} MB', $taskMissingBytes / 1e6)) }
+if ($DataRoot -match '^[A-Za-z]:') {
+    $taskAvailable = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($DataRoot)).AvailableFreeSpace
+    if ($taskMissingBytes -gt $taskAvailable) {
+        throw ("The download needs at least {0:N0} MB and only {1:N0} MB are free. Free space on {2} and run setup again." -f [Math]::Ceiling($taskMissingBytes / 1MB), [Math]::Floor($taskAvailable / 1MB), $DataRoot.Substring(0,2))
+    }
+}
 # Re-extracting an unchanged archive would overwrite DLLs a running speech worker may hold, so an engine in place is neither
 # downloaded nor unpacked again (runtime-archives.ps1).
 if (-not $taskEngineInstalled) {

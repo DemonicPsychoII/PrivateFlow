@@ -133,7 +133,7 @@ function Assert-PackageInventory([string]$PackageFolder, [string]$Publisher, [st
     if ($inventory.schema -ne 1 -or $inventory.project -cne 'private-flow' -or $inventory.version -cne $Version) { throw "The package inventory is not the one of Private Flow $Version; nothing was installed." }
     $listed = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($inventory.files)) {
-        if ([string]$entry.path -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_][A-Za-z0-9._+-]*)*\z' -or [string]$entry.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        if ([string]$entry.path -cne 'Install Private Flow.cmd' -and [string]$entry.path -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_][A-Za-z0-9._+-]*)*\z' -or [string]$entry.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
             -not ($entry.size -is [int] -or $entry.size -is [long]) -or $entry.size -lt 0 -or $listed.ContainsKey($entry.path)) { throw 'The package inventory is malformed; nothing was installed.' }
         $listed[$entry.path] = $entry
     }
@@ -490,6 +490,10 @@ try {
     # Engine downloads and checks run from the new package before anything is stopped or replaced, so a failed
     # download or checksum leaves the previous install and a running app untouched. What they installed is
     # stored only after the running app is stopped, below, as only one program writes settings.json at a time.
+    if (-not (Test-VisualCppRuntime)) {
+        Write-Warning 'Speech recognition needs the Microsoft Visual C++ Redistributable 2015-2022 (x64), which this PC does not have. Install it from Microsoft, https://aka.ms/vs/17/release/vc_redist.x64.exe, then start Private Flow again.'
+    }
+    $taskFirstInstall = -not (Test-Path -LiteralPath (Join-Path $Destination $taskMarker))
     $taskSettings = Read-InstallSettings $taskDataRoot
     $taskEngine = if ($taskSettings) { "$($taskSettings.EnginePath)" }
     $taskVad = if ($taskSettings) { "$($taskSettings.VadModelPath)" }
@@ -558,9 +562,6 @@ try {
         . (Join-Path $Source 'scripts\runtime-archives.ps1')
         Remove-RuntimeArchives $taskDataRoot (Get-Content -LiteralPath (Join-Path $Source 'scripts\models.json') -Raw -Encoding UTF8 | ConvertFrom-Json).Runtimes
     } catch { Write-Warning "Installed, but runtime archives earlier versions kept in the downloads folder were not removed: $($_.Exception.Message)" }
-    if (-not (Test-VisualCppRuntime)) {
-        Write-Warning 'Speech recognition needs the Microsoft Visual C++ Redistributable 2015-2022 (x64), which this PC does not have. Install it from Microsoft, https://aka.ms/vs/17/release/vc_redist.x64.exe, then start Private Flow again.'
-    }
 
     # The installed paths are stored now that this script has stopped the previous app, under the settings lock and before the new app
     # starts. The shared step comes from the package being installed: the in-app update runs this script from a lone copy in %TEMP%.
@@ -582,6 +583,7 @@ try {
     if ($taskLinkTarget -and $taskLinkTarget -ine $taskExe -and (Test-Path -LiteralPath $taskLinkTarget -PathType Leaf)) {
         Write-Host "Start menu: kept Private Flow, which opens $taskLinkTarget. Start this copy with $taskExe"
     } else {
+        $taskLink.Arguments = '--show'
         $taskLink.TargetPath = $taskExe
         $taskLink.WorkingDirectory = $Destination
         $taskLink.IconLocation = "$taskExe,0"
@@ -596,7 +598,10 @@ try {
     }
 
     if ($taskInstallerMutex) { $taskInstallerMutex.Dispose(); $taskInstallerMutex = $null }
-    if (-not $NoLaunch) { Start-Process -FilePath $taskExe -WorkingDirectory $Destination }
+    if (-not $NoLaunch) {
+        if ($taskFirstInstall) { Start-Process -FilePath $taskExe -WorkingDirectory $Destination -ArgumentList '--welcome' }
+        else { Start-Process -FilePath $taskExe -WorkingDirectory $Destination }
+    }
 } catch {
     # A failed swap restores the previous install; restart it if this script had stopped it.
     if ($taskInstallerMutex) { $taskInstallerMutex.Dispose(); $taskInstallerMutex = $null }

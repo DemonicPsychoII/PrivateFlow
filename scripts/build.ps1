@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([switch]$Portable)
+param(
+    [switch]$Portable,
+    # Builds the safety checks without running them, for a caller that runs them itself: full-eval.ps1 runs them beside the engine jobs.
+    [switch]$SkipSafetyChecks
+)
 $ErrorActionPreference = 'Stop'
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $taskRepo = Split-Path $PSScriptRoot -Parent
@@ -10,8 +14,13 @@ try {
     # The verification host, which runs the verification and evaluation modes; it is not part of the package.
     dotnet build src/PrivateFlow.Verification/PrivateFlow.Verification.csproj -c Release
     if ($LASTEXITCODE -ne 0) { throw 'Verification host build failed.' }
-    dotnet run --project tests/PrivateFlow.Tests -c Release
-    if ($LASTEXITCODE -ne 0) { throw 'Safety checks failed.' }
+    if ($SkipSafetyChecks) {
+        dotnet build tests/PrivateFlow.Tests -c Release
+        if ($LASTEXITCODE -ne 0) { throw 'Safety checks build failed.' }
+    } else {
+        dotnet run --project tests/PrivateFlow.Tests -c Release
+        if ($LASTEXITCODE -ne 0) { throw 'Safety checks failed.' }
+    }
     # The release helpers are Python because the Linux CI guest runs them; build.sh always runs these checks.
     $taskPython = Get-Command python3, python -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
     if ($taskPython) {
@@ -28,6 +37,7 @@ try {
             & $taskPython.Source -I scripts/release.py check-symbols artifacts/app
             if ($LASTEXITCODE -ne 0) { throw 'The published binaries name this PC or the development repository.' }
         }
+        Copy-Item -LiteralPath 'scripts/Install Private Flow.cmd' -Destination artifacts/app
         Copy-Item -LiteralPath README.md,LICENSE,THIRD_PARTY_NOTICES.md -Destination artifacts/app
         New-Item -ItemType Directory -Force -Path artifacts/app/scripts | Out-Null
         Copy-Item -LiteralPath scripts/setup-engine.ps1,scripts/setup-rewrite.ps1,scripts/settings-file.ps1,scripts/runtime-archives.ps1,scripts/models.json,scripts/install.ps1,scripts/uninstall.ps1 -Destination artifacts/app/scripts

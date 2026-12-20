@@ -211,6 +211,43 @@ static class MeetingExportChecks
             string? refused = null;
             try { NotesFolder.Write(meeting, Path.Combine(vault, "gone"), data); } catch (InvalidOperationException error) { refused = error.Message; }
             Check(refused?.Contains("does not exist") == true && !Directory.Exists(Path.Combine(vault, "gone")), "writing to a missing folder refuses with the reason and creates nothing");
+
+            // A renamed meeting's file moves; nothing in the folder is deleted (NotesFolderRenameChecks holds the rule's other cases).
+            var renames = Directory.CreateDirectory(Path.Combine(temporary, "Renames")).FullName;
+            MeetingDocument Renamable(string title) => new() { Title = title, Started = Monday, Status = "Complete", Segments = [new() { Start = 5, End = 8, Speaker = "Ben", Text = "I'll send the report tomorrow." }] };
+            var numbered = Renamable("Weekly (2)");
+            var numberedFile = NotesFolder.Write(numbered, renames, data).File;
+            numbered.Title = "Weekly";
+            var plainName = Path.Combine(renames, "2026-11-23 Weekly.md");
+            Check(Path.GetFileName(numberedFile) == "2026-11-23 Weekly (2).md" && NotesFolder.Rename(numbered, "Weekly (2)", renames, data) == (plainName, true) && !File.Exists(numberedFile)
+                && File.ReadAllText(plainName) == NotesFolder.Content(numbered) && Directory.GetFileSystemEntries(renames).Length == 1,
+                "a meeting renamed from “Weekly (2)” to “Weekly” takes the free name of the new title, although its old name is also the second name of that title");
+            var second = Renamable("Weekly (2)");
+            var secondFile = NotesFolder.Write(second, renames, data).File;
+            second.Title = "Weekly";
+            Check(Path.GetFileName(secondFile) == "2026-11-23 Weekly (2).md" && NotesFolder.Rename(second, "Weekly (2)", renames, data) == (secondFile, true)
+                && File.ReadAllText(secondFile) == NotesFolder.Content(second) && File.ReadAllText(plainName) == NotesFolder.Content(numbered) && Directory.GetFileSystemEntries(renames).Length == 2,
+                "with “Weekly.md” another meeting's, the file that already has the second name of the new title keeps it and takes the new notes");
+            var held = Renamable("Held open");
+            var heldFile = NotesFolder.Write(held, renames, data).File;
+            var heldContent = File.ReadAllText(heldFile);
+            held.Title = "Released";
+            if (OperatingSystem.IsWindows())
+            {
+                var moved = true;
+                using (new FileStream(heldFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    try { NotesFolder.Rename(held, "Held open", renames, data); } catch (IOException) { moved = false; }
+                Check(!moved && File.ReadAllText(heldFile) == heldContent && Directory.GetFileSystemEntries(renames).Length == 3,
+                    "a file another program holds open cannot be moved: the rename fails with the reason and the folder stays as it was");
+            }
+            var releasedName = Path.Combine(renames, "2026-11-23 Released.md");
+            Check(NotesFolder.Rename(held, "Held open", renames, data) == (releasedName, true) && !File.Exists(heldFile) && File.ReadAllText(releasedName) == NotesFolder.Content(held)
+                && Directory.GetFileSystemEntries(renames).Length == 3 && !Directory.EnumerateFiles(renames, "*.partial").Any(),
+                "once released, the same rename moves the file and writes the notes under the new title");
+            held.Title = "RELEASED";
+            Check(NotesFolder.Rename(held, "Released", renames, data) is { Written: true } capitals && File.ReadAllText(capitals.File) == NotesFolder.Content(held)
+                && Directory.GetFileSystemEntries(renames).Length == 3,
+                "a title that differs only in capitals leaves one file with the new notes");
         }
         finally
         {

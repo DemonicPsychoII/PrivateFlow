@@ -67,7 +67,8 @@ internal static class LocalRewriter
             waiting?.Invoke(running ?? "another local model task");
             bool entered;
             using (task == PolishTask ? Notes.RaisePriority() : null) entered = await Gate.WaitAsync(waitLimit, token);
-            waitEnded?.Invoke(entered);
+            try { waitEnded?.Invoke(entered); }
+            catch { if (entered) Gate.Release(); throw; }
             if (!entered) throw new TimeoutException($"Waited too long for {running ?? "another local model task"}.");
         }
         running = task;
