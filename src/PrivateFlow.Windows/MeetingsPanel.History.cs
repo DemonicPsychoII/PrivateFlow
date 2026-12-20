@@ -141,6 +141,8 @@ internal sealed partial class MeetingsPanel
         };
         searchSelectedOnly.Checked += (_, _) => Search(); searchSelectedOnly.Unchecked += (_, _) => Search();
         searchSelectedOnly.Margin = new(8, 0, 8, 8);
+        // Implicit styles match the exact control type, so HistoryList needs the ListBox style explicitly.
+        list.SetResourceReference(FrameworkElement.StyleProperty, typeof(ListBox));
         list.Prepare = PrepareEntry;
         list.SelectionChanged += (_, _) => { if (!listing && list.SelectedItem is MeetingDocument document) _ = OpenAsync(document); };
 

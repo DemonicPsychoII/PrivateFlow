@@ -101,6 +101,7 @@ public partial class MainWindow : Window, IDictationView
     public MainWindow()
     {
         InitializeComponent();
+        Icon = BrandArt.WindowIcon;
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         outcomeTimer.Tick += (_, _) => { outcomeTimer.Stop(); Outcome.Visibility = Visibility.Collapsed; };

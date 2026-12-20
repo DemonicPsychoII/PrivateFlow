@@ -16,6 +16,7 @@ internal sealed class MeetingProgressWindow : Window
     {
         Title = "Private Flow — finishing a meeting"; Width = 400; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize;
         ShowActivated = false; ShowInTaskbar = true; Background = WorkspacePages.Theme<Brush>("Surface");
+        Icon = BrandArt.WindowIcon;
         TaskbarItemInfo = new TaskbarItemInfo { ProgressState = TaskbarItemProgressState.Normal };
         var heading = new TextBlock { Text = "Finishing the meeting transcript", Style = WorkspacePages.Theme("SectionHeading"), Margin = new(0, 0, 0, 8) };
         var note = WorkspacePages.Description("Private Flow keeps working in the background; this window closes when the transcript is saved.");

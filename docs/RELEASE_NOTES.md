@@ -1,3 +1,8 @@
+# Private Flow 0.5.61
+
+- Fixed a white background below the meeting list in History.
+- The main window and meeting progress window now supply the same teal speech bubble to the taskbar and title bar.
+
 # Private Flow 0.5.60
 
 - Cancelling a meeting while its audio devices open now removes the recording before History refreshes.

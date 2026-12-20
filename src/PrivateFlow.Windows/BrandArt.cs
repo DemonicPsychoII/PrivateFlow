@@ -16,6 +16,7 @@ internal static class BrandArt
     private static readonly double[] Bars = [0, 6, 10, 5, 0];
     private static readonly int[] IconSizes = [16, 20, 24, 32, 40, 48, 64, 256];
     private static readonly Dictionary<(BrandState, int), System.Drawing.Icon> trayCache = new();
+    public static BitmapSource WindowIcon { get; } = Render(64);
 
     public static BitmapSource Render(int size, BrandState state = BrandState.Idle, double phase = 0)
     {

@@ -341,6 +341,9 @@ internal static partial class WorkspaceVerification
                     settings.SaveAs(shown); panel.PreferencesStored(changed);
                 }
                 var meetingList = Descendants(host).OfType<System.Windows.Controls.ListBox>().Single(list => Named(list) == "Past meetings");
+                Check(meetingList.Style == meetingList.FindResource(typeof(System.Windows.Controls.ListBox)) &&
+                    meetingList.Background is SolidColorBrush { Color.A: 0 } && meetingList.BorderThickness == new Thickness(0),
+                    "the past meetings list shows the History background around and below its rows");
                 MeetingDocument Listed(string id) => meetingList.Items.OfType<MeetingDocument>().First(item => item.Id == id);
                 System.Windows.Controls.ListBoxItem VisibleMeeting(MeetingDocument document)
                 {
@@ -1004,6 +1007,8 @@ internal static partial class WorkspaceVerification
                 Click("Continue in background");
                 await WaitAsync(ProgressWindowShown, 5);
                 var progressWhileHidden = !host.IsVisible && ProgressWindowShown();
+                Check(System.Windows.Application.Current.Windows.OfType<MeetingProgressWindow>().Any(window => window.IsVisible && window.Icon == BrandArt.WindowIcon),
+                    "the meeting progress window supplies the same teal app icon");
                 await WaitAsync(() => detecting!.Reached, 120);
                 Click("Cancel finishing"); detecting!.Release();
                 await WaitAsync(() => !panel.IsRecording, 120);
@@ -1360,6 +1365,7 @@ internal static partial class WorkspaceVerification
             settings.Snippets = [new() { Original = "my signature", Replacement = "Best regards, Alex", Language = "en" }];
             settings.SaveAs(settings);
             var main = new MainWindow(); main.Show(); await Task.Delay(200);
+            Check(main.Icon == BrandArt.WindowIcon, "the main window supplies the teal app icon to the taskbar and title bar");
             Check(main.FindName("OutputLocal") is System.Windows.Controls.RadioButton, "local output control initializes");
             // Press to pill (the owner, 2026-11-17: "on first use it takes about one whole second until the pill comes up"): the pill shows, dimmed
             // as starting, before the microphone opens, and leaves the foreground where it was. A synthetic source stands in for the microphone;
